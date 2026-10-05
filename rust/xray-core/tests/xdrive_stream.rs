@@ -273,24 +273,15 @@ async fn local_storage_round_trips_both_directions_through_the_object_store() {
         XdriveStream::compile(&XdriveSettings::from_value(&local_settings(&folder.0)).unwrap())
             .await
             .unwrap();
-    let mut listener = bounded(serve(&end, PLACEHOLDER_ADDR)).await.unwrap();
-
     // The dial target is advisory, like Go's Dial (the store is the channel).
     let target = Destination::new("proxy.example.com", 443).unwrap();
     let (mut client, bound) = bounded(dial(&end, &target)).await.unwrap();
     assert_eq!(bound, PLACEHOLDER_ADDR);
-    let (mut server, source) = bounded(listener.accept()).await.unwrap();
-    assert_eq!(source, PLACEHOLDER_ADDR);
-    assert_eq!(listener.local_addr(), PLACEHOLDER_ADDR);
-
-    // Uplink, spanning several segments, relayed only via the object store.
+    // Publish before starting the listener: its background reader deletes
+    // consumed WAL segments even before the application reads their bytes.
     let uplink: Vec<u8> = (0..2500).map(|index| (index % 251) as u8).collect();
     client.write_all(&uplink).await.unwrap();
     client.flush().await.unwrap();
-    let mut received = vec![0u8; uplink.len()];
-    bounded(server.read_exact(&mut received)).await.unwrap();
-    assert_eq!(received, uplink);
-
     // The session's uplink WAL really exists on disk.
     let sessions = child_names(&folder.0.join("streams"));
     assert_eq!(sessions.len(), 1);
@@ -299,6 +290,14 @@ async fn local_storage_round_trips_both_directions_through_the_object_store() {
         segments.iter().any(|name| name.ends_with(".seg")),
         "{segments:?}"
     );
+
+    let mut listener = bounded(serve(&end, PLACEHOLDER_ADDR)).await.unwrap();
+    let (mut server, source) = bounded(listener.accept()).await.unwrap();
+    assert_eq!(source, PLACEHOLDER_ADDR);
+    assert_eq!(listener.local_addr(), PLACEHOLDER_ADDR);
+    let mut received = vec![0u8; uplink.len()];
+    bounded(server.read_exact(&mut received)).await.unwrap();
+    assert_eq!(received, uplink);
 
     // Downlink back through the object store.
     let downlink = b"server to client over the object store".to_vec();

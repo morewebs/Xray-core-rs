@@ -19,7 +19,9 @@ boringtun.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 ed25519-dalek.workspace = true
+flate2.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 h2.workspace = true
@@ -35,6 +37,7 @@ rand.workspace = true
 rcgen.workspace = true
 prost.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rustls-pemfile.workspace = true
@@ -46,6 +49,7 @@ sha1.workspace = true
 sha2.workspace = true
 sha3.workspace = true
 subtle.workspace = true
+time.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-rustls.workspace = true
@@ -66,6 +70,7 @@ rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
+interop-trust = []
 default = ["native-tun"]
 native-tun = ["dep:tun-rs", "dep:netstack-smoltcp", "dep:futures-util"]
 

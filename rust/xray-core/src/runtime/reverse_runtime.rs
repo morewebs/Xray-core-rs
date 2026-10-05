@@ -204,25 +204,37 @@ fn carrier_dialer(dispatcher: Arc<Dispatcher>) -> Arc<dyn PortalDialer> {
                     address: Address::parse(&domain).map_err(io::Error::other)?,
                     port: 0,
                 };
-                let (selected, routed) = dispatcher.router.select_with_route(&RouteContext {
-                    destination: &target,
-                    source: UNATTACHED_SOURCE,
-                    inbound_tag: &tag,
-                    user: "",
-                    network: "tcp",
-                });
-                let outbound = dispatcher.outbounds.get(selected).ok_or_else(|| {
+                let (selected, routed) = timeout(
+                    super::DIAL_TIMEOUT,
+                    dispatcher.select_route(
+                        &RouteContext {
+                            destination: &target,
+                            source: UNATTACHED_SOURCE,
+                            inbound_tag: &tag,
+                            user: "",
+                            network: "tcp",
+                        },
+                        None,
+                        false,
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "reverse carrier routing timed out")
+                })?;
+                let entry = dispatcher.outbound_snapshot(selected).ok_or_else(|| {
                     io::Error::other("reverse carrier selected a missing outbound")
                 })?;
+                let outbound = entry
+                    .protocol
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("reverse carrier selected a portal"))?;
                 if matches!(outbound, Outbound::Api | Outbound::Blackhole { .. }) {
                     return Err(io::Error::other(
                         "reverse carrier cannot be routed to an internal outbound",
                     ));
                 }
-                let transport = dispatcher
-                    .transports
-                    .get(selected)
-                    .ok_or_else(|| io::Error::other("reverse carrier transport is missing"))?;
+                let transport = &entry.transport;
                 let mut resolved = None;
                 if matches!(outbound, Outbound::Freedom { .. }) {
                     match timeout(
@@ -251,11 +263,7 @@ fn carrier_dialer(dispatcher: Arc<Dispatcher>) -> Arc<dyn PortalDialer> {
                         }
                     }
                 }
-                let outbound_tag = dispatcher
-                    .outbound_tags
-                    .get(selected)
-                    .cloned()
-                    .unwrap_or_default();
+                let outbound_tag = entry.tag.clone();
                 let counters = dispatcher
                     .stats
                     .as_ref()
@@ -272,6 +280,7 @@ fn carrier_dialer(dispatcher: Arc<Dispatcher>) -> Arc<dyn PortalDialer> {
                         &target,
                         resolved.as_deref(),
                         counters,
+                        &entry.spec,
                     ),
                 )
                 .await
@@ -318,6 +327,7 @@ async fn dispatch_bridge_session(
         user: String::new(),
         level: 0,
         initial_payload: Vec::new(),
+        attributes: Default::default(),
         reply: Reply::None,
     };
     let policy = dispatcher.policy.for_level(0);
@@ -328,18 +338,27 @@ async fn dispatch_bridge_session(
             true,
         );
     }
-    let (selected, routed) = dispatcher.router.select_with_route(&RouteContext {
+    let route_context = RouteContext {
         destination: &request.destination,
         source: UNATTACHED_SOURCE,
         inbound_tag: &tag,
         user: "",
         network: "tcp",
-    });
-    let outbound_tag = dispatcher
-        .outbound_tags
-        .get(selected)
-        .cloned()
-        .unwrap_or_default();
+    };
+    let route = timeout(
+        policy.timeouts.connection_idle.min(super::DIAL_TIMEOUT),
+        dispatcher.select_route(&route_context, None, false),
+    );
+    let (selected, routed) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(()),
+        result = route => result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
+            "reverse session routing timed out"))?,
+    };
+    let entry = dispatcher
+        .outbound_snapshot(selected)
+        .ok_or_else(|| io::Error::other("reverse session selected a missing outbound"))?;
+    let outbound_tag = entry.tag.clone();
     let record = |accepted: bool, reason: String| {
         let mut record = if accepted {
             AccessRecord::accepted(UNATTACHED_SOURCE, &request.destination)
@@ -365,10 +384,7 @@ async fn dispatch_bridge_session(
         outbound = %outbound_tag,
         "routing reverse session"
     );
-    let outbound = dispatcher
-        .outbounds
-        .get(selected)
-        .ok_or_else(|| io::Error::other("reverse session selected a missing outbound"))?;
+    let outbound = entry.protocol.as_ref();
     // A bridge may route inner sessions back into a portal (Go dispatches to
     // any registered outbound handler); open the tunnel session instead of
     // establishing a stream.
@@ -393,6 +409,8 @@ async fn dispatch_bridge_session(
             return Ok(());
         }
     }
+    let outbound = outbound
+        .ok_or_else(|| io::Error::other("reverse session selected an unavailable portal"))?;
     match outbound {
         Outbound::Blackhole { response } => {
             record(true, String::new());
@@ -446,10 +464,7 @@ async fn dispatch_bridge_session(
                     }
                 }
             }
-            let transport = dispatcher
-                .transports
-                .get(selected)
-                .ok_or_else(|| io::Error::other("reverse session transport is missing"))?;
+            let transport = &entry.transport;
             let counters = dispatcher
                 .stats
                 .as_ref()
@@ -466,6 +481,7 @@ async fn dispatch_bridge_session(
                     &request.destination,
                     resolved.as_deref(),
                     counters,
+                    &entry.spec,
                 ),
             )
             .await

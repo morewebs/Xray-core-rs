@@ -15,6 +15,83 @@ fn account(kind: CipherKind) -> Account {
     )
     .unwrap()
 }
+
+#[tokio::test]
+async fn multi_user_tcp_authenticates_identity_and_keeps_live_stream_after_removal() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use xray_proto::xray::{
+        common::{protocol::User, serial::TypedMessage},
+        proxy::shadowsocks_2022,
+    };
+    for kind in [CipherKind::Aes128Gcm, CipherKind::Aes256Gcm] {
+        let root = STANDARD.encode(vec![1; kind.key_len()]);
+        let key = STANDARD.encode(vec![2; kind.key_len()]);
+        let users = Arc::new(
+            MultiUserValidator::new(
+                kind,
+                &root,
+                vec![User {
+                    email: "Live".into(),
+                    level: 9,
+                    account: Some(TypedMessage::pack(&shadowsocks_2022::Account {
+                        key: key.clone(),
+                    })),
+                }],
+            )
+            .unwrap(),
+        );
+        let client_account =
+            Account::new_client(kind, &format!("{root}:{key}"), String::new()).unwrap();
+        let (client, server) = duplex(4096);
+        let live = users.clone();
+        let task = tokio::spawn(async move {
+            let (mut server, request) = accept_multi(Box::new(server), &live).await.unwrap();
+            assert_eq!(request.user, "Live");
+            assert_eq!(request.level, 9);
+            live.remove("live").unwrap();
+            let mut data = [0; 4];
+            server.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"ping");
+            server.write_all(b"pong").await.unwrap();
+            server.flush().await.unwrap();
+        });
+        let mut client = connect(Box::new(client), &client_account, &target())
+            .await
+            .unwrap();
+        client.write_all(b"ping").await.unwrap();
+        client.flush().await.unwrap();
+        let mut reply = [0; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+        task.await.unwrap();
+        assert_eq!(users.count(), 0);
+        assert!(
+            users
+                .select(&crate::protocol::ss2022_udp::identity_hash(
+                    &vec![2; kind.key_len()]
+                ))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn client_chain_normalizes_each_key_and_single_inbound_stays_strict() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let password = format!("{}:{}", STANDARD.encode([1; 16]), STANDARD.encode([2; 16]));
+    assert!(Account::new(CipherKind::Aes128Gcm, &password, String::new()).is_err());
+    let account = Account::new_client(CipherKind::Aes128Gcm, &password, String::new()).unwrap();
+    assert_eq!(account.identity_keys.len(), 1);
+    assert_eq!(account.key.as_slice(), &[2; 16]);
+    assert!(
+        Account::new_client(
+            CipherKind::ChaCha20Poly1305,
+            &format!("{}:{}", STANDARD.encode([1; 32]), STANDARD.encode([2; 32])),
+            String::new()
+        )
+        .is_err()
+    );
+}
 fn target() -> Destination {
     Destination::new("example.org", 443).unwrap()
 }
@@ -698,4 +775,32 @@ async fn pinned_go_tcp_interoperability_both_directions_and_ciphers() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn go_base64_psk_padding_bits_newlines_and_identity_chains() {
+    let canonical = STANDARD.encode([11; 16]);
+    let mut noncanonical = canonical.clone();
+    noncanonical.replace_range(21..22, "z"); // Same high two bits as canonical w.
+    assert!(STANDARD.decode(&noncanonical).is_err());
+    assert_eq!(decode_psk(&noncanonical).unwrap().as_slice(), &[11; 16]);
+    let lines = format!("{}\r\n{}", &noncanonical[..8], &noncanonical[8..]);
+    let chain = format!("{lines}:{canonical}");
+    assert!(Account::new_client(CipherKind::Aes128Gcm, &chain, String::new()).is_ok());
+    assert!(
+        Account::new(
+            CipherKind::Aes128Gcm,
+            &format!("{canonical} "),
+            String::new()
+        )
+        .is_err()
+    );
+    assert!(
+        Account::new(
+            CipherKind::Aes128Gcm,
+            canonical.trim_end_matches('='),
+            String::new()
+        )
+        .is_err()
+    );
 }

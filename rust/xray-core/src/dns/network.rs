@@ -147,6 +147,7 @@ impl NetworkDns {
         }
         let mut total_cache_entries = 0usize;
         let mut servers = Vec::with_capacity(policy.servers.len());
+        let runtime_cancel = CancellationToken::new();
         for (index, server) in policy.servers.iter().enumerate() {
             if server.index != index || server.timeout.is_zero() {
                 return Err(DnsError::InvalidConfig(
@@ -224,7 +225,9 @@ impl NetworkDns {
                 if let Some(tls) = binding.tls {
                     config.tls = tls;
                 }
-                Some(EncryptedClient::new(config).map_err(encrypted_error)?)
+                let client = EncryptedClient::new(config).map_err(encrypted_error)?;
+                client.attach_runtime_cancellation(runtime_cancel.clone());
+                Some(client)
             } else {
                 if binding.tls.is_some() {
                     return Err(DnsError::InvalidConfig(
@@ -265,7 +268,7 @@ impl NetworkDns {
                     refreshing: Mutex::new(HashSet::new()),
                     queries: Semaphore::new(limits.max_inflight_queries),
                     refresh_slots: Arc::new(Semaphore::new(limits.max_refresh_tasks)),
-                    cancel: CancellationToken::new(),
+                    cancel: runtime_cancel,
                     tasks: TaskTracker::new(),
                 }),
             }),
@@ -482,15 +485,19 @@ impl State {
         }
         let message = if let Some(client) = &server.encrypted {
             client
-                .query_with_dialer(&question, &self.cancel, |target| async move {
-                    // EncryptedClient retains name verification and HTTP authority.
-                    // Its dial target must agree with the immutable admitted pins.
-                    if target.bootstrap.as_slice() != route.candidates() {
-                        return Err(
-                            DnsError::InvalidConfig("encrypted DNS dial targets changed").into(),
-                        );
+                .query_with_factory(&question, &self.cancel, |target| {
+                    let route = route.clone();
+                    async move {
+                        // EncryptedClient retains name verification and HTTP authority.
+                        // Its dial target must agree with the immutable admitted pins.
+                        if target.bootstrap.as_slice() != route.candidates() {
+                            return Err(DnsError::InvalidConfig(
+                                "encrypted DNS dial targets changed",
+                            )
+                            .into());
+                        }
+                        self.connector.connect_tcp(&route).await.map_err(Into::into)
                     }
-                    self.connector.connect_tcp(&route).await.map_err(Into::into)
                 })
                 .await
                 .map_err(encrypted_error)?

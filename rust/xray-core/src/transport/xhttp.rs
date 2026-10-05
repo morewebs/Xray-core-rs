@@ -33,6 +33,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::transport::BoxStream;
 
+mod padding;
+pub(crate) mod preface;
+
 pub type ConnectFuture = Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send>>;
 /// Opens a fresh connection to the same XHTTP endpoint for each HTTP request.
 pub type Connector = Arc<dyn Fn() -> ConnectFuture + Send + Sync>;
@@ -175,6 +178,7 @@ pub struct Config {
     data_key: String,
     chunk_size: Range,
     padding: Range,
+    tokenish_padding: bool,
     obfs: bool,
     padding_placement: Placement,
     padding_key: String,
@@ -253,11 +257,7 @@ impl Config {
                 )));
             }
         }
-        if string("xPaddingMethod", "repeat-x")? != "repeat-x" {
-            return Err(unsupported(
-                "native XHTTP tokenish HPACK padding is not implemented",
-            ));
-        }
+        let tokenish_padding = matches!(string("xPaddingMethod", "repeat-x")?.as_str(), "tokenish");
         let session_placement = Placement::parse(&string("sessionIDPlacement", "path")?)?;
         let seq_placement = Placement::parse(&string("seqPlacement", "path")?)?;
         for placement in [session_placement, seq_placement] {
@@ -426,6 +426,7 @@ impl Config {
             )?,
             chunk_size,
             padding,
+            tokenish_padding,
             obfs: boolean("xPaddingObfsMode")?,
             padding_placement,
             padding_key: string("xPaddingKey", "x_padding")?,
@@ -506,7 +507,7 @@ impl Config {
         target.set_header("Host", self.host.clone());
         target.set_header("Connection", "close".into());
         target.set_header("Accept-Encoding", "identity".into());
-        let padding = "X".repeat(self.padding.choose());
+        let padding = self.padding_value();
         if !self.obfs {
             let mut query = Vec::new();
             set_query(&mut query, "x_padding", padding);
@@ -672,8 +673,26 @@ impl Config {
                 query_value(&request.target, &self.padding_key)
             }
         };
-        // Repeat-x validation in Go deliberately validates length, not alphabet.
-        !padding.is_empty() && (self.padding.from..=self.padding.to).contains(&padding.len())
+        if padding.is_empty() {
+            return false;
+        }
+        if self.tokenish_padding {
+            let length = padding::huffman_length(padding.as_bytes());
+            (self.padding.from.saturating_sub(2)..=self.padding.to.saturating_add(2))
+                .contains(&length)
+        } else {
+            // Repeat-x validates length, not alphabet, in the source.
+            (self.padding.from..=self.padding.to).contains(&padding.len())
+        }
+    }
+
+    fn padding_value(&self) -> String {
+        let target = self.padding.choose();
+        if self.obfs && self.tokenish_padding {
+            padding::tokenish(target)
+        } else {
+            "X".repeat(target)
+        }
     }
 
     fn response(&self, request: &Head, status: u16, streaming: bool) -> Vec<u8> {
@@ -731,7 +750,7 @@ impl Config {
                 ));
             }
         }
-        let padding = "X".repeat(self.padding.choose());
+        let padding = self.padding_value();
         if !self.obfs {
             out.push_str(&format!("X-Padding: {padding}\r\n"));
         } else {
@@ -1591,6 +1610,10 @@ pub struct Server {
     inner: Arc<ServerInner>,
 }
 impl Server {
+    pub(crate) fn config(&self) -> Config {
+        self.inner.config.clone()
+    }
+
     pub fn new(config: Config) -> Self {
         Self {
             inner: Arc::new(ServerInner {
@@ -2293,7 +2316,6 @@ mod tests {
         for value in [
             json!({"mode":"invalid-mode"}),
             json!({"xmux":{"maxConnections":2}}),
-            json!({"xPaddingMethod":"tokenish"}),
             json!({"downloadSettings":{ "network":"tcp" }}),
         ] {
             assert_eq!(

@@ -112,6 +112,10 @@ pub struct DnsRuleSettings {
     /// array. An empty list matches every query type.
     #[serde(deserialize_with = "q_type_list")]
     pub q_type: Vec<u16>,
+    /// Wire-only list preserves type zero, which Go's legacy blockTypes can
+    /// emit but the ordinary JSON PortList spelling cannot express.
+    #[serde(rename = "_qTypes", skip_serializing_if = "Option::is_none")]
+    pub wire_q_types: Option<Vec<u16>>,
     /// Go's StringList matched as substring rules (Domain_Substr).
     #[serde(deserialize_with = "string_list")]
     pub domain: Vec<String>,
@@ -272,22 +276,23 @@ impl DnsProxy {
         };
         let network = parse_network(
             settings
-                .rewrite_network
+                .network
                 .as_deref()
-                .or(settings.network.as_deref()),
+                .filter(|network| !network.is_empty())
+                .or(settings.rewrite_network.as_deref()),
         )?;
         Ok(Self {
             rules,
             forward: ForwardServer {
                 network,
                 address: settings
-                    .rewrite_address
+                    .address
                     .clone()
-                    .or_else(|| settings.address.clone()),
-                port: if settings.rewrite_port != 0 {
-                    settings.rewrite_port
-                } else {
+                    .or_else(|| settings.rewrite_address.clone()),
+                port: if settings.port != 0 {
                     settings.port
+                } else {
+                    settings.rewrite_port
                 },
             },
             non_dns_query: settings.non_dns_query,
@@ -299,7 +304,11 @@ impl DnsProxy {
         let mode = if settings.non_dns_query {
             "skip"
         } else {
-            settings.non_ip_query.as_deref().unwrap_or("reject")
+            settings
+                .non_ip_query
+                .as_deref()
+                .filter(|mode| !mode.is_empty())
+                .unwrap_or("reject")
         };
         ensure!(
             matches!(mode, "" | "reject" | "drop" | "skip"),
@@ -382,7 +391,7 @@ impl DnsProxy {
             };
             compiled.push(CompiledRule {
                 action,
-                q_types: rule.q_type.clone(),
+                q_types: rule.wire_q_types.as_ref().unwrap_or(&rule.q_type).clone(),
                 domains,
                 r_code: rule.r_code as u16,
             });
@@ -1196,23 +1205,25 @@ mod tests {
             proxy.forward_destination(Some(&base)).unwrap(),
             Destination::new("8.8.8.8", 5353).unwrap()
         );
-        // The rewrite keys take precedence over the legacy spellings.
+        // infra/conf.DNSOutboundConfig.Build lets legacy aliases override
+        // the explicit rewrite keys when both are present.
         let rewrite = DnsProxy::compile(
             &DnsProxySettings::from_value(&json!({
                 "address": "1.1.1.1",
                 "port": 53,
                 "rewriteAddress": "9.9.9.9",
                 "rewritePort": 5353,
-                "rewriteNetwork": "udp"
+                "rewriteNetwork": "udp",
+                "network": "tcp"
             }))
             .unwrap(),
         )
         .unwrap();
         assert_eq!(
             rewrite.forward_destination(None).unwrap(),
-            Destination::new("9.9.9.9", 5353).unwrap()
+            Destination::new("1.1.1.1", 53).unwrap()
         );
-        assert_eq!(rewrite.upstream_framing(Framing::Tcp), Framing::Raw);
+        assert_eq!(rewrite.upstream_framing(Framing::Raw), Framing::Tcp);
         // The inbound needs a complete forward server when forwarding.
         assert!(proxy.forward_destination(None).is_err());
     }

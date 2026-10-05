@@ -1,39 +1,31 @@
-//! Unix-domain-socket transport: the platform-independent address and
-//! destination parsing through the public surface, and — on unix builds —
-//! the real bind/accept/dial round trip, the octal permission, the abstract
-//! socket, and the lockfile exclusivity of Go's system_listener.go UnixAddr
-//! branch. On non-unix builds every bind/dial must fail with the named
-//! platform rejection; there is no silent fallback.
+//! Unix socket address parsing and actual owned filesystem I/O on Unix and Windows.
+//! Linux/Android additionally support abstract names and HAProxy padding;
+//! Windows abstract sockaddr representation retains its named guard.
 
+#[cfg(not(any(unix, windows)))]
+use xray_core::transport::unix_listener::REQUIRES_UNIX_BUILD;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use xray_core::transport::unix_listener::SOCKADDR_UNIX_PATH_LEN;
+#[cfg(windows)]
+use xray_core::transport::unix_listener::WINDOWS_ABSTRACT_UNSUPPORTED;
 use xray_core::transport::unix_listener::{
-    REQUIRES_UNIX_BUILD, SOCKADDR_UNIX_PATH_LEN, UnixListenAddress, UnixListener,
-    parse_unix_destination, unix_destination_string, unix_dial,
+    UnixListenAddress, UnixListener, parse_unix_destination, unix_destination_string, unix_dial,
 };
 
 /// Every wait is bounded (conventions: no unbounded awaits anywhere).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(std::time::Duration::from_secs(5), future)
         .await
         .expect("bounded wait")
 }
 
-/// A unique per-process socket path under the system temp dir (no tempfile
-/// dependency in this crate; uniqueness via pid + counter).
-#[cfg(unix)]
+/// New test-owned endpoints use platform-absolute paths and random names.
+#[cfg(any(unix, windows))]
 fn temp_socket(name: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let unique = format!(
-        "{}-{}-{}.sock",
-        name,
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    std::env::temp_dir()
-        .join(unique)
-        .to_string_lossy()
-        .into_owned()
+    let path = std::env::temp_dir().join(format!("{name}-{}.sock", uuid::Uuid::new_v4()));
+    assert!(!path.exists(), "test endpoint must be new");
+    path.to_str().unwrap().to_owned()
 }
 
 // -----------------------------------------------------------------------
@@ -55,10 +47,18 @@ fn parses_listen_addresses_like_go() {
     assert_eq!(abstract_address.abstract_name(), b"xray".to_vec());
 
     let padded = UnixListenAddress::parse("@@haproxy").unwrap();
-    assert!(padded.haproxy_padded());
-    let name = padded.abstract_name();
-    assert_eq!(name.len(), SOCKADDR_UNIX_PATH_LEN - 1);
-    assert_eq!(&name[..7], b"haproxy");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        assert!(padded.haproxy_padded());
+        let name = padded.abstract_name();
+        assert_eq!(name.len(), SOCKADDR_UNIX_PATH_LEN - 1);
+        assert_eq!(&name[..7], b"haproxy");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        assert!(!padded.haproxy_padded());
+        assert_eq!(padded.path(), "@@haproxy");
+    }
 
     let permitted = UnixListenAddress::parse("/tmp/xray.sock,0644").unwrap();
     assert_eq!(permitted.path(), "/tmp/xray.sock");
@@ -88,7 +88,7 @@ fn renders_network_unix_destinations() {
 // Unix builds: the real sockets.
 // -----------------------------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn binds_accepts_and_dials_an_echo_round_trip() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -151,28 +151,35 @@ async fn lockfile_excludes_a_second_listener_while_the_first_lives() {
     let first = UnixListener::bind(&address).await.unwrap();
     assert!(std::path::Path::new(&lock_path).exists());
 
-    // The live listener holds the lock: a second bind fails immediately
-    // (Go blocks here; this port fails the startup by name).
-    let second = UnixListener::bind(&address)
-        .await
-        .err()
-        .expect("a second listener on the same socket must fail");
+    // A cancelled wait must keep both live endpoints and release its file
+    // handle. This timeout also proves acquisition does not block Tokio.
     assert!(
-        format!("{second:#}").contains("failed to lock file"),
-        "unexpected error: {second:#}"
+        tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            UnixListener::bind(&address)
+        )
+        .await
+        .is_err()
     );
-
-    // Closing the first releases the lock, removes the lockfile and the
-    // socket, so a fresh bind succeeds on the same path.
+    assert!(std::path::Path::new(&path).exists());
+    assert!(std::path::Path::new(&lock_path).exists());
+    let next_address = address.clone();
+    let mut waiter = tokio::spawn(async move { UnixListener::bind(&next_address).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), &mut waiter)
+            .await
+            .is_err()
+    );
     first.close().unwrap();
+    let second = bounded(waiter).await.unwrap().unwrap();
+    assert!(std::path::Path::new(&path).exists());
+    second.close().unwrap();
+    let third = bounded(UnixListener::bind(&address)).await.unwrap();
+    third.close().unwrap();
     assert!(!std::path::Path::new(&path).exists());
-    assert!(!std::path::Path::new(&lock_path).exists());
-    let third = UnixListener::bind(&address).await;
-    assert!(third.is_ok(), "rebind after close must succeed");
-    drop(third.unwrap());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn binds_and_dials_abstract_sockets() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -186,7 +193,7 @@ async fn binds_and_dials_abstract_sockets() {
     let dial_name = name.clone();
     let dial = tokio::spawn(async move { unix_dial(&dial_name).await });
     let (mut inbound, peer, _) = bounded(listener.accept()).await.unwrap();
-    assert_eq!(peer, name);
+    assert_eq!(peer, "", "an unbound client has an unnamed peer address");
     let mut outbound = bounded(dial).await.expect("dial bounded").unwrap();
 
     outbound.write_all(b"abstract").await.unwrap();
@@ -199,7 +206,7 @@ async fn binds_and_dials_abstract_sockets() {
     listener.close().unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn haproxy_padded_abstract_socket_does_not_match_the_plain_name() {
     // The '@@' padding renames the socket to name+NULs; Go does not pad the
@@ -224,7 +231,7 @@ async fn haproxy_padded_abstract_socket_does_not_match_the_plain_name() {
 // Non-unix builds: the named rejection, never a fallback.
 // -----------------------------------------------------------------------
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[tokio::test]
 async fn non_unix_builds_reject_bind_and_dial_by_name() {
     let address = UnixListenAddress::parse("/tmp/xray.sock").unwrap();
@@ -239,4 +246,86 @@ async fn non_unix_builds_reject_bind_and_dial_by_name() {
         .err()
         .expect("dial must fail on a non-unix build");
     assert_eq!(error.to_string(), REQUIRES_UNIX_BUILD);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_abstract_representation_is_rejected_by_its_exact_guard() {
+    for raw in ["@probe", "@@probe", "@probe,0644"] {
+        let address = UnixListenAddress::parse(raw).unwrap();
+        let error = UnixListener::bind(&address)
+            .await
+            .err()
+            .expect("abstract Windows bind remains guarded");
+        assert_eq!(error.to_string(), WINDOWS_ABSTRACT_UNSUPPORTED);
+        let error = unix_dial(raw)
+            .await
+            .err()
+            .expect("abstract Windows dial remains guarded");
+        assert_eq!(error.to_string(), WINDOWS_ABSTRACT_UNSUPPORTED);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn leading_nul_dials_the_same_linux_abstract_name_as_at_prefix() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let name = format!("native-nul-{}-{}", std::process::id(), uuid::Uuid::new_v4());
+    let address = UnixListenAddress::parse(&format!("@{name}")).unwrap();
+    let mut listener = UnixListener::bind(&address).await.unwrap();
+    let dial = tokio::spawn(async move { unix_dial(&format!("\0{name}")).await });
+    let (mut inbound, _, _) = bounded(listener.accept()).await.unwrap();
+    let mut outbound = bounded(dial).await.unwrap().unwrap();
+    outbound.write_all(b"nul-abstract").await.unwrap();
+    let mut bytes = [0; 12];
+    bounded(inbound.read_exact(&mut bytes)).await.unwrap();
+    assert_eq!(&bytes, b"nul-abstract");
+    inbound.shutdown().await.unwrap();
+    assert_eq!(
+        bounded(outbound.read_u8()).await.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    drop((inbound, outbound));
+    listener.close().unwrap();
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+#[tokio::test]
+async fn non_linux_at_address_uses_a_filesystem_endpoint_and_permissions() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Relative @ names are the Go builder's source-supported non-Linux spelling.
+    // A random leaf avoids changing process-wide cwd or touching existing files.
+    let path = format!(
+        "@native-path-{}-{}.sock",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    assert!(!std::path::Path::new(&path).exists());
+    let address = UnixListenAddress::parse(&format!("{path},0644")).unwrap();
+    let mut listener = UnixListener::bind(&address).await.unwrap();
+    assert!(std::path::Path::new(&path).exists());
+    let dial_path = path.clone();
+    let dial = tokio::spawn(async move { unix_dial(&dial_path).await });
+    let (mut inbound, _, _) = bounded(listener.accept()).await.unwrap();
+    let mut outbound = bounded(dial).await.unwrap().unwrap();
+    outbound.write_u8(17).await.unwrap();
+    assert_eq!(bounded(inbound.read_u8()).await.unwrap(), 17);
+    drop((inbound, outbound));
+    listener.close().unwrap();
+    assert!(!std::path::Path::new(&path).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn literal_posix_special_suffix_does_not_create_go_filemode_special_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = temp_socket("native-filemode");
+    let listener = UnixListener::bind(&UnixListenAddress::parse(&format!("{path},4755")).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    listener.close().unwrap();
 }

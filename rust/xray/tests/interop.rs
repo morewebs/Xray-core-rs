@@ -6,6 +6,7 @@
 //! No external network, Go build, shell command, or additional crate is used.
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -21,6 +22,28 @@ use std::{
 };
 
 const CASE_TIMEOUT: Duration = Duration::from_secs(20);
+#[path = "interop/environment.rs"]
+mod environment;
+#[path = "interop/fallback.rs"]
+mod fallback;
+#[path = "interop/geodata.rs"]
+mod geodata;
+#[path = "interop/handler.rs"]
+mod handler;
+#[path = "interop/outbounds.rs"]
+mod outbounds;
+#[path = "interop/routing.rs"]
+mod routing;
+#[path = "interop/shadowsocks2022_users.rs"]
+mod shadowsocks2022_users;
+#[path = "interop/shadowsocks_networks.rs"]
+mod shadowsocks_networks;
+#[path = "interop/shadowsocks_users.rs"]
+mod shadowsocks_users;
+#[path = "interop/tcp_identity.rs"]
+mod tcp_identity;
+#[path = "interop/unix.rs"]
+mod unix;
 const USER_ID: &str = "3f28f03e-2e0d-4dc9-a42e-1ea2f6d2d4ee";
 const PASSWORD: &str = "interop-only-password";
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -36,10 +59,13 @@ enum Case {
     Socks(bool),
     Http(bool),
     Vless,
+    VlessUuidAlias,
     Vmess(&'static str),
     Trojan,
     Shadowsocks(&'static str),
     VlessTls(&'static str),
+    VlessTlsPin(bool),
+    VlessTlsAlternateName,
     VlessXhttp(bool),
 }
 
@@ -282,7 +308,13 @@ fn socks_connect(
 
 fn stream_settings(case: Case, server: bool) -> Value {
     let xhttp = matches!(case, Case::VlessXhttp(_));
-    let tls = matches!(case, Case::VlessTls(_) | Case::VlessXhttp(true));
+    let tls = matches!(
+        case,
+        Case::VlessTls(_)
+            | Case::VlessTlsPin(_)
+            | Case::VlessTlsAlternateName
+            | Case::VlessXhttp(true)
+    );
     let mut value = json!({"network": if xhttp { "xhttp" } else { "tcp" }});
     if xhttp {
         value["xhttpSettings"] = json!({
@@ -304,6 +336,32 @@ fn stream_settings(case: Case, server: bool) -> Value {
         if let Case::VlessTls(version) = case {
             settings["minVersion"] = json!(version);
             settings["maxVersion"] = json!(version);
+        }
+        if let Case::VlessTlsPin(ca) = case {
+            if server && ca {
+                settings["certificates"][0]["certificate"] = json!(
+                    TEST_CERTIFICATE
+                        .lines()
+                        .chain(TEST_CA.lines())
+                        .collect::<Vec<_>>()
+                );
+            } else if !server {
+                let pem = if ca { TEST_CA } else { TEST_CERTIFICATE };
+                let certificate = rustls_pemfile::certs(&mut pem.as_bytes())
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                let pin = Sha256::digest(certificate.as_ref())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                settings["pinnedPeerCertSha256"] = json!(pin);
+                settings["certificates"] = json!([]);
+            }
+        }
+        if matches!(case, Case::VlessTlsAlternateName) && !server {
+            settings["serverName"] = json!("different-sni.xray.test");
+            settings["verifyPeerCertByName"] = json!("unmatched.xray.test,interop.xray.test");
         }
         value["tlsSettings"] = settings;
     }
@@ -330,11 +388,18 @@ fn configs(case: Case, server: SocketAddr, client: SocketAddr) -> (Value, Value)
             }
             (protocol, inbound, json!({"servers": [remote]}))
         }
-        Case::Vless | Case::VlessTls(_) | Case::VlessXhttp(_) => (
+        Case::Vless
+        | Case::VlessUuidAlias
+        | Case::VlessTls(_)
+        | Case::VlessTlsPin(_)
+        | Case::VlessTlsAlternateName
+        | Case::VlessXhttp(_) => (
             "vless",
             json!({"clients": [{"id": USER_ID}], "decryption": "none"}),
             json!({"vnext": [{"address": "127.0.0.1", "port": server.port(),
-                             "users": [{"id": USER_ID, "encryption": "none"}]}]}),
+                             "users": [{"id": if matches!(case, Case::VlessUuidAlias) {
+                                 "3f28f03e-2e0d-0123-a42e-1ea2f6d2d4ee"
+                             } else { USER_ID }, "encryption": "none"}]}]}),
         ),
         Case::Vmess(security) => (
             "vmess",
@@ -470,6 +535,11 @@ interop!(rust_to_go_http, go_to_rust_http, Case::Http(false));
 interop!(rust_to_go_http_auth, go_to_rust_http_auth, Case::Http(true));
 interop!(rust_to_go_vless, go_to_rust_vless, Case::Vless);
 interop!(
+    rust_to_go_vless_uuid_alias,
+    go_to_rust_vless_uuid_alias,
+    Case::VlessUuidAlias
+);
+interop!(
     rust_to_go_vmess_aes128,
     go_to_rust_vmess_aes128,
     Case::Vmess("aes-128-gcm")
@@ -496,6 +566,11 @@ interop!(
     Case::Shadowsocks("chacha20-ietf-poly1305")
 );
 interop!(
+    rust_to_go_ss_xchacha,
+    go_to_rust_ss_xchacha,
+    Case::Shadowsocks("xchacha20-ietf-poly1305")
+);
+interop!(
     rust_to_go_ss2022_aes128,
     go_to_rust_ss2022_aes128,
     Case::Shadowsocks("2022-blake3-aes-128-gcm")
@@ -507,6 +582,21 @@ interop!(
 );
 interop!(rust_to_go_tls12, go_to_rust_tls12, Case::VlessTls("1.2"));
 interop!(rust_to_go_tls13, go_to_rust_tls13, Case::VlessTls("1.3"));
+interop!(
+    rust_to_go_tls_leaf_pin,
+    go_to_rust_tls_leaf_pin,
+    Case::VlessTlsPin(false)
+);
+interop!(
+    rust_to_go_tls_ca_pin,
+    go_to_rust_tls_ca_pin,
+    Case::VlessTlsPin(true)
+);
+interop!(
+    rust_to_go_tls_alternate_name,
+    go_to_rust_tls_alternate_name,
+    Case::VlessTlsAlternateName
+);
 interop!(rust_to_go_xhttp, go_to_rust_xhttp, Case::VlessXhttp(false));
 interop!(
     rust_to_go_xhttp_tls,
@@ -548,3 +638,15 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgnkEGjkvE1zIzW0AI
 rQ3iDjDwzkBKdgepmnwi3zRZ2I+gZfbqpY7lqtsXoOdRIH30AIOkQecX
 -----END PRIVATE KEY-----
 "#;
+
+#[path = "interop/fakedns.rs"]
+mod fakedns;
+
+#[path = "interop/http_attrs.rs"]
+mod http_attrs;
+
+#[path = "interop/remote_unix.rs"]
+mod remote_unix;
+
+#[path = "interop/webhook.rs"]
+mod webhook;

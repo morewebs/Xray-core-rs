@@ -1,7 +1,8 @@
 # Project X
 
-The native Rust migration is complete; the Go reference implementation has
-been removed from the tree (it remains in the git history). See
+This checkout builds the native Rust implementation. Full Go feature and
+platform parity is still being completed; removing Go sources did not establish
+that parity. The Go reference remains in pinned git history for independent tests. See
 [rust/README.md](rust/README.md) for build instructions and
 [rust/MIGRATION.md](rust/MIGRATION.md) for the parity status.
 
@@ -55,6 +56,11 @@ been removed from the tree (it remains in the git history). See
 [Project XHTTP](https://t.me/projectXhttp) (Persian)
 
 ## Installation
+
+These links describe upstream Xray distributions and community integrations.
+They are not verified installers for this experimental Rust build. Build this
+checkout with [Cargo](#native-rust-compilation), or use its
+[native packaging instructions](rust/notes/PACKAGING.md).
 
 - Linux Script
   - [XTLS/Xray-install](https://github.com/XTLS/Xray-install) (**Official**)
@@ -190,17 +196,21 @@ been removed from the tree (it remains in the git history). See
 ## Credits
 
 - [Xray-core v1.0.0](https://github.com/XTLS/Xray-core/releases/tag/v1.0.0) was forked from [v2fly-core 9a03cc5](https://github.com/v2fly/v2ray-core/commit/9a03cc5c98d04cc28320fcee26dbc236b3291256), and we have made & accumulated a huge number of enhancements over time, check [the release notes for each version](https://github.com/XTLS/Xray-core/releases).
-- For third-party projects used in [Xray-core](https://github.com/XTLS/Xray-core), check your local or [the latest go.mod](https://github.com/XTLS/Xray-core/blob/main/go.mod).
+- Rust dependencies are listed in [Cargo.toml](Cargo.toml) and pinned in [Cargo.lock](Cargo.lock).
 
 ### Bundled Third-Party Components Redistribution
 
-**Certain optional features dynamically load third-party components. These optional components are separate works distributed under their own licenses, and are bundled into the ZIP package for ease of use. Users may replace these components under the licenses from these components.**
+The upstream Go release described below bundled optional components under
+their own licenses. Current experimental Rust archives do not bundle Wintun;
+their contents and platform limitations are documented in
+[packaging notes](rust/notes/PACKAGING.md).
 
 These components include:
 
 #### Wintun
 
-This distribution contains unmodified official precompiled and pre-signed Wintun binaries.
+Upstream Go Windows distributions included unmodified official precompiled and
+pre-signed Wintun binaries.
 
 - Project: Wintun
 - Copyright: Copyright (C) 2018-2021 WireGuard LLC. All Rights Reserved.
@@ -213,41 +223,37 @@ This distribution contains unmodified official precompiled and pre-signed Wintun
   - Windows AArch64 (windows-arm64)
 - Notes: Wintun is an optional runtime-loaded component only used for TUN inbound functionality on supported Windows platforms.
 
-## One-line Compilation
+## Native Rust compilation
 
 ### Windows (PowerShell)
 
 ```powershell
-$env:CGO_ENABLED=0
-go build -o xray.exe -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -v ./main
+cargo build --release --locked
+.\target\release\xray.exe version
 ```
 
 ### Linux / macOS
 
 ```bash
-CGO_ENABLED=0 go build -o xray -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -v ./main
+cargo build --release --locked
+./target/release/xray version
 ```
 
-### Reproducible Releases
+Requires Rust 1.89 or newer and the native linker/C toolchain. Package native
+builds with `python rust/packaging/package.py build`; package metadata records
+source and toolchain versions. See [packaging notes](rust/notes/PACKAGING.md) for
+configured targets and remaining platform coverage. A locked dependency graph
+alone does not guarantee byte-identical binaries.
 
-Make sure that you are using the same Go version, and remember to set the git commit id (7 bytes):
+Run independent Go/Rust tests with Python 3.12+, Go, and repository history:
 
-```bash
-CGO_ENABLED=0 go build -o xray -trimpath -buildvcs=false -gcflags="all=-l=4" -ldflags="-X github.com/xtls/xray-core/core.build=REPLACE -s -w -buildid=" -v ./main
+```sh
+python -B rust/interop/run.py
 ```
 
-For Android:
-
-```bash
-GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC=/path/to/aarch64-linux-android24-clang go build -o xray -trimpath -buildvcs=false -gcflags="all=-l=4" -ldflags="-X github.com/xtls/xray-core/core.build=REPLACE -s -w -buildid= -checklinkname=0" -v ./main
-GOOS=android GOARCH=amd64 CGO_ENABLED=1 CC=/path/to/x86_64-linux-android24-clang go build -o xray -trimpath -buildvcs=false -gcflags="all=-l=4" -ldflags="-X github.com/xtls/xray-core/core.build=REPLACE -s -w -buildid= -checklinkname=0" -v ./main
-```
-
-If you are compiling a 32-bit MIPS/MIPSLE target, use this command instead:
-
-```bash
-CGO_ENABLED=0 go build -o xray -trimpath -buildvcs=false -gcflags="-l=4" -ldflags="-X github.com/xtls/xray-core/core.build=REPLACE -s -w -buildid=" -v ./main
-```
+This builds the Go executable and four peers from pinned pre-removal history in
+a temporary directory, then runs the actual exchanges. The production Rust
+executable uses no Go subprocess or FFI.
 
 ## Stargazers over time
 

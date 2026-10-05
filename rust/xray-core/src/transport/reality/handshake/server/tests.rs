@@ -1,7 +1,8 @@
 use std::time::UNIX_EPOCH;
 
-use super::super::{self as client_side, ClientConfig, EphemeralKeys};
+use super::super::{ClientConfig, EphemeralKeys};
 use super::*;
+use crate::transport::reality::handshake as client_side;
 use crate::transport::reality::{RealityAuthKey, authenticated_client_hello};
 
 fn config() -> ServerConfig {

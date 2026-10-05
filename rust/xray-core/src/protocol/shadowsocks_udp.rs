@@ -109,37 +109,49 @@ fn decode_destination(input: &mut &[u8], legacy: bool) -> io::Result<Destination
 fn crypt_aead(
     kind: CipherKind,
     key: &[u8],
-    nonce: &[u8; 12],
+    nonce: &[u8],
     input: &[u8],
     encrypt: bool,
 ) -> io::Result<Vec<u8>> {
+    if nonce.len() != kind.nonce_len() {
+        return Err(invalid("invalid legacy Shadowsocks nonce length"));
+    }
     let mut out = input.to_vec();
     let result = match kind {
         CipherKind::Aes128Gcm => {
             let cipher =
                 Aes128Gcm::new_from_slice(key).map_err(|_| invalid("invalid AES-128 key"))?;
             if encrypt {
-                cipher.encrypt_in_place(nonce.into(), b"", &mut out)
+                cipher.encrypt_in_place(aes_gcm::Nonce::from_slice(nonce), b"", &mut out)
             } else {
-                cipher.decrypt_in_place(nonce.into(), b"", &mut out)
+                cipher.decrypt_in_place(aes_gcm::Nonce::from_slice(nonce), b"", &mut out)
             }
         }
         CipherKind::Aes256Gcm => {
             let cipher =
                 Aes256Gcm::new_from_slice(key).map_err(|_| invalid("invalid AES-256 key"))?;
             if encrypt {
-                cipher.encrypt_in_place(nonce.into(), b"", &mut out)
+                cipher.encrypt_in_place(aes_gcm::Nonce::from_slice(nonce), b"", &mut out)
             } else {
-                cipher.decrypt_in_place(nonce.into(), b"", &mut out)
+                cipher.decrypt_in_place(aes_gcm::Nonce::from_slice(nonce), b"", &mut out)
             }
         }
         CipherKind::ChaCha20Poly1305 => {
             let cipher = ChaCha20Poly1305::new_from_slice(key)
                 .map_err(|_| invalid("invalid ChaCha20 key"))?;
             if encrypt {
-                cipher.encrypt_in_place(nonce.into(), b"", &mut out)
+                cipher.encrypt_in_place(chacha20poly1305::Nonce::from_slice(nonce), b"", &mut out)
             } else {
-                cipher.decrypt_in_place(nonce.into(), b"", &mut out)
+                cipher.decrypt_in_place(chacha20poly1305::Nonce::from_slice(nonce), b"", &mut out)
+            }
+        }
+        CipherKind::XChaCha20Poly1305 => {
+            let cipher = XChaCha20Poly1305::new_from_slice(key)
+                .map_err(|_| invalid("invalid XChaCha20 key"))?;
+            if encrypt {
+                cipher.encrypt_in_place(chacha20poly1305::XNonce::from_slice(nonce), b"", &mut out)
+            } else {
+                cipher.decrypt_in_place(chacha20poly1305::XNonce::from_slice(nonce), b"", &mut out)
             }
         }
     };
@@ -194,7 +206,13 @@ impl LegacyCipher {
             return Err(invalid("legacy UDP packet too large"));
         }
         plain.extend_from_slice(payload);
-        let body = crypt_aead(self.kind, &subkey, &[0; 12], &plain, true)?;
+        let body = crypt_aead(
+            self.kind,
+            &subkey,
+            &[0; 24][..self.kind.nonce_len()],
+            &plain,
+            true,
+        )?;
         plain.zeroize();
         let mut out = salt.to_vec();
         out.extend_from_slice(&body);
@@ -223,7 +241,7 @@ impl LegacyCipher {
         let plain = Zeroizing::new(crypt_aead(
             self.kind,
             &subkey,
-            &[0; 12],
+            &[0; 24][..self.kind.nonce_len()],
             &packet[salt_len..],
             false,
         )?);
@@ -1023,6 +1041,26 @@ mod tests {
                 assert!(codec.open(&bad).is_err());
             }
         }
+    }
+
+    #[test]
+    fn xchacha_legacy_udp_authenticates_full_datagram_and_rejects_replay() {
+        let kind = CipherKind::XChaCha20Poly1305;
+        let target = Destination::new("203.0.113.7", 5353).unwrap();
+        let cipher = LegacyCipher::from_password(kind, b"udp xchacha password");
+        let wire = cipher
+            .seal_with_salt(&target, b"xchacha datagram", &[9; 32])
+            .unwrap();
+        assert_eq!(cipher.open(&wire).unwrap().payload, b"xchacha datagram");
+        for index in 0..wire.len() {
+            let mut bad = wire.clone();
+            bad[index] ^= 1;
+            assert!(cipher.open(&bad).is_err(), "unauthenticated byte {index}");
+        }
+        let mut session = LegacyUdp::new(cipher);
+        let now = Instant::now();
+        assert_eq!(session.decode(&wire, now).unwrap().destination, target);
+        assert!(session.decode(&wire, now).is_err());
     }
 
     #[test]

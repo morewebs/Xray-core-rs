@@ -98,6 +98,7 @@ fn user() -> HysteriaUser {
 fn server_options() -> HysteriaServerOptions {
     HysteriaServerOptions {
         users: vec![user()],
+        validator: None,
         auth: String::new(),
         masquerade: Masquerade::NotFound,
         udp_idle_timeout: Duration::from_secs(60),
@@ -247,6 +248,89 @@ async fn outbound_udp_sessions_echo_back_through_the_seam() {
     })
     .await
     .expect("the outbound UDP test timed out");
+}
+
+#[tokio::test]
+async fn outbound_udp_reassembles_fragmented_replies_between_small_packets() {
+    timeout(ENVELOPE, async {
+        let (address, client_tls) = spawn_echo_server().await;
+        let outbound = Arc::new(HysteriaOutbound::new(dialer(address, client_tls, "secret")));
+        let (send, packets) = mpsc::channel(8);
+        let (responses, mut receive) = mpsc::channel(8);
+        let relay = tokio::spawn(async move {
+            outbound
+                .process_udp(
+                    &Destination::new("dns.example.net", 53).unwrap(),
+                    packets,
+                    responses,
+                )
+                .await
+        });
+        for payload in [
+            b"before".to_vec(),
+            (0..1800).map(|index| (index % 251) as u8).collect(),
+            b"after".to_vec(),
+        ] {
+            send.send(payload.clone()).await.unwrap();
+            assert_eq!(
+                timeout(WAIT, receive.recv()).await.unwrap().unwrap(),
+                payload
+            );
+        }
+        drop(send);
+        timeout(WAIT, relay).await.unwrap().unwrap().unwrap();
+        assert!(timeout(WAIT, receive.recv()).await.unwrap().is_none());
+    })
+    .await
+    .expect("fragmented UDP session did not finish");
+}
+
+#[tokio::test]
+async fn aborting_one_udp_session_releases_both_pumps_and_keeps_its_peer_alive() {
+    timeout(ENVELOPE, async {
+        let (address, client_tls) = spawn_echo_server().await;
+        let outbound = Arc::new(HysteriaOutbound::new(dialer(address, client_tls, "secret")));
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let (send, packets) = mpsc::channel(8);
+            let (responses, receive) = mpsc::channel(8);
+            let outbound = outbound.clone();
+            let task = tokio::spawn(async move {
+                outbound
+                    .process_udp(
+                        &Destination::new("dns.example.net", 53).unwrap(),
+                        packets,
+                        responses,
+                    )
+                    .await
+            });
+            sessions.push((send, receive, task));
+        }
+        for (send, receive, _) in &mut sessions {
+            send.send(b"admitted".to_vec()).await.unwrap();
+            assert_eq!(
+                timeout(WAIT, receive.recv()).await.unwrap().unwrap(),
+                b"admitted"
+            );
+        }
+        let (send, mut receive, task) = sessions.remove(0);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        timeout(WAIT, send.closed()).await.unwrap();
+        assert!(timeout(WAIT, receive.recv()).await.unwrap().is_none());
+
+        let (send, mut receive, task) = sessions.pop().unwrap();
+        send.send(b"still alive".to_vec()).await.unwrap();
+        assert_eq!(
+            timeout(WAIT, receive.recv()).await.unwrap().unwrap(),
+            b"still alive"
+        );
+        drop(send);
+        timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+        assert!(timeout(WAIT, receive.recv()).await.unwrap().is_none());
+    })
+    .await
+    .expect("UDP cancellation did not release the session");
 }
 
 #[tokio::test]
@@ -561,4 +645,368 @@ async fn hysteria_outbound_relays_through_two_runtimes() {
     })
     .await
     .expect("the two-runtime outbound test timed out");
+}
+#[tokio::test]
+async fn shared_user_validator_changes_new_quic_auth_without_dropping_existing_sessions() {
+    timeout(ENVELOPE, async {
+        use xray_core::{
+            proto::xray::{
+                common::{protocol::User, serial::TypedMessage},
+                proxy::hysteria::account::Account,
+            },
+            protocol::hysteria_runtime::HysteriaUserValidator,
+        };
+        let (server_tls, client_tls) = loopback_tls();
+        let validator = Arc::new(HysteriaUserValidator::default());
+        let options = HysteriaServerOptions {
+            users: Vec::new(),
+            validator: Some(validator.clone()),
+            auth: "fallback".into(),
+            ..server_options()
+        };
+        let mut listener =
+            HysteriaEndpointListener::bind("127.0.0.1:0".parse().unwrap(), server_tls, options)
+                .unwrap();
+        let address = listener.local_addr();
+        let inbound = Arc::new(HysteriaInbound::new(Arc::new(EchoSeam)));
+        let server = tokio::spawn(async move {
+            while let Some(connection) = listener.accept().await {
+                let inbound = inbound.clone();
+                tokio::spawn(async move {
+                    let _ = inbound.serve_connection(connection).await;
+                });
+            }
+        });
+        let fallback = dialer(address, client_tls.clone(), "fallback")
+            .connect()
+            .await
+            .unwrap();
+        assert!(fallback.peer_capabilities().udp_enabled);
+        fallback.close();
+        validator
+            .add(User {
+                email: "Live".into(),
+                level: 3,
+                account: Some(TypedMessage::pack(&Account {
+                    auth: "added".into(),
+                })),
+            })
+            .unwrap();
+        assert!(
+            dialer(address, client_tls.clone(), "fallback")
+                .connect()
+                .await
+                .is_err(),
+            "populated validator must disable transport-secret fallback"
+        );
+        let accepted = dialer(address, client_tls.clone(), "added")
+            .connect()
+            .await
+            .unwrap();
+        validator.remove("live");
+        assert_eq!(validator.count(), 1, "Go email lookup is case sensitive");
+        validator.remove("Live");
+        assert_eq!(validator.count(), 0);
+        assert!(
+            dialer(address, client_tls.clone(), "added")
+                .connect()
+                .await
+                .is_err()
+        );
+        // Existing QUIC authentication remains valid after user removal, like Go.
+        let mut stream = accepted.open_tcp("echo.example:443").await.unwrap();
+        stream.write_all(b"still-live").await.unwrap();
+        let mut reply = [0; 10];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"still-live");
+        accepted.close();
+        let fallback = dialer(address, client_tls, "fallback")
+            .connect()
+            .await
+            .unwrap();
+        assert!(fallback.peer_capabilities().udp_enabled);
+        fallback.close();
+        server.abort();
+    })
+    .await
+    .expect("live validator QUIC lifecycle bounded");
+}
+
+#[tokio::test]
+async fn empty_hysteria_inbound_authenticates_first_user_added_through_handler_api() {
+    timeout(ENVELOPE, async {
+        use xray_core::proto::xray::{
+            app::proxyman::command::{
+                AddUserOperation, AlterInboundRequest, GetInboundUserRequest,
+                RemoveUserOperation, handler_service_client::HandlerServiceClient,
+            },
+            common::{protocol::User, serial::TypedMessage},
+            proxy::hysteria::account::Account,
+        };
+        let echo = TcpEcho::start().await;
+        let (server_tls, client_tls) = json_tls_pair();
+        let config = Config::from_json(&json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"tag":"hy-in","protocol":"hysteria",
+                "settings":{"version":2,"users":[]},"streamSettings":hysteria_stream(server_tls,reno())}],
+            "outbounds":[{"protocol":"freedom","settings":{"finalRules":[
+                {"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":echo.address.port()}]}}],
+            "api":{"tag":"management","listen":"127.0.0.1:0","services":["HandlerService"]}
+        }).to_string()).unwrap();
+        let server = Server::start(config).await.expect("Go permits a non-nil empty validator");
+        let address = server.local_addresses()[0];
+        let tls: config_tls::TlsSettings = serde_json::from_value(client_tls).unwrap();
+        let make_dialer = || client_dialer(
+            &Destination::new("127.0.0.1", address.port()).unwrap(),
+            "hysteria.test", (*tls.build_client_config().unwrap()).clone(),
+            "first-user", 0, NativeCongestion::QuinnNewReno,
+        );
+        let mut client = HandlerServiceClient::connect(format!("http://{}",server.api_address().unwrap())).await.unwrap();
+        let query = || GetInboundUserRequest {tag:"hy-in".into(),email:String::new()};
+        assert_eq!(client.get_inbound_users_count(query()).await.unwrap().into_inner().count,0);
+        assert!(make_dialer().connect().await.is_err(), "empty validator denies unknown credentials");
+        client.alter_inbound(AlterInboundRequest {tag:"hy-in".into(),operation:Some(TypedMessage::pack(
+            &AddUserOperation {user:Some(User {email:"First".into(),level:3,account:Some(TypedMessage::pack(
+                &Account {auth:"first-user".into()}))})}
+        ))}).await.unwrap();
+        assert_eq!(client.get_inbound_users_count(query()).await.unwrap().into_inner().count,1);
+        let accepted = make_dialer().connect().await.expect("live API add admits first QUIC authentication");
+        assert!(accepted.peer_capabilities().udp_enabled);
+        client.alter_inbound(AlterInboundRequest {tag:"hy-in".into(),operation:Some(TypedMessage::pack(
+            &RemoveUserOperation {email:"First".into()}
+        ))}).await.unwrap();
+        assert_eq!(client.get_inbound_users_count(query()).await.unwrap().into_inner().count,0);
+        assert!(make_dialer().connect().await.is_err());
+        let mut stream = accepted.open_tcp(&echo.address.to_string()).await.unwrap();
+        stream.write_all(b"accepted-before-removal").await.unwrap();
+        let mut reply = [0;23];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply,b"accepted-before-removal");
+        accepted.close();
+        server.shutdown().await.unwrap();
+    }).await.expect("API first-user lifecycle remains bounded");
+}
+
+#[tokio::test]
+async fn runtime_udp_retains_first_target_and_authenticated_user_accounting() {
+    timeout(ENVELOPE, async {
+        use tokio::{net::UdpSocket, task::JoinSet};
+        use xray_core::{
+            api::wire::{GetStatsRequest, stats_service_client::StatsServiceClient},
+            protocol::hysteria::UdpMessage,
+        };
+        let mut echoes = JoinSet::new();
+        let mut targets = Vec::new();
+        for marker in [b'A', b'B'] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            targets.push(socket.local_addr().unwrap());
+            echoes.spawn(async move {
+                let mut buffer = [0; 2048];
+                loop {
+                    let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                    let mut reply = vec![marker];
+                    reply.extend_from_slice(&buffer[..size]);
+                    socket.send_to(&reply, peer).await.unwrap();
+                }
+            });
+        }
+        let (server_tls, client_tls) = json_tls_pair();
+        let config = Config::from_json(&json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"tag":"hy-user","protocol":"hysteria",
+                "settings":{"version":2,"users":[{"auth":"secret","email":"udp@example","level":3}]},
+                "streamSettings":hysteria_stream(server_tls,reno())}],
+            "outbounds":[{"tag":"deny","protocol":"blackhole"},
+                {"tag":"user-route","protocol":"freedom","settings":{"finalRules":[
+                    {"action":"allow","network":"udp","ip":["127.0.0.1/32"],"port":format!("{},{}",targets[0].port(),targets[1].port())}]}}],
+            "routing":{"rules":[{"type":"field","user":["udp@example"],"outboundTag":"user-route"}]},
+            "policy":{"levels":{"3":{"statsUserUplink":true,"statsUserDownlink":true}}},
+            "stats":{},"api":{"tag":"management","listen":"127.0.0.1:0","services":["StatsService"]}
+        }).to_string()).unwrap();
+        let server = Server::start(config).await.unwrap();
+        let tls: config_tls::TlsSettings = serde_json::from_value(client_tls).unwrap();
+        let connection = client_dialer(
+            &Destination::from(server.local_addresses()[0]), "hysteria.test",
+            (*tls.build_client_config().unwrap()).clone(), "secret", 0,
+            NativeCongestion::QuinnNewReno,
+        ).connect().await.unwrap();
+        // A later destination on the same session must still use the first
+        // DispatchLink and its source socket, as Go's Hysteria dispatcher does.
+        for (packet_id, target) in targets.iter().enumerate() {
+            connection.send_udp(UdpMessage {
+                session_id: 19, packet_id: packet_id as u16,
+                fragment_id: 0, fragment_count: 1,
+                address: target.to_string(), payload: b"user-packet".to_vec(),
+            }).unwrap();
+            let reply = timeout(WAIT, connection.receive_udp_fragment()).await.unwrap().unwrap();
+            assert_eq!(reply.session_id, 19);
+            assert_eq!(reply.payload, b"Auser-packet");
+        }
+        let mut stats = StatsServiceClient::connect(format!("http://{}",server.api_address().unwrap())).await.unwrap();
+        for (direction, expected) in [("uplink", 22), ("downlink", 24)] {
+            let counter = stats.get_stats(GetStatsRequest {
+                name: format!("user>>>udp@example>>>traffic>>>{direction}"), reset: false,
+            }).await.unwrap().into_inner().stat.unwrap();
+            assert_eq!(counter.value, expected);
+        }
+        server.shutdown().await.unwrap();
+        assert!(timeout(WAIT, connection.receive_udp_fragment()).await.unwrap().is_err());
+        echoes.abort_all();
+        while echoes.join_next().await.is_some() {}
+    }).await.expect("authenticated Hysteria UDP routing/accounting/shutdown bounded");
+}
+
+#[tokio::test]
+async fn closing_old_udp_session_after_redial_keeps_reused_session_id_alive() {
+    timeout(ENVELOPE, async {
+        use tokio_util::sync::CancellationToken;
+        let (server_tls, client_tls) = loopback_tls();
+        let mut listener = HysteriaEndpointListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            server_tls,
+            server_options(),
+        )
+        .unwrap();
+        let address = listener.local_addr();
+        let server_stop = CancellationToken::new();
+        let stop = server_stop.clone();
+        let (accepted, mut connections) = mpsc::channel(8);
+        let server = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            loop {
+                let connection = tokio::select! {
+                    _ = stop.cancelled() => break,
+                    connection = listener.accept() => connection.unwrap(),
+                };
+                let close = CancellationToken::new();
+                accepted.send(close.clone()).await.unwrap();
+                tasks.spawn(async move {
+                    let inbound = HysteriaInbound::new(Arc::new(EchoSeam));
+                    tokio::select! {
+                        _ = close.cancelled() => (),
+                        result = inbound.serve_connection(connection) => { result.unwrap(); },
+                    }
+                });
+            }
+        });
+        let outbound = Arc::new(HysteriaOutbound::new(dialer(address, client_tls, "secret")));
+        let (old_send, old_packets) = mpsc::channel(8);
+        let (old_responses, mut old_receive) = mpsc::channel(1);
+        let old_outbound = outbound.clone();
+        let old = tokio::spawn(async move {
+            old_outbound
+                .process_udp(
+                    &Destination::new("old.example", 53).unwrap(),
+                    old_packets,
+                    old_responses,
+                )
+                .await
+        });
+        old_send.send(b"first".to_vec()).await.unwrap();
+        assert_eq!(
+            timeout(WAIT, old_receive.recv()).await.unwrap().unwrap(),
+            b"first"
+        );
+        // Fill the response channel, then block its pump. The old process
+        // remains alive across reconnect, so its eventual Drop races a new ID1.
+        old_send.send(b"queued".to_vec()).await.unwrap();
+        old_send.send(b"blocked".to_vec()).await.unwrap();
+        timeout(WAIT, async {
+            while old_receive.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        timeout(WAIT, connections.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .cancel();
+        // TCP's cached-session retry also forces an observed reconnect before
+        // the next UDP allocation resets its session-ID namespace.
+        let mut stream = outbound
+            .open_stream(&Destination::new("probe.example", 443).unwrap())
+            .await
+            .unwrap();
+        stream.write_all(b"redial").await.unwrap();
+        let mut reply = [0; 6];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"redial");
+        let (send, packets) = mpsc::channel(8);
+        let (responses, mut receive) = mpsc::channel(8);
+        let new_outbound = outbound.clone();
+        let new = tokio::spawn(async move {
+            new_outbound
+                .process_udp(
+                    &Destination::new("new.example", 53).unwrap(),
+                    packets,
+                    responses,
+                )
+                .await
+        });
+        send.send(b"before teardown".to_vec()).await.unwrap();
+        assert_eq!(
+            timeout(WAIT, receive.recv()).await.unwrap().unwrap(),
+            b"before teardown"
+        );
+        assert!(
+            !old.is_finished(),
+            "old response pump must still be blocked during ID reuse"
+        );
+        old.abort();
+        let _ = old.await;
+        drop(old_send);
+        drop(old_receive);
+        send.send(b"after teardown".to_vec()).await.unwrap();
+        assert_eq!(
+            timeout(WAIT, receive.recv()).await.unwrap().unwrap(),
+            b"after teardown"
+        );
+        drop(send);
+        timeout(WAIT, new).await.unwrap().unwrap().unwrap();
+        server_stop.cancel();
+        timeout(WAIT, server).await.unwrap().unwrap();
+    })
+    .await
+    .expect("UDP redial and old-generation teardown bounded");
+}
+
+#[tokio::test]
+async fn dropping_one_inbound_connection_closes_its_pumps_and_keeps_listener_alive() {
+    timeout(ENVELOPE, async {
+        let (server_tls, client_tls) = loopback_tls();
+        let mut listener = HysteriaEndpointListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            server_tls,
+            server_options(),
+        )
+        .unwrap();
+        let address = listener.local_addr();
+        let first = dialer(address, client_tls.clone(), "secret")
+            .connect()
+            .await
+            .unwrap();
+        let accepted = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        drop(accepted);
+        assert!(
+            timeout(WAIT, first.receive_udp_fragment())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let second = dialer(address, client_tls, "secret")
+            .connect()
+            .await
+            .unwrap();
+        assert!(second.peer_capabilities().udp_enabled);
+        let accepted = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        drop(accepted);
+        assert!(
+            timeout(WAIT, second.receive_udp_fragment())
+                .await
+                .unwrap()
+                .is_err()
+        );
+    })
+    .await
+    .expect("inbound connection cancellation must release QUIC child tasks");
 }

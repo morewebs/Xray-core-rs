@@ -1,13 +1,17 @@
 # Rust migration documentation
 
-**PAUSED at the user's request. The project is not fully converted to Rust.**
+Migration work resumed at the user's request on September 29, 2026. Full Go
+feature and platform parity is not established. See
+[MIGRATION_STATUS.md](MIGRATION_STATUS.md) for the current audit and validation
+boundary, and [rust/MIGRATION.md](../rust/MIGRATION.md) for completion criteria.
 
-Pause checkpoint: **September 19, 2026, 21:34:47 BST (UTC+01:00)**.
-Implementation, builds, tests, and new migration assignments are stopped.
-Work after that checkpoint is documentation only. Resume only on a new request.
+The September 19 pause documents below are preserved historical checkpoints.
+Their pause instructions, source inventory, pending tests and binary sizes
+describe that snapshot, not current authorization or current test results.
 
 | Document | Purpose |
 |---|---|
+| [MIGRATION_STATUS.md](MIGRATION_STATUS.md) | Current audit and validation boundary |
 | [RUST_MIGRATION_HANDOFF.md](RUST_MIGRATION_HANDOFF.md) | Workspace, architecture, delivered functionality, ownership and exact stopping state |
 | [VALIDATION.md](VALIDATION.md) | Actual evidence, pending tests, reference artifacts and future commands |
 | [REMAINING_WORK.md](REMAINING_WORK.md) | Known defects, next priorities and remaining full-parity work |
@@ -17,15 +21,10 @@ Work after that checkpoint is documentation only. Resume only on a new request.
 | [WORKSPACE_SNAPSHOT.md](WORKSPACE_SNAPSHOT.md) | Repository state, source counts/hashes, artifacts and pause verification |
 | [rust-file-inventory.json](rust-file-inventory.json) | Machine-readable source inventory with SHA-256 hashes |
 
-The final tree has **not** passed a complete build/test/lint run. Historical
-passes apply to earlier snapshots. The last workspace check failed on a
-protobuf HTTP Upgrade type name. That name was subsequently corrected, but
-the correction and final TLS/protobuf changes have not been compiled.
+The production tree contains Rust and compatibility protobuf schemas. Go
+sources are preserved in pinned git history; test-only Go executables are
+built independently by [rust/interop/run.py](../rust/interop/run.py). The
+production Rust executable does not invoke Go through subprocesses or FFI.
 
-Original Go code and Go releases are preserved. The Rust implementation does
-not invoke Go through subprocesses or FFI. Go executables listed here are
-test references only.
-
-Detailed module notes remain in [rust/notes](../rust/notes). Some older notes
-predate the pause. Use these handoffs to resolve status differences.
-
+Detailed module notes remain in [rust/notes](../rust/notes). Dated passes apply
+only to the tested snapshot and scope.

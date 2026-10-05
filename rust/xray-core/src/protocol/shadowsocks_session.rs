@@ -1,7 +1,10 @@
 //! Destination headers and authenticated salt admission for legacy AEAD TCP.
+mod drain;
+mod users;
 use super::{
     Reply, Request,
-    shadowsocks::{AeadReader, AeadWriter, CipherKind, password_to_key},
+    shadowsocks::{AeadReader, AeadWriter, CipherKind, authenticates_prefix, password_to_key},
+    shadowsocks_udp::{LegacyCipher, LegacyUdp},
 };
 use crate::{
     address::Destination,
@@ -14,7 +17,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+pub use users::UserValidator;
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -26,8 +30,10 @@ struct ReplayCache {
 pub struct Account {
     pub kind: CipherKind,
     pub email: String,
+    pub level: u32,
     key: Arc<Zeroizing<Vec<u8>>>,
     salts: Arc<Mutex<ReplayCache>>,
+    udp: Arc<Mutex<LegacyUdp>>,
 }
 impl fmt::Debug for Account {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -48,12 +54,53 @@ impl Account {
 
     pub fn new(kind: CipherKind, password: &str, email: String) -> Result<Self> {
         ensure!(!password.is_empty(), "Shadowsocks password is required");
+        Self::from_password(kind, password, email, 0)
+    }
+    /// Go's protobuf AsAccount accepts empty passwords and ignores IvCheck.
+    pub(crate) fn from_wire(user: &crate::proto::xray::common::protocol::User) -> Result<Self> {
+        let account = user
+            .account
+            .as_ref()
+            .context("Account is missing")?
+            .unpack::<crate::proto::xray::proxy::shadowsocks::Account>()?;
+        let kind = match account.cipher_type {
+            5 => CipherKind::Aes128Gcm,
+            6 => CipherKind::Aes256Gcm,
+            7 => CipherKind::ChaCha20Poly1305,
+            8 => CipherKind::XChaCha20Poly1305,
+            other => anyhow::bail!("unsupported Shadowsocks cipher {other}"),
+        };
+        Self::from_password(kind, &account.password, user.email.clone(), user.level)
+    }
+    fn from_password(kind: CipherKind, password: &str, email: String, level: u32) -> Result<Self> {
+        let key = password_to_key(kind, password.as_bytes());
+        let udp = LegacyUdp::new(LegacyCipher::from_key(kind, &key)?);
         Ok(Self {
             kind,
             email,
-            key: Arc::new(password_to_key(kind, password.as_bytes())),
+            level,
+            key: Arc::new(key),
             salts: Arc::new(Mutex::new(ReplayCache::default())),
+            udp: Arc::new(Mutex::new(udp)),
         })
+    }
+    pub fn with_level(mut self, level: u32) -> Self {
+        self.level = level;
+        self
+    }
+    pub fn decode_udp(&self, wire: &[u8]) -> std::io::Result<super::udp::Datagram> {
+        self.udp
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .decode(wire, Instant::now())
+    }
+    pub fn encode_udp(&self, origin: &Destination, payload: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.udp.lock().unwrap_or_else(|p| p.into_inner()).encode(
+            origin,
+            payload,
+            Instant::now(),
+            &mut rand::rngs::OsRng,
+        )
     }
     fn admit_salt(&self, salt: &[u8]) -> Result<()> {
         let mut cache = self
@@ -79,31 +126,146 @@ impl Account {
         Ok(())
     }
 }
+
+/// Match Go's bounded first-50-byte authentication and consult the live
+/// ordered user list after those credential bytes have arrived.
+pub async fn accept_users(
+    mut stream: BoxStream,
+    users: &UserValidator,
+) -> Result<(BoxStream, Request)> {
+    let mut drainer = users.failure_drainer();
+    let mut prefix = vec![0; 50];
+    let mut received = 0;
+    while received < prefix.len() {
+        match stream.read(&mut prefix[received..]).await {
+            Ok(0) => {
+                drainer.acknowledge(received);
+                return Err(drainer
+                    .reject(
+                        &mut stream,
+                        anyhow::anyhow!("failed to read 50 bytes: unexpected EOF"),
+                    )
+                    .await);
+            }
+            Ok(count) => received += count,
+            Err(error) => {
+                drainer.acknowledge(received);
+                return Err(drainer
+                    .reject(
+                        &mut stream,
+                        anyhow::Error::new(error).context("failed to read 50 bytes"),
+                    )
+                    .await);
+            }
+        }
+    }
+    let account = users
+        .accounts()
+        .into_iter()
+        .find(|account| authenticates_prefix(account.kind, &account.key, &prefix));
+    let Some(account) = account else {
+        drainer.acknowledge(received);
+        return Err(drainer
+            .reject(
+                &mut stream,
+                anyhow::anyhow!("failed to match a Shadowsocks user"),
+            )
+            .await);
+    };
+    let (read, write) = tokio::io::split(stream);
+    let reader = std::io::Cursor::new(prefix).chain(read);
+    accept_with_drainer(
+        Box::new(Joined {
+            reader,
+            writer: write,
+        }),
+        &account,
+        drainer,
+    )
+    .await
+}
 pub async fn accept(stream: BoxStream, account: &Account) -> Result<(BoxStream, Request)> {
+    let seed = drain::update_seed(0, &account.key);
+    accept_with_drainer(stream, account, drain::FailureDrainer::new(seed)).await
+}
+async fn accept_with_drainer(
+    stream: BoxStream,
+    account: &Account,
+    mut drainer: drain::FailureDrainer,
+) -> Result<(BoxStream, Request)> {
     let (read, write) = tokio::io::split(stream);
     let mut reader = AeadReader::from_key(read, account.kind, &account.key)?;
-    let destination = Destination::read_socks(&mut reader)
+    // Legacy Shadowsocks reserves the high bits of its address type byte.
+    // Go masks them before its SOCKS address parser sees the header.
+    let mut consumed = 0;
+    let destination = {
+        let mut counted = CountedReader {
+            reader: &mut reader,
+            consumed: &mut consumed,
+        };
+        async {
+            let address_type = counted.read_u8().await? & 0x0f;
+            Destination::read_socks(&mut std::io::Cursor::new([address_type]).chain(&mut counted))
+                .await
+        }
         .await
-        .context("Shadowsocks destination header")?;
+    };
+    let destination = match destination {
+        Ok(destination) => destination,
+        Err(error) => {
+            drainer.acknowledge(account.kind.salt_len() + consumed);
+            return Err(drainer
+                .reject(
+                    &mut reader.into_inner(),
+                    error.context("Shadowsocks destination header"),
+                )
+                .await);
+        }
+    };
     ensure!(
         destination.port != 0,
         "Shadowsocks destination port is zero"
     );
-    account.admit_salt(
+    if let Err(error) = account.admit_salt(
         reader
             .salt()
             .context("missing authenticated Shadowsocks salt")?,
-    )?;
+    ) {
+        // Preserve post-authentication admission: malformed bodies cannot
+        // poison the shared salt guard. Its rejection follows the same
+        // bounded lifecycle as Go's Validator.Get IV rejection branch.
+        drainer.acknowledge(50);
+        return Err(drainer.reject(&mut reader.into_inner(), error).await);
+    }
     let writer = AeadWriter::from_key(write, account.kind, &account.key)?;
     account.admit_salt(writer.salt())?;
     let request = Request {
-        level: 0,
+        level: account.level,
         destination,
         user: account.email.clone(),
         initial_payload: Vec::new(),
+        attributes: Default::default(),
         reply: Reply::None,
     };
     Ok((Box::new(Joined { reader, writer }), request))
+}
+
+struct CountedReader<'a, R> {
+    reader: &'a mut R,
+    consumed: &'a mut usize,
+}
+impl<R: AsyncRead + Unpin> AsyncRead for CountedReader<'_, R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut *this.reader).poll_read(cx, buf);
+        *this.consumed += buf.filled().len() - before;
+        result
+    }
 }
 pub async fn connect(
     stream: BoxStream,

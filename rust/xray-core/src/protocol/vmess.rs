@@ -10,7 +10,10 @@ pub mod crypto;
 pub mod encoding;
 pub mod stream;
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 use anyhow::{Context, Result, ensure};
 use rand::RngCore;
@@ -22,12 +25,39 @@ pub use encoding::{
 
 const SESSION_HISTORY_SECONDS: i64 = 180;
 
+/// Go resolves AUTO when constructing a memory account, rather than when
+/// serializing it through the user-management API.
+pub(crate) fn default_security() -> Security {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let aes = std::is_x86_feature_detected!("aes")
+        && std::is_x86_feature_detected!("pclmulqdq")
+        && std::is_x86_feature_detected!("sse4.1")
+        && std::is_x86_feature_detected!("ssse3");
+    #[cfg(target_arch = "aarch64")]
+    let aes = cfg!(target_os = "macos") || std::arch::is_aarch64_feature_detected!("aes");
+    #[cfg(target_arch = "powerpc64")]
+    let aes = true;
+    #[cfg(not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "powerpc64"
+    )))]
+    let aes = false;
+    if aes {
+        Security::Aes128Gcm
+    } else {
+        Security::Chacha20Poly1305
+    }
+}
+
 /// A VMess user. Debug output deliberately omits credential material.
 #[derive(Clone)]
 pub struct Account {
     id: [u8; 16],
     command_key: [u8; 16],
     email: String,
+    level: u32,
 }
 
 impl Account {
@@ -36,6 +66,7 @@ impl Account {
             command_key: crypto::command_key(&id),
             id,
             email: email.into(),
+            level: 0,
         }
     }
 
@@ -45,6 +76,15 @@ impl Account {
 
     pub fn email(&self) -> &str {
         &self.email
+    }
+
+    pub fn with_level(mut self, level: u32) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn level(&self) -> u32 {
+        self.level
     }
 }
 
@@ -79,22 +119,47 @@ pub struct ServerAuthenticator {
     auth_ids: crypto::AuthIdReplayCache,
     sessions: HashMap<[u8; 48], i64>,
     max_sessions: usize,
+    disabled_ids: HashSet<[u8; 16]>,
 }
 
 impl ServerAuthenticator {
     pub fn new(accounts: Vec<Account>, max_sessions: usize) -> Result<Self> {
-        ensure!(!accounts.is_empty(), "VMess requires at least one account");
         ensure!(max_sessions != 0, "VMess replay capacity must be nonzero");
         Ok(Self {
             accounts,
             auth_ids: crypto::AuthIdReplayCache::new(max_sessions),
             sessions: HashMap::new(),
             max_sessions,
+            disabled_ids: HashSet::new(),
         })
     }
 
     pub fn account(&self, index: usize) -> Option<&Account> {
         self.accounts.get(index)
+    }
+
+    /// Update admission without replacing either replay history. Re-adding a
+    /// deleted credential must not make an already-used envelope valid again.
+    pub(crate) fn add_account(&mut self, account: Account) {
+        self.disabled_ids.remove(&account.id);
+        self.accounts.push(account);
+    }
+
+    pub(crate) fn remove_account(&mut self, email: &str) {
+        let email = crate::unicode::lower(email);
+        if let Some(index) = self
+            .accounts
+            .iter()
+            .position(|account| crate::unicode::equal_fold(&account.email, &email))
+        {
+            let id = self.accounts[index].id;
+            self.accounts.swap_remove(index);
+            if self.accounts.iter().any(|account| account.id == id) {
+                self.disabled_ids.insert(id);
+            } else {
+                self.disabled_ids.remove(&id);
+            }
+        }
     }
 
     /// Authenticate the fixed 42-byte request prefix and return the total wire
@@ -128,6 +193,8 @@ impl ServerAuthenticator {
         self.accounts
             .iter()
             .enumerate()
+            .rev()
+            .filter(|(_, account)| !self.disabled_ids.contains(&account.id))
             .find_map(|(index, account)| {
                 crypto::validate_auth_id(&account.command_key, &auth_id, now)
                     .ok()
@@ -354,9 +421,43 @@ mod tests {
         let debug = format!("{account:?}");
         assert!(!debug.contains("command_key"));
         assert!(!debug.contains("17, 17"));
-        assert!(ServerAuthenticator::new(vec![], 1).is_err());
+        assert!(
+            ServerAuthenticator::new(vec![], 1)
+                .unwrap()
+                .request_wire_len(&[0; 42], NOW)
+                .is_err()
+        );
         assert!(ServerAuthenticator::new(vec![account.clone()], 0).is_err());
         assert!(seal_request(&account, &header(), -1).is_err());
+    }
+
+    #[test]
+    fn live_account_updates_preserve_replay_history_and_source_alias_deletion() {
+        let first = account();
+        let mut auth = ServerAuthenticator::new(vec![first.clone()], 8).unwrap();
+        let replay = wire(&first, &header(), NOW, 71);
+        auth.open_request(&replay, NOW).unwrap();
+        auth.add_account(Account::new(first.id, "replacement@example.test").with_level(4));
+        let mut fresh = header();
+        fresh.body_key[0] ^= 1;
+        let fresh_wire = wire(&first, &fresh, NOW, 72);
+        let request = auth.open_request(&fresh_wire, NOW).unwrap();
+        let selected = auth.account(request.account_index).unwrap();
+        assert_eq!(selected.email(), "replacement@example.test");
+        assert_eq!(selected.level(), 4);
+        // Deleting the earlier alias removes the shared credential even
+        // though the replacement's email/user record still exists in Go.
+        auth.remove_account(first.email());
+        assert!(
+            auth.open_request(&wire(&first, &fresh, NOW, 73), NOW)
+                .is_err()
+        );
+        auth.add_account(first);
+        assert!(auth.open_request(&replay, NOW).is_err());
+        assert!(auth.open_request(&fresh_wire, NOW).is_err());
+        fresh.body_key[1] ^= 1;
+        auth.open_request(&wire(&account(), &fresh, NOW, 74), NOW)
+            .unwrap();
     }
 
     #[test]

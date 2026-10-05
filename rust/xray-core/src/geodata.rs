@@ -97,7 +97,8 @@ impl GeoDataStore {
         *self.cache.lock().expect("geodata cache poisoned") = Cache::default();
     }
 
-    pub(super) fn fresh(&self) -> Self {
+    /// Preserve the selected asset roots and discard cached file contents.
+    pub fn fresh(&self) -> Self {
         Self {
             roots: self.roots.clone(),
             cache: Mutex::new(Cache::default()),

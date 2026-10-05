@@ -2,40 +2,27 @@
 //! one per `network: "tcp,udp"` 2022 inbound, bound on the same address:port
 //! as the TCP listener.
 //!
-//! OWNER: wiring batch agent A-UDP. This runtime drives
-//! [`crate::protocol::shadowsocks2022::udp::Server`], the socket-free port of
-//! the pinned sing single-key 2022 UDP service that Go's single-account
-//! `proxy/shadowsocks_2022/inbound.go` uses (`NewServiceWithPassword` with the
-//! 500-second UDP timeout). The Phase-0 stub named
-//! `protocol::ss2022_udp::UdpServer`; that component is the multi-user EIH
-//! service of Go's `shadowsocks-2022-multi` inbound — it rejects the
-//! single-key request wire this single-account inbound receives and cannot be
-//! built from the configured `shadowsocks2022::Account` (which exposes no raw
-//! PSK), so using it would break every real single-user client. The
-//! substituted component's module doc prescribes the same rules the stub
-//! cites: callers serialize access to one server per listener, supply clocks
-//! and randomness explicitly, and route only admitted datagrams. Both
-//! components are pinned to the same sing-shadowsocks v0.2.7 packet format,
-//! so a single-key `ss2022_udp::UdpClient` interoperates with this listener.
+//! The service adapter selects the pinned single-key codec or the AES EIH
+//! multi-user codec, preserving their distinct wire formats. Multi-user
+//! credentials come from the same live validator as TCP and HandlerService;
+//! successful API updates retain admitted session keys and replay windows.
 //!
 //! Inbound datagrams are authenticated per packet, dispatched through
 //! `dispatcher.udp` (the `udp::UdpDispatcher`, exactly like the SOCKS packet
-//! session in `runtime/udp.rs`), sent through a connected upstream socket per
-//! (session, target, route) so distinct client sessions never share replies,
+//! session in `runtime/udp.rs`), retained on its first selected link per
+//! admitted user/session identity so distinct sessions never share replies,
 //! and responses return through `Server::encode_reply` to the session's
 //! latest authenticated peer. An invalid packet ends nothing: Go's per-source
 //! read loop returns on the error and the next packet restarts it, so the
 //! net behavior is drop-and-continue. A periodic sweep expires idle sessions
 //! and peers; every buffer and in-flight set is bounded by `udp::Limits`.
 //!
-//! Contract gap (reported): the runtime does not hand the listener the
-//! inbound tag, so `DispatchContext::inbound_tag` is empty and
-//! inboundTag-based routing rules cannot match until `run` takes one.
+//! Dispatch retains the inbound tag, admitted user and actual source protocol.
 
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -53,37 +40,111 @@ use tokio_util::sync::CancellationToken;
 use super::{Dispatcher, udp};
 use crate::{
     address::Destination,
-    features::stats::TrafficCounters,
     protocol::shadowsocks2022::{self, Account, udp::SessionToken},
 };
 
 pub(super) struct Ss2022UdpListener {
     socket: Arc<UdpSocket>,
-    server: shadowsocks2022::udp::Server,
+    server: Service,
     user: Arc<str>,
+}
+enum Service {
+    Single(Box<shadowsocks2022::udp::Server>),
+    Multi(Box<shadowsocks2022::udp::MultiServer>),
+    Relay(Box<shadowsocks2022::udp::RelayServer>),
+}
+impl Service {
+    fn expire(&mut self, now: Instant) {
+        match self {
+            Self::Single(server) => server.expire(now),
+            Self::Multi(server) => server.expire(now),
+            Self::Relay(server) => server.expire(now),
+        }
+    }
+    fn accept_from(
+        &mut self,
+        peer: SocketAddr,
+        wire: &[u8],
+        unix: u64,
+        now: Instant,
+        rng: &mut OsRng,
+    ) -> io::Result<shadowsocks2022::udp::AcceptedDatagram> {
+        match self {
+            Self::Single(server) => server.accept_from(peer, wire, unix, now, rng),
+            Self::Multi(server) => server.accept_from(peer, wire, unix, now, rng),
+            Self::Relay(server) => server.accept_from(peer, wire, unix, now, rng),
+        }
+    }
+    fn encode_reply(
+        &mut self,
+        token: &SessionToken,
+        origin: &Destination,
+        payload: &[u8],
+        unix: u64,
+        now: Instant,
+        rng: &mut OsRng,
+    ) -> io::Result<shadowsocks2022::udp::RoutedDatagram> {
+        match self {
+            Self::Single(server) => server.encode_reply(token, origin, payload, unix, now, rng),
+            Self::Multi(server) => server.encode_reply(token, origin, payload, unix, now, rng),
+            Self::Relay(server) => server.encode_reply(token, origin, payload, unix, now, rng),
+        }
+    }
 }
 
 impl Ss2022UdpListener {
+    pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
     /// Bind the UDP socket and build the single-user 2022 UDP service. Fails
     /// explicitly so a `tcp,udp` inbound never starts without its UDP half.
     pub(super) fn bind(address: SocketAddr, account: &Account) -> Result<Self> {
+        Self::bind_service(
+            address,
+            Service::Single(Box::new(shadowsocks2022::udp::Server::new(account)?)),
+            Arc::from(account.email()),
+        )
+    }
+    pub(super) fn bind_inbound(
+        address: SocketAddr,
+        inbound: &crate::config::Inbound,
+    ) -> Result<Self> {
+        match inbound {
+            crate::config::Inbound::Shadowsocks2022 { account, .. } => Self::bind(address, account),
+            crate::config::Inbound::Shadowsocks2022Multi { validator, .. } => Self::bind_service(
+                address,
+                Service::Multi(Box::new(shadowsocks2022::udp::MultiServer::new(
+                    validator.clone(),
+                )?)),
+                Arc::from(""),
+            ),
+            crate::config::Inbound::Shadowsocks2022Relay { relay, .. } => Self::bind_service(
+                address,
+                Service::Relay(Box::new(shadowsocks2022::udp::RelayServer::new(
+                    relay.clone(),
+                ))),
+                Arc::from(""),
+            ),
+            _ => anyhow::bail!("invalid Shadowsocks2022 UDP inbound"),
+        }
+    }
+    fn bind_service(address: SocketAddr, server: Service, user: Arc<str>) -> Result<Self> {
         let socket = std::net::UdpSocket::bind(address)
             .with_context(|| format!("bind Shadowsocks 2022 UDP listener on {address}"))?;
         socket
             .set_nonblocking(true)
             .context("set Shadowsocks 2022 UDP listener non-blocking")?;
-        let server = shadowsocks2022::udp::Server::new(account)
-            .context("build the Shadowsocks 2022 single-user UDP service")?;
         Ok(Self {
             socket: Arc::new(UdpSocket::from_std(socket)?),
             server,
-            user: Arc::from(account.email()),
+            user,
         })
     }
 
     pub(super) async fn run(
         self,
         dispatcher: Arc<Dispatcher>,
+        inbound_tag: Arc<str>,
         cancel: CancellationToken,
     ) -> Result<()> {
         let Ss2022UdpListener {
@@ -98,239 +159,103 @@ impl Ss2022UdpListener {
             .clone();
         let limits = udp::Limits::default();
         limits.validate()?;
-        let inbound_tag: Arc<str> = Arc::from("");
 
         let (reply_tx, mut reply_rx) = mpsc::channel::<Response>(limits.response_queue);
-        let mut xudp_pumps = tokio::task::JoinSet::new();
-        let mut xudp_leases: Vec<Arc<super::mux_runtime::XudpLease>> = Vec::new();
-        let stop = CancellationToken::new();
-        let mut peers: HashMap<PeerKey, Peer> = HashMap::new();
-        let mut readers = JoinSet::new();
+        let stop = cancel.child_token();
+        let mut peers: HashMap<SessionKey, PacketPeer> = HashMap::new();
         let mut pending = JoinSet::new();
         let mut sends = JoinSet::new();
-        let mut next_id = 0u64;
         let mut counters = Counters::default();
-        // Large enough to detect and discard an oversized datagram without
-        // truncating it into a valid packet.
         let mut packet = vec![0; 65_536];
-        let mut maintenance = interval(limits.peer_idle_timeout.min(Duration::from_secs(1)));
+        let mut maintenance = interval(Duration::from_secs(1));
         maintenance.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
         let result: Result<()> = loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break Ok(()),
                 _ = maintenance.tick() => {
                     server.expire(Instant::now());
-                    prune_peers(&mut peers, limits.peer_idle_timeout);
+                    peers.retain(|_, peer| peer.last_seen.elapsed() < Duration::from_secs(300));
                 }
                 received = socket.recv_from(&mut packet) => {
-                    let (size, peer) = match received {
-                        Ok(received) => received,
-                        Err(error) => break Err(anyhow::Error::new(error).context("Shadowsocks 2022 UDP listener receive failed")),
-                    };
-                    let now = Instant::now();
-                    let unix = match unix_now() {
-                        Ok(unix) => unix,
-                        Err(error) => break Err(error),
-                    };
-                    let accepted = server.accept_from(peer, &packet[..size], unix, now, &mut OsRng);
-                    let accepted = match accepted {
+                    let (size, source) = received.context("Shadowsocks 2022 UDP listener receive failed")?;
+                    let unix = unix_now()?;
+                    let accepted = match server.accept_from(source, &packet[..size], unix, Instant::now(), &mut OsRng) {
                         Ok(accepted) => accepted,
                         Err(error) => {
-                            // Go: NewPacket errors end the per-source loop and
-                            // the next packet restarts it; drop and continue.
                             counters.rejected_packets += 1;
-                            tracing::debug!(%peer, %error, "dropping invalid Shadowsocks 2022 UDP packet");
+                            tracing::debug!(%source, %error, "dropping invalid Shadowsocks 2022 UDP packet");
                             continue;
                         }
                     };
                     counters.accepted_packets += 1;
-                    if !udp::valid_destination(&accepted.datagram.destination) {
-                        counters.malformed_datagrams += 1;
-                        continue;
+                    if !udp::valid_destination(&accepted.datagram.destination) { counters.malformed_datagrams += 1; continue; }
+                    let user: Arc<str> = if matches!(server, Service::Multi(_) | Service::Relay(_)) { Arc::from(accepted.user) } else { user.clone() };
+                    let key = (user.clone(), accepted.session.session_id());
+                    if peers.get(&key).is_some_and(|peer| !peer.token.same_session(&accepted.session)) {
+                        peers.remove(&key);
                     }
-                    if pending.len() >= limits.max_pending {
-                        counters.capacity_drops += 1;
-                        continue;
+                    if !peers.contains_key(&key) {
+                        if peers.len() >= limits.max_peers { counters.capacity_drops += 1; continue; }
+                        let replies = reply_tx.clone();
+                        let token = accepted.session.clone();
+                        let reply_key = key.clone();
+                        let handler: super::udp_affinity::ReplyHandler = Arc::new(move |reply| {
+                            let replies = replies.clone();
+                            let token = token.clone();
+                            let key = reply_key.clone();
+                            Box::pin(async move { let _ = replies.send(Response { key, token, reply }).await; })
+                        });
+                        let association = super::udp_affinity::Association::new(
+                            udp_dispatcher.clone(), false, &stop, handler,
+                            Duration::from_secs(300), limits.operation_timeout,
+                        ).with_bidirectional_activity();
+                        peers.insert(key.clone(), PacketPeer { association: Arc::new(association),
+                            token: accepted.session, last_seen: Instant::now() });
                     }
-                    let context = udp::DispatchContext {
-                        destination: accepted.datagram.destination,
-                        source: peer,
-                        inbound_tag: Arc::clone(&inbound_tag),
-                        user: Arc::clone(&user),
-                        network: "udp",
-                    };
+                    let entry = peers.get_mut(&key).expect("admitted session inserted");
+                    entry.last_seen = Instant::now();
+                    if pending.len() >= limits.max_pending { counters.capacity_drops += 1; continue; }
+                    let context = udp::DispatchContext { session: Some(udp::SessionMetadata::proxy(match &server {Service::Single(_)=>"shadowsocks-2022",Service::Multi(_)=>"shadowsocks-2022-multi",Service::Relay(_)=>"shadowsocks-2022-relay"},accepted.level,Some(socket.local_addr()?))),  destination: accepted.datagram.destination,
+                        source, inbound_tag: inbound_tag.clone(), user, network: "udp" };
+                    let target = crate::mux::Target::from_destination(crate::mux::Network::Udp, &context.destination);
                     let payload = accepted.datagram.payload;
-                    let token = accepted.session.clone();
-                    let context_destination = context.destination.clone();
-                    let dispatcher = Arc::clone(&udp_dispatcher);
-                    let duration = limits.operation_timeout;
-                    let stop_token = stop.clone();
-                    pending.spawn(async move {
-                        let action = tokio::select! {
-                            biased;
-                            _ = stop_token.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "Shadowsocks 2022 UDP listener closed")),
-                            result = timeout(duration, dispatcher.dispatch(context)) => {
-                                result.unwrap_or_else(|_| Err(timed_out("Shadowsocks 2022 UDP dispatch timed out")))
-                            }
-                        };
-                        (action, payload, token, context_destination)
-                    });
+                    let protocol = match &server { Service::Single(_)=>"shadowsocks-2022", Service::Multi(_)=>"shadowsocks-2022-multi", Service::Relay(_)=>"shadowsocks-2022-relay" };
+                    let size = payload.len();
+                    let forward = entry.association.enqueue(context, target, payload, protocol);
+                    pending.spawn(async move { (forward.await, size) });
                 }
                 completed = pending.join_next(), if !pending.is_empty() => {
-                    let Some(Ok((action, payload, token, context_destination))) = completed else { counters.dispatch_errors += 1; continue; };
-                    let action = match action { Ok(action) => action, Err(_) => { counters.dispatch_errors += 1; continue; } };
-                    let (mut target, route, outbound_counters) = match action {
-                        udp::DispatchAction::Drop => { counters.policy_drops += 1; continue; }
-                        udp::DispatchAction::Direct(target) => (target, None, TrafficCounters::default()),
-                        udp::DispatchAction::TrackedDirect { target, route, counters } => (target, Some(route), counters),
-                        udp::DispatchAction::Xudp { lease } => {
-                            // One pump per lease, sealed with the dispatching
-                            // session's token (a rotated session fails closed
-                            // on the old token, like the NAT peers).
-                            let pump_lease = lease.clone();
-                            let lease_route = lease.route;
-                            if !xudp_leases.iter().any(|kept| Arc::ptr_eq(kept, &pump_lease)) {
-                                xudp_leases.push(pump_lease.clone());
-                                let sender = reply_tx.clone();
-                                let stop_token = stop.clone();
-                                let pump_token = token.clone();
-                                xudp_pumps.spawn(async move {
-                                    loop {
-                                        let Some((reply_target, reply_payload)) = pump_lease.recv().await else { return };
-                                        let Some(endpoint) = udp::endpoint_of(&reply_target) else { continue };
-                                        let response = Response {
-                                            key: PeerKey { session: pump_token.session_id(), target: endpoint, route: Some(lease_route) },
-                                            id: 0,
-                                            payload: reply_payload,
-                                            xudp: Some(pump_token.clone()),
-                                        };
-                                        tokio::select! { biased; _=stop_token.cancelled()=>return,
-                                            result=sender.send(response)=>if result.is_err(){return} }
-                                    }
-                                });
-                            }
-                            let duration = limits.operation_timeout;
-                            let stop_token = stop.clone();
-                            let send_target = crate::mux::Target::from_destination(
-                                crate::mux::Network::Udp,
-                                &context_destination,
-                            );
-                            if sends.len() >= limits.max_pending { counters.capacity_drops += 1; continue; }
-                            let payload_size = payload.len();
-                            let send_lease = lease.clone();
-                            sends.spawn(async move {
-                                tokio::select! {
-                                    biased;
-                                    _ = stop_token.cancelled() => Ok(SendReport::Cancelled),
-                                    result = timeout(duration, send_lease.send(send_target, &payload)) => {
-                                        result.map_err(|_| timed_out("XUDP uplink send timed out"))??;
-                                        Ok(SendReport::Uplink(payload_size))
-                                    }
-                                }
-                            });
-                            continue;
-                        }
-                    };
-                    target.set_ip(udp::canonical_ip(target.ip()));
-                    if !udp::valid_endpoint(target) { counters.dispatch_errors += 1; continue; }
-                    let key = PeerKey { session: token.session_id(), target, route };
-                    if sends.len() >= limits.max_pending { counters.capacity_drops += 1; continue; }
-                    prune_peers(&mut peers, limits.peer_idle_timeout);
-                    if !peers.contains_key(&key) {
-                        if peers.len() >= limits.max_peers || readers.len() >= limits.max_peers * 2 {
-                            counters.capacity_drops += 1; continue;
-                        }
-                        let upstream = match connected_socket(target) {
-                            Ok(socket) => Arc::new(socket),
-                            Err(_) => { counters.send_errors += 1; continue; }
-                        };
-                        next_id = next_id.wrapping_add(1);
-                        let id = next_id;
-                        let peer_stop = stop.child_token();
-                        let reader_socket = Arc::clone(&upstream);
-                        let reader_stop = peer_stop.clone();
-                        let sender = reply_tx.clone();
-                        let reader_counters = outbound_counters.clone();
-                        readers.spawn(async move {
-                            receive_responses(reader_socket, key, id, sender, reader_stop, reader_counters).await;
-                            (key, id)
-                        });
-                        // The peer keeps the token of the dispatch that created
-                        // it: if the client session expires and the same id is
-                        // admitted again, replies fail closed instead of
-                        // crossing to the new session.
-                        peers.insert(key, Peer { socket: upstream, id, last_activity: Instant::now(), stop: peer_stop, token });
-                    } else {
-                        peers.get_mut(&key).expect("entry checked above").last_activity = Instant::now();
-                    }
-                    let entry = peers.get_mut(&key).expect("entry present");
-                    let upstream = Arc::clone(&entry.socket);
-                    let peer_stop = entry.stop.clone();
-                    let duration = limits.operation_timeout;
-                    sends.spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = peer_stop.cancelled() => Ok(SendReport::Cancelled),
-                            result = timeout(duration, upstream.send(&payload)) => {
-                                let sent = result.map_err(|_| timed_out("Shadowsocks 2022 UDP uplink send timed out"))??;
-                                outbound_counters.add_uplink(sent);
-                                if sent != payload.len() {
-                                    return Err(io::Error::new(io::ErrorKind::WriteZero, "partial Shadowsocks 2022 UDP datagram send"));
-                                }
-                                Ok(SendReport::Uplink(sent))
-                            }
-                        }
-                    });
-                }
-                completed = readers.join_next(), if !readers.is_empty() => {
-                    if let Some(Ok((target, id))) = completed
-                        && peers.get(&target).is_some_and(|peer| peer.id == id) {
-                        peers.remove(&target);
+                    match completed {
+                        Some(Ok((Ok(true), size))) => apply_send_report(&mut counters, Ok(Ok(SendReport::Uplink(size)))),
+                        Some(Ok((Ok(false), _))) => counters.policy_drops += 1,
+                        _ => counters.dispatch_errors += 1,
                     }
                 }
                 response = reply_rx.recv() => {
                     let Some(response) = response else { continue; };
-                    let token = match response.xudp {
-                        Some(token) => token,
-                        None => {
-                            let Some(entry) = peers.get_mut(&response.key).filter(|peer| peer.id == response.id) else { continue; };
-                            entry.last_activity = Instant::now();
-                            entry.token.clone()
-                        }
-                    };
-                    let unix = match unix_now() {
-                        Ok(unix) => unix,
-                        Err(error) => break Err(error),
-                    };
-                    let origin = Destination::from(response.key.target);
-                    let reply = server.encode_reply(&token, &origin, &response.payload, unix, Instant::now(), &mut OsRng);
-                    let reply = match reply {
+                    if !response.reply.is_current() { continue; }
+                    let Some(peer) = peers.get_mut(&response.key).filter(|peer| peer.token.same_session(&response.token)) else { continue; };
+                    peer.last_seen = Instant::now();
+                    let reply = match server.encode_reply(&response.token, &response.reply.target.destination(),
+                        &response.reply.payload, unix_now()?, Instant::now(), &mut OsRng) {
                         Ok(reply) => reply,
                         Err(error) => {
-                            // The client session expired while its datagram was
-                            // in flight; Go's link is interrupted the same way.
                             counters.expired_sessions += 1;
                             tracing::debug!(%error, "dropping Shadowsocks 2022 UDP reply for an expired session");
                             continue;
                         }
                     };
                     if sends.len() >= limits.max_pending { counters.capacity_drops += 1; continue; }
-                    let socket = Arc::clone(&socket);
-                    let stop_token = stop.clone();
+                    let socket = socket.clone();
+                    let stop = stop.clone();
                     let duration = limits.operation_timeout;
-                    let target = reply.peer;
-                    let wire = reply.wire;
                     sends.spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = stop_token.cancelled() => Ok(SendReport::Cancelled),
-                            result = timeout(duration, socket.send_to(&wire, target)) => {
+                        tokio::select! { biased;
+                            _ = stop.cancelled() => Ok(SendReport::Cancelled),
+                            result = timeout(duration, socket.send_to(&reply.wire, reply.peer)) => {
                                 let sent = result.map_err(|_| timed_out("Shadowsocks 2022 UDP reply send timed out"))??;
-                                if sent != wire.len() {
-                                    return Err(io::Error::new(io::ErrorKind::WriteZero, "partial Shadowsocks 2022 UDP reply"));
-                                }
+                                if sent != reply.wire.len() { return Err(io::Error::new(io::ErrorKind::WriteZero, "partial Shadowsocks 2022 UDP reply")); }
                                 Ok(SendReport::Downlink(sent))
                             }
                         }
@@ -344,10 +269,8 @@ impl Ss2022UdpListener {
         stop.cancel();
         peers.clear();
         pending.abort_all();
-        readers.abort_all();
         sends.abort_all();
         while pending.join_next().await.is_some() {}
-        while readers.join_next().await.is_some() {}
         while let Some(completed) = sends.join_next().await {
             apply_send_report(&mut counters, completed);
         }
@@ -377,33 +300,21 @@ struct Counters {
     downlink_bytes: u64,
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-struct PeerKey {
-    session: u64,
-    target: SocketAddr,
-    route: Option<usize>,
-}
-
-struct Peer {
-    socket: Arc<UdpSocket>,
-    id: u64,
-    last_activity: Instant,
-    stop: CancellationToken,
+type SessionKey = (Arc<str>, u64);
+struct PacketPeer {
+    association: Arc<super::udp_affinity::Association>,
     token: SessionToken,
+    last_seen: Instant,
 }
-impl Drop for Peer {
+impl Drop for PacketPeer {
     fn drop(&mut self) {
-        self.stop.cancel();
+        self.association.close();
     }
 }
-
 struct Response {
-    key: PeerKey,
-    id: u64,
-    payload: Vec<u8>,
-    /// XUDP lease replies bypass the NAT-peer bookkeeping and seal with the
-    /// session token captured when the lease's pump was created.
-    xudp: Option<SessionToken>,
+    key: SessionKey,
+    token: SessionToken,
+    reply: super::udp_affinity::Reply,
 }
 
 enum SendReport {
@@ -427,58 +338,6 @@ fn apply_send_report(
         Err(error) if error.is_cancelled() => (),
         _ => counters.send_errors = counters.send_errors.saturating_add(1),
     }
-}
-
-fn prune_peers(peers: &mut HashMap<PeerKey, Peer>, idle: Duration) {
-    let now = Instant::now();
-    peers.retain(|_, peer| now.saturating_duration_since(peer.last_activity) < idle);
-}
-
-async fn receive_responses(
-    socket: Arc<UdpSocket>,
-    key: PeerKey,
-    id: u64,
-    sender: mpsc::Sender<Response>,
-    stop: CancellationToken,
-    counters: TrafficCounters,
-) {
-    let mut buffer = vec![0; 65_536];
-    loop {
-        let size = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return,
-            result = socket.recv(&mut buffer) => match result { Ok(size) => size, Err(_) => return },
-        };
-        counters.add_downlink(size);
-        // The 2022 packet format caps packets at MaxPacketSize; anything
-        // larger cannot be re-sealed and is dropped whole.
-        if size > shadowsocks2022::udp::MAX_PACKET_SIZE {
-            continue;
-        }
-        let response = Response {
-            key,
-            id,
-            payload: buffer[..size].to_vec(),
-            xudp: None,
-        };
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => return,
-            result = sender.send(response) => if result.is_err() { return },
-        }
-    }
-}
-
-fn connected_socket(target: SocketAddr) -> io::Result<UdpSocket> {
-    let local = match target.ip() {
-        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
-    };
-    // These numeric-address OS calls perform no DNS or admission of their own.
-    let socket = std::net::UdpSocket::bind(local)?;
-    socket.set_nonblocking(true)?;
-    socket.connect(target)?;
-    UdpSocket::from_std(socket)
 }
 
 fn timed_out(message: &'static str) -> io::Error {
@@ -527,34 +386,43 @@ mod tests {
             .as_secs()
     }
 
-    /// The SS2022 UDP listener shares the configured TCP port, which a zero
-    /// port would re-randomize; discover a free loopback port and retry the
-    /// whole startup when another socket races us to it.
-    async fn start_on_free_port(settings: serde_json::Value) -> Server {
-        for attempt in 0..3 {
+    /// Reserve both transports while choosing a candidate: Windows can permit
+    /// TCP while the same UDP port is unavailable. Start the server once.
+    async fn start_on_free_port(settings: serde_json::Value, echo: SocketAddr) -> Server {
+        for _ in 0..64 {
             let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = probe.local_addr().unwrap().port();
-            drop(probe);
+            let udp_probe = match UdpSocket::bind(("127.0.0.1", port)).await {
+                Ok(socket) => socket,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("reserve SS2022 UDP fixture port: {error}"),
+            };
             let config = Config::from_json(
                 &json!({
                     "inbounds": [{
                         "listen": "127.0.0.1", "port": port, "tag": "ss-in",
                         "protocol": "shadowsocks", "settings": settings
                     }],
-                    "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+                    "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {
+                        "finalRules": [{"action":"allow", "network":"udp", "ip":["127.0.0.1/32"], "port":echo.port()}]
+                    }}]
                 })
                 .to_string(),
             )
             .unwrap();
-            match Server::start(config).await {
-                Ok(server) => return server,
-                Err(error) if attempt < 2 => {
-                    let _ = error;
-                }
-                Err(error) => panic!("SS2022 inbound failed to start: {error:#}"),
-            }
+            drop((probe, udp_probe));
+            return Server::start(config)
+                .await
+                .expect("SS2022 inbound fixture startup");
         }
-        unreachable!("the loop returns or panics on the last attempt")
+        panic!("no port candidate was available for TCP and UDP");
     }
 
     #[tokio::test]
@@ -563,11 +431,14 @@ mod tests {
             let echo = udp_echo().await;
             let psk: Vec<u8> = (0..16u8).collect();
             let password = STANDARD.encode(&psk);
-            let server = start_on_free_port(json!({
-                "method": "2022-blake3-aes-128-gcm",
-                "password": password,
-                "network": "tcp,udp",
-            }))
+            let server = start_on_free_port(
+                json!({
+                    "method": "2022-blake3-aes-128-gcm",
+                    "password": password,
+                    "network": "tcp,udp",
+                }),
+                echo.address,
+            )
             .await;
             let listener = SocketAddr::from(([127, 0, 0, 1], server.local_addresses()[0].port()));
 

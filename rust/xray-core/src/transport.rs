@@ -3,8 +3,10 @@ pub mod browser_dialer;
 pub mod finalmask;
 pub mod grpc;
 pub mod headers;
+pub mod http_unix;
 pub mod httpupgrade;
 pub mod hysteria;
+pub mod hysteria_congestion;
 pub mod hysteria_endpoint;
 pub mod kcp;
 pub mod masque;
@@ -31,14 +33,21 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 pub type BoxStream = Box<dyn Stream>;
 
 pub(crate) enum AcceptedTransport {
-    Single(Option<BoxStream>),
+    Single(
+        Option<BoxStream>,
+        crate::runtime::fallback::SecurityMetadata,
+    ),
     Grpc(grpc::Server),
+    XhttpH2(xhttp::http2::Server),
 }
 
 /// Owns the socket and, for KCP, every accepted UDP conversation. The runtime
 /// closes this listener before draining its per-connection tasks.
 pub(crate) enum InboundListener {
-    Tcp(tokio::net::TcpListener),
+    Tcp(
+        tokio::net::TcpListener,
+        Option<std::sync::Arc<sockopt::CompiledSockopt>>,
+    ),
     Kcp(kcp::KcpListener),
     Unix(unix_listener::UnixListener),
     Xdrive(xdrive::stream::XdriveListener),
@@ -47,7 +56,7 @@ pub(crate) enum InboundListener {
 impl InboundListener {
     pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         match self {
-            Self::Tcp(listener) => listener.local_addr(),
+            Self::Tcp(listener, _) => listener.local_addr(),
             Self::Kcp(listener) => Ok(listener.local_addr()),
             // Go's UnixConnWrapper masks both peers as 0.0.0.0 addresses;
             // the socket path itself is not a SocketAddr.
@@ -63,9 +72,12 @@ impl InboundListener {
         &mut self,
     ) -> io::Result<(BoxStream, std::net::SocketAddr, std::net::SocketAddr)> {
         match self {
-            Self::Tcp(listener) => {
+            Self::Tcp(listener, options) => {
                 let (stream, source) = listener.accept().await?;
                 stream.set_nodelay(true)?;
+                if let Some(options) = options {
+                    options.apply_keepalive(&socket2::SockRef::from(&stream))?;
+                }
                 let bound = stream.local_addr()?;
                 Ok((Box::new(stream), source, bound))
             }
@@ -95,7 +107,7 @@ impl InboundListener {
 
     pub async fn close(self) -> io::Result<()> {
         match self {
-            Self::Tcp(_) => Ok(()),
+            Self::Tcp(..) => Ok(()),
             Self::Kcp(listener) => listener.close().await,
             Self::Unix(listener) => listener.close(),
             Self::Xdrive(listener) => listener.close().await,
@@ -105,6 +117,7 @@ impl InboundListener {
 
 #[derive(Clone, Default)]
 pub(crate) struct InboundTransport {
+    pub sockopt: Option<std::sync::Arc<sockopt::CompiledSockopt>>,
     pub tls: Option<tls::TlsServer>,
     /// The `tcpSettings.header` obfuscation (Go's tcp.Config header
     /// authenticator): applied inside the accept, after TLS.
@@ -140,9 +153,30 @@ impl InboundTransport {
                 kcp::KcpListener::bind(address, config.clone(), kcp::StreamOptions::default())
                     .await?,
             )),
-            None => Ok(InboundListener::Tcp(
-                tokio::net::TcpListener::bind(address).await?,
-            )),
+            None => {
+                let socket = socket2::Socket::new(
+                    socket2::Domain::for_address(address),
+                    socket2::Type::STREAM,
+                    Some(socket2::Protocol::TCP),
+                )?;
+                socket.set_nonblocking(true)?;
+                #[cfg(unix)]
+                socket.set_reuse_address(true)?;
+                if let Some(options) = &self.sockopt {
+                    let network = if address.is_ipv4() {
+                        sockopt::SocketNet::Tcp4
+                    } else {
+                        sockopt::SocketNet::Tcp6
+                    };
+                    options.apply_inbound(network, &socket2::SockRef::from(&socket))?;
+                } else {
+                    socket.set_keepalive(false)?;
+                }
+                socket.bind(&address.into())?;
+                socket.listen(1024)?;
+                let listener = tokio::net::TcpListener::from_std(socket.into())?;
+                Ok(InboundListener::Tcp(listener, self.sockopt.clone()))
+            }
         }
     }
 
@@ -155,26 +189,28 @@ impl InboundTransport {
                 reality_inbound::accept_stream(config, stream),
             )
             .await??;
-            if let Some(info) = info {
-                tracing::debug!(
-                    server_name = %info.server_name,
-                    "REALITY inbound accepted a client"
-                );
-            }
-            return self.accept_inner(stream).await;
+            let metadata = info
+                .map(|info| crate::runtime::fallback::SecurityMetadata {
+                    server_name: info.server_name,
+                    alpn: info.tls.alpn.unwrap_or_default(),
+                    ..Default::default()
+                })
+                .unwrap_or_default();
+            return self.accept_inner(stream, metadata).await;
         }
-        self.accept_inner(stream).await
+        self.accept_inner(stream, Default::default()).await
     }
 
-    async fn accept_inner(&self, mut stream: BoxStream) -> anyhow::Result<AcceptedTransport> {
+    async fn accept_inner(
+        &self,
+        mut stream: BoxStream,
+        mut metadata: crate::runtime::fallback::SecurityMetadata,
+    ) -> anyhow::Result<AcceptedTransport> {
         if let Some(tls) = &self.tls {
-            stream = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                if self.grpc.is_some() {
-                    tls.accept_with_alpn(stream, b"h2").await
-                } else {
-                    tls.accept(stream).await
-                }
-            })
+            (stream, metadata) = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                tls.accept_with_metadata(stream, self.grpc.as_ref().map(|_| b"h2".as_slice())),
+            )
             .await??;
         }
         if let Some(codec) = &self.tcp_header {
@@ -182,6 +218,9 @@ impl InboundTransport {
             // authenticator before the proxy handshake: a mismatch is a
             // camouflage answer followed by a drop.
             stream = headers::accept_side(codec.clone(), stream).await?;
+            if codec.kind() != headers::HeaderKind::Noop {
+                metadata = Default::default();
+            }
         }
         if let Some(config) = &self.grpc {
             return Ok(AcceptedTransport::Grpc(
@@ -193,7 +232,21 @@ impl InboundTransport {
             ));
         }
         if let Some(xhttp) = &self.xhttp {
-            return Ok(AcceptedTransport::Single(xhttp.accept(stream).await?));
+            let plaintext_h2 = if self.tls.is_none() && self.reality.is_none() {
+                let detected = xhttp::preface::detect(stream).await?;
+                stream = detected.0;
+                detected.1
+            } else {
+                false
+            };
+            if metadata.alpn == b"h2" || plaintext_h2 {
+                let server = xhttp::http2::Server::handshake(stream, xhttp.config()).await?;
+                return Ok(AcceptedTransport::XhttpH2(server));
+            }
+            return Ok(AcceptedTransport::Single(
+                xhttp.accept(stream).await?,
+                Default::default(),
+            ));
         }
         if let Some(config) = &self.websocket {
             stream = tokio::time::timeout(
@@ -201,11 +254,13 @@ impl InboundTransport {
                 websocket::server(stream, config.clone()),
             )
             .await??;
+            metadata = Default::default();
         }
         if let Some(config) = &self.httpupgrade {
             stream = httpupgrade::server_upgrade(stream, config).await?;
+            metadata = Default::default();
         }
-        Ok(AcceptedTransport::Single(Some(stream)))
+        Ok(AcceptedTransport::Single(Some(stream), metadata))
     }
 }
 
@@ -215,6 +270,7 @@ impl InboundTransport {
 /// nothing outside the crate is expected to construct it by hand.
 #[derive(Clone, Default)]
 pub struct OutboundTransport {
+    pub sockopt: Option<std::sync::Arc<sockopt::CompiledSockopt>>,
     pub tls: Option<tls::TlsClient>,
     pub reality: Option<reality::handshake::ClientConfig>,
     /// The `tcpSettings.header` obfuscation: applied on the dial side after
@@ -269,6 +325,21 @@ impl OutboundTransport {
             return Ok((stream, bound));
         }
         if let Some(config) = &self.xhttp {
+            // Go selects the HTTP version from configured ALPN; REALITY always
+            // selects HTTP/2. Require the actual negotiation before sending H2.
+            let version = if self.reality.is_some() {
+                "2"
+            } else {
+                self.tls
+                    .as_ref()
+                    .map_or("1.1", tls::TlsClient::xhttp_version)
+            };
+            anyhow::ensure!(version != "3", "native XHTTP HTTP/3 is not implemented");
+            anyhow::ensure!(
+                version != "2" || config.mode() == xhttp::Mode::StreamOne,
+                "native XHTTP HTTP/2 packet-up/stream-up is not implemented"
+            );
+            let require_h2 = version == "2";
             let authority = if self.server_name.is_empty() {
                 destination.to_string()
             } else {
@@ -280,6 +351,7 @@ impl OutboundTransport {
             let remote = destination.clone();
             let tls = self.tls.clone();
             let reality = self.reality.clone();
+            let sockopt = self.sockopt.clone();
             let resolved = resolved.map(|addresses| {
                 std::sync::Arc::<[std::net::SocketAddr]>::from(addresses.to_vec())
             });
@@ -287,6 +359,7 @@ impl OutboundTransport {
                 let remote = remote.clone();
                 let tls = tls.clone();
                 let reality = reality.clone();
+                let sockopt = sockopt.clone();
                 let resolved = resolved.clone();
                 Box::pin(async move {
                     let operation = async {
@@ -295,7 +368,8 @@ impl OutboundTransport {
                             tls.as_ref(),
                             reality.as_ref(),
                             resolved.as_deref(),
-                            false,
+                            require_h2,
+                            sockopt.as_deref(),
                         )
                         .await
                         .map(|(stream, _)| stream)
@@ -309,7 +383,11 @@ impl OutboundTransport {
                 })
             });
             return Ok((
-                xhttp::connect(config, connector).await?,
+                if require_h2 {
+                    xhttp::http2::connect(config, connector).await?
+                } else {
+                    xhttp::connect(config, connector).await?
+                },
                 std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             ));
         }
@@ -319,6 +397,7 @@ impl OutboundTransport {
             self.reality.as_ref(),
             resolved,
             self.grpc.is_some(),
+            self.sockopt.as_deref(),
         )
         .await?;
         if let Some(config) = &self.grpc {
@@ -447,6 +526,7 @@ async fn open_tcp_tls(
     reality: Option<&reality::handshake::ClientConfig>,
     resolved: Option<&[std::net::SocketAddr]>,
     require_h2: bool,
+    options: Option<&sockopt::CompiledSockopt>,
 ) -> anyhow::Result<(BoxStream, std::net::SocketAddr)> {
     use crate::address::Address;
     let stream = if let Some(addresses) = resolved {
@@ -460,6 +540,18 @@ async fn open_tcp_tls(
         }
     };
     stream.set_nodelay(true)?;
+    let network = if stream.peer_addr()?.is_ipv4() {
+        sockopt::SocketNet::Tcp4
+    } else {
+        sockopt::SocketNet::Tcp6
+    };
+    if let Some(options) = options {
+        options.apply_outbound(network, &socket2::SockRef::from(&stream))?;
+    } else {
+        sockopt::SockoptSettings::default()
+            .compile()?
+            .apply_outbound(network, &socket2::SockRef::from(&stream))?;
+    }
     let bound = stream.local_addr()?;
     let mut stream: BoxStream = Box::new(stream);
     if let Some(tls) = tls {
@@ -612,5 +704,71 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for Joined<R, W> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod socket_runtime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listener_and_accepted_socket_apply_keepalive() {
+        for enabled in [false, true] {
+            let options = sockopt::SockoptSettings::from_value(&serde_json::json!({
+                "tcpKeepAliveIdle": if enabled { 30 } else { -1 },
+                "tcpKeepAliveInterval": if enabled { 15 } else { -1 }
+            }))
+            .unwrap()
+            .compile()
+            .unwrap();
+            let transport = InboundTransport {
+                sockopt: Some(std::sync::Arc::new(options)),
+                ..Default::default()
+            };
+            let mut listener = transport.bind(([127, 0, 0, 1], 0).into()).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let InboundListener::Tcp(raw, _) = &listener else {
+                unreachable!()
+            };
+            assert_eq!(socket2::SockRef::from(raw).keepalive().unwrap(), enabled);
+            let client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let InboundListener::Tcp(raw, options) = &mut listener else {
+                unreachable!()
+            };
+            let (accepted, _) = raw.accept().await.unwrap();
+            options
+                .as_ref()
+                .unwrap()
+                .apply_keepalive(&socket2::SockRef::from(&accepted))
+                .unwrap();
+            assert_eq!(
+                socket2::SockRef::from(&accepted).keepalive().unwrap(),
+                enabled
+            );
+            drop(client);
+            listener.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn v6only_is_applied_before_listener_bind() {
+        let options = sockopt::SockoptSettings::from_value(&serde_json::json!({"v6only":true}))
+            .unwrap()
+            .compile()
+            .unwrap();
+        let transport = InboundTransport {
+            sockopt: Some(std::sync::Arc::new(options)),
+            ..Default::default()
+        };
+        let listener = transport
+            .bind(([0, 0, 0, 0, 0, 0, 0, 0], 0).into())
+            .await
+            .unwrap();
+        let InboundListener::Tcp(raw, _) = &listener else {
+            unreachable!()
+        };
+        assert!(socket2::SockRef::from(raw).only_v6().unwrap());
+        listener.close().await.unwrap();
+        assert!(transport.bind(([127, 0, 0, 1], 0).into()).await.is_err());
     }
 }

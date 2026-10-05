@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rand::Rng;
 use tokio::{
     io::{AsyncWriteExt, duplex},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -588,15 +589,22 @@ async fn tcp_query_uses_exact_length_framing_and_short_reads() {
 
 #[tokio::test]
 async fn truncated_partial_udp_reply_can_retry_over_tcp() {
-    // TCP and UDP ephemeral/excluded ranges can differ on Windows; only the
-    // UDP allocator reliably avoids the UDP-excluded ranges, so pick the port
-    // with a UDP bind first and then reserve TCP on the same port.
+    // Windows excludes different 100-port ranges for TCP and UDP. Sequential
+    // ephemeral allocations can exhaust all 64 attempts inside one such range;
+    // choose independent unprivileged candidates and reserve both protocols.
     let mut pair = None;
     for attempt in 0..64 {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        match TcpListener::bind(socket.local_addr().unwrap()).await {
-            Ok(listener) => {
-                pair = Some((listener, socket));
+        let port = rand::thread_rng().gen_range(1024..=u16::MAX);
+        let endpoint = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let reserved = async {
+            let socket = UdpSocket::bind(endpoint).await?;
+            let listener = TcpListener::bind(endpoint).await?;
+            Ok::<_, std::io::Error>((listener, socket))
+        }
+        .await;
+        match reserved {
+            Ok(sockets) => {
+                pair = Some(sockets);
                 break;
             }
             Err(error)

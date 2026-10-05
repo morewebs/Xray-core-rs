@@ -1,6 +1,9 @@
 use std::{
     net::IpAddr,
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{
+        Arc, Mutex, RwLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::Result;
@@ -21,11 +24,13 @@ struct RegistryState {
 #[derive(Debug)]
 pub struct GeoDataRegistry {
     state: Mutex<RegistryState>,
+    generation: AtomicU64,
 }
 
 impl GeoDataRegistry {
     pub fn new(store: GeoDataStore) -> Self {
         Self {
+            generation: AtomicU64::new(0),
             state: Mutex::new(RegistryState {
                 store,
                 domains: Vec::new(),
@@ -36,6 +41,39 @@ impl GeoDataRegistry {
 
     pub fn from_env() -> Result<Self> {
         Ok(Self::new(GeoDataStore::from_env()?))
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+    pub fn parse_domain_rules(
+        &self,
+        rules: &[String],
+        default_type: super::domain::Type,
+    ) -> Result<Vec<DomainRule>> {
+        self.state
+            .lock()
+            .expect("geodata registry poisoned")
+            .store
+            .parse_domain_rules(rules, default_type)
+    }
+    pub fn parse_domain_rule(
+        &self,
+        rule: &str,
+        default_type: super::domain::Type,
+    ) -> Result<DomainRule> {
+        self.state
+            .lock()
+            .expect("geodata registry poisoned")
+            .store
+            .parse_domain_rule(rule, default_type)
+    }
+    pub fn parse_ip_rules(&self, rules: &[String]) -> Result<Vec<IpRule>> {
+        self.state
+            .lock()
+            .expect("geodata registry poisoned")
+            .store
+            .parse_ip_rules(rules)
     }
 
     pub fn build_domain_matcher(&self, rules: &[DomainRule]) -> Result<Arc<DynamicDomainMatcher>> {
@@ -94,6 +132,7 @@ impl GeoDataRegistry {
         state.domains.retain(|weak| weak.strong_count() > 0);
         state.ips.retain(|weak| weak.strong_count() > 0);
         state.store = store;
+        self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }

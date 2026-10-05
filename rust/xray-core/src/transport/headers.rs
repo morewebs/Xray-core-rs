@@ -75,6 +75,8 @@ struct RequestSettings {
     method: String,
     path: Vec<String>,
     headers: Option<BTreeMap<String, Option<Vec<String>>>>,
+    wire_headers: Option<Vec<(String, Vec<String>)>>,
+    wire_uris: Option<Vec<String>>,
 }
 
 /// Raw `response` overrides; empty fields keep Go's defaults at compile time.
@@ -84,6 +86,7 @@ struct ResponseSettings {
     status: String,
     reason: String,
     headers: Option<BTreeMap<String, Option<Vec<String>>>>,
+    wire_headers: Option<Vec<(String, Vec<String>)>>,
 }
 
 impl HeaderSettings {
@@ -126,6 +129,46 @@ impl HeaderSettings {
     pub fn kind(&self) -> HeaderKind {
         self.kind
     }
+
+    /// Config conversion uses the same resolved defaults as the socket codec.
+    pub(crate) fn to_protobuf(&self) -> Result<crate::proto::xray::common::serial::TypedMessage> {
+        use crate::proto::xray::{
+            common::serial::TypedMessage,
+            transport::internet::headers::{http as p, noop},
+        };
+        if self.kind == HeaderKind::Noop {
+            return Ok(TypedMessage::pack(&noop::ConnectionConfig {}));
+        }
+        let codec = HeaderCodec::compile(self)?;
+        let headers = |entries: Vec<(String, Vec<String>)>| {
+            entries
+                .into_iter()
+                .map(|(name, value)| p::Header { name, value })
+                .collect()
+        };
+        Ok(TypedMessage::pack(&p::Config {
+            request: Some(p::RequestConfig {
+                version: Some(p::Version {
+                    value: codec.request.version,
+                }),
+                method: Some(p::Method {
+                    value: codec.request.method,
+                }),
+                uri: codec.request.uris,
+                header: headers(codec.request.headers),
+            }),
+            response: Some(p::ResponseConfig {
+                version: Some(p::Version {
+                    value: codec.response.version,
+                }),
+                status: Some(p::Status {
+                    code: codec.response.code,
+                    reason: codec.response.reason,
+                }),
+                header: headers(codec.response.headers),
+            }),
+        }))
+    }
 }
 
 /// Reads a top-level http key, falling back to the `settings` object of the
@@ -147,6 +190,14 @@ fn parse_request_settings(value: Option<&Value>) -> Result<RequestSettings> {
             method: string_setting(object, "method", "request.method")?,
             path: string_list(object.get("path"))?,
             headers: header_map(object.get("headers"), "request.headers")?,
+            wire_headers: object
+                .get("_headers")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?,
+            wire_uris: object
+                .get("_uris")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?,
         }),
         Some(_) => bail!("invalid TCP header config: request header settings must be an object"),
     }
@@ -160,6 +211,10 @@ fn parse_response_settings(value: Option<&Value>) -> Result<ResponseSettings> {
             status: string_setting(object, "status", "response.status")?,
             reason: string_setting(object, "reason", "response.reason")?,
             headers: header_map(object.get("headers"), "response.headers")?,
+            wire_headers: object
+                .get("_headers")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?,
         }),
         Some(_) => bail!("invalid TCP header config: response header settings must be an object"),
     }
@@ -291,6 +346,9 @@ fn build_request_spec(settings: &RequestSettings) -> Result<RequestSpec> {
             headers.push((name.clone(), values.clone()));
         }
     }
+    if let Some(wire) = &settings.wire_headers {
+        headers = wire.clone();
+    }
     Ok(RequestSpec {
         method: if settings.method.is_empty() {
             "GET".to_owned()
@@ -302,7 +360,9 @@ fn build_request_spec(settings: &RequestSettings) -> Result<RequestSpec> {
         } else {
             settings.version.clone()
         },
-        uris: if settings.path.is_empty() {
+        uris: if let Some(wire) = &settings.wire_uris {
+            wire.clone()
+        } else if settings.path.is_empty() {
             vec!["/".to_owned()]
         } else {
             settings.path.clone()
@@ -325,6 +385,9 @@ fn build_response_spec(settings: &ResponseSettings) -> Result<ResponseSpec> {
             headers.push((name.clone(), values.clone()));
         }
     }
+    if let Some(wire) = &settings.wire_headers {
+        headers = wire.clone();
+    }
     Ok(ResponseSpec {
         version: if settings.version.is_empty() {
             "1.1".to_owned()
@@ -343,6 +406,34 @@ fn build_response_spec(settings: &ResponseSettings) -> Result<ResponseSpec> {
         },
         headers,
     })
+}
+
+/// `utils.TryDefaultHeadersWith(header, "fetch")` for source DoH requests.
+/// The profile is shared with native browser-shaped transport headers and is
+/// generated once per process; redirects copy this initial header set.
+pub(crate) fn fetch_headers() -> http::HeaderMap {
+    let chrome = chrome_profile();
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in [
+        ("user-agent", chrome.user_agent.as_str()),
+        ("sec-ch-ua", chrome.ch_ua.as_str()),
+        ("sec-ch-ua-mobile", "?0"),
+        ("sec-ch-ua-platform", "\"Windows\""),
+        ("dnt", "1"),
+        ("accept-language", "en-US,en;q=0.9"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+        ("sec-fetch-site", "same-origin"),
+        ("priority", "u=1, i"),
+        ("cache-control", "no-cache"),
+        ("pragma", "no-cache"),
+    ] {
+        headers.insert(
+            http::header::HeaderName::from_static(name),
+            http::HeaderValue::from_str(value).expect("generated fetch header is ASCII"),
+        );
+    }
+    headers
 }
 
 /// The default request headers, in `AuthenticatorRequest.Build`'s exact order.

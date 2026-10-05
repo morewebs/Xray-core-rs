@@ -69,10 +69,11 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     }
     if method == "CONNECT" {
         return Ok(Request {
-            level: 0,
+            level: settings.user_level,
             destination: Destination::parse_authority(target, Some(443))?,
             user,
             initial_payload: bytes[head_len..].to_vec(),
+            attributes: Default::default(),
             reply: Reply::HttpConnect,
         });
     }
@@ -88,6 +89,7 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         !path.contains('#'),
         "HTTP request targets cannot contain fragments"
     );
+    let attribute_path = decoded_path(path.split('?').next().unwrap_or(""))?;
     let path = if path.is_empty() {
         "/".to_owned()
     } else if path.starts_with('?') {
@@ -95,6 +97,43 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         path.to_owned()
     };
+    // Go's PlainHTTP mode seeds Content before dispatch and removes transport
+    // headers; content sniffing must preserve this original attribute set.
+    let mut attributes = crate::router::Attributes::new();
+    attributes.insert(":method".into(), method.to_uppercase());
+    attributes.insert(":path".into(), attribute_path);
+    let connection = request
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("connection"))
+        .map(|header| String::from_utf8_lossy(header.value))
+        .unwrap_or_default();
+    let removed = connection.split(',').map(str::trim).collect::<Vec<_>>();
+    for header in request.headers.iter() {
+        let key = header.name.to_ascii_lowercase();
+        if [
+            "host",
+            "proxy-connection",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailers",
+            "transfer-encoding",
+            "upgrade",
+            "connection",
+        ]
+        .contains(&key.as_str())
+            || removed.iter().any(|name| key.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        attributes
+            .entry(key)
+            .or_insert_with(|| String::from_utf8_lossy(header.value).into_owned());
+    }
+    if attributes.get("user-agent").is_none_or(String::is_empty) {
+        attributes.insert("user-agent".into(), String::new());
+    }
     let mut output =
         format!("{method} {path} HTTP/1.1\r\nHost: {destination}\r\nConnection: close\r\n")
             .into_bytes();
@@ -131,10 +170,30 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     output.extend_from_slice(b"\r\n");
     output.extend_from_slice(&bytes[head_len..]);
     Ok(Request {
-        level: 0,
+        level: settings.user_level,
         destination,
         user,
         initial_payload: output,
+        attributes,
         reply: Reply::HttpForward,
     })
+}
+
+fn decoded_path(path: &str) -> Result<String> {
+    let mut output = Vec::with_capacity(path.len());
+    let mut bytes = path.as_bytes().iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let first = bytes.next().context("invalid URL escape")?;
+            let second = bytes.next().context("invalid URL escape")?;
+            let hex = [first, second];
+            output.push(
+                u8::from_str_radix(std::str::from_utf8(&hex).context("invalid URL escape")?, 16)
+                    .context("invalid URL escape")?,
+            );
+        } else {
+            output.push(byte);
+        }
+    }
+    Ok(String::from_utf8_lossy(&output).into_owned())
 }

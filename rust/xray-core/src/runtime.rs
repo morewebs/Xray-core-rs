@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -14,21 +14,32 @@ mod admission;
 mod burst_observatory;
 mod dialer_proxy;
 mod dns_runtime;
+pub(crate) mod fallback;
+mod fixed_udp_runtime;
 mod handler_registry;
 mod hysteria_seam;
 mod mux_runtime;
+mod native_udp;
 mod observatory;
+mod outbound_registry;
 mod plain_udp;
+#[cfg(test)]
+mod retirement_tests;
 mod reverse_runtime;
 mod sniffing;
 mod ss2022_udp_runtime;
 mod trojan_udp_runtime;
 pub mod tun_inbound;
 pub mod udp;
+mod udp_affinity;
 mod udp_integration;
+mod udp_packet_direct;
 pub mod udp_routing;
+mod user_management;
 pub mod wireguard_inbound;
 mod wireguard_runtime;
+mod xudp_identity;
+mod xudp_registry;
 
 use crate::{
     address::Destination,
@@ -47,39 +58,30 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(16);
 const MAX_GRPC_STREAM_TASKS: usize = 64;
 
 struct Dispatcher {
-    outbounds: Vec<Outbound>,
-    transports: Vec<OutboundTransport>,
+    xudp_registry: Arc<xudp_registry::XudpRegistry>,
+    xudp_identity: xudp_identity::XudpIdentity,
+    users: std::sync::Mutex<std::collections::HashMap<String, Arc<user_management::UserManager>>>,
+    outbounds: Arc<outbound_registry::OutboundSet>,
+    udp_routes: udp_routing::RoutingDispatcher,
+    cancel: CancellationToken,
     router: Arc<RouterHandle>,
     udp: Option<Arc<dyn udp::UdpDispatcher>>,
     policy: crate::features::PolicyManager,
     stats: Option<Arc<crate::features::StatsManager>>,
-    /// Routing outbound tags in the Router's outbound order: the configured
-    /// outbounds, then the API tag, then the reverse portal tags. Indexes
-    /// beyond `outbounds`/`transports` select a portal (dispatched through
-    /// `reverse`, like Go's portal outbound handlers in the manager).
-    outbound_tags: Vec<String>,
     logger: crate::logging::Logger,
     api: Option<crate::api::ApiStreamSender>,
     /// The configured DNS app, used by freedom's non-AsIs strategies and the
     /// UDP dispatcher resolver.
     dns: Option<Arc<crate::dns::app::DnsApp>>,
+    geodata: Arc<crate::geodata::GeoDataRegistry>,
     /// Reverse app handle; installed once after construction because the
     /// bridges dial carriers through this very dispatcher.
     reverse: std::sync::OnceLock<Arc<reverse_runtime::ReverseRuntime>>,
     /// Lazily-built WireGuard engines, one per outbound settings value.
     wireguard: wireguard_runtime::WireguardPool,
-    /// Lazily-dialed MASQUE h2 clients, one per outbound index (Go shares
-    /// one CONNECT-IP tunnel across every connection of the outbound); a
-    /// broken tunnel is dropped so the next connection re-dials.
-    masque: tokio::sync::Mutex<
-        std::collections::HashMap<usize, std::sync::Arc<crate::transport::masque::MasqueClient>>,
-    >,
-    /// Mux.Cool carrier pools per outbound, aligned with `outbounds`
-    /// (Go's two ClientManagers per mux-enabled outbound handler).
-    mux: Vec<Option<mux_runtime::MuxOutbound>>,
-    /// The FakeDNS engine: fake-pool destinations map back to their domain
-    /// before routing (Go's dispatcher IsIPInIPPool swap).
+    /// The FakeDNS engine used by enabled inbound metadata sniffing.
     fake_dns: Option<std::sync::Arc<crate::dns::fakedns::FakeDnsEngine>>,
+    udp_sniffing: Arc<sniffing::UdpSniffingDispatcher>,
     /// The loopback dispatch seam (loopback outbounds re-enter here).
     loopback: std::sync::OnceLock<Arc<dyn protocol::loopback::LoopbackDispatch>>,
     /// One shared authenticated QUIC session per hysteria outbound (Go's
@@ -106,7 +108,16 @@ impl Server {
         Self::start_with_logger(config, logger).await
     }
 
-    pub async fn start_with_logger(config: Config, logger: crate::logging::Logger) -> Result<Self> {
+    pub fn start_with_logger(
+        config: Config,
+        logger: crate::logging::Logger,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
+        // Keep the public startup future small even as protocol task types grow.
+        // Consumers need not inherit the runtime's internal future layout depth.
+        Box::pin(Self::start_runtime(config, logger))
+    }
+
+    async fn start_runtime(config: Config, logger: crate::logging::Logger) -> Result<Self> {
         let compiled = config.compile()?;
         // Created before the app runtimes: the reverse bridges and the
         // handler registry both link their child tasks to this token.
@@ -202,15 +213,26 @@ impl Server {
             Some(app) => dns_runtime::resolver(app.clone()),
             None => Arc::new(udp_routing::SystemResolver),
         };
-        let udp = Some(udp_integration::dispatcher(
+        let native_udp_pools: Vec<_> = (0..compiled.outbounds.len())
+            .map(|index| native_udp::NativeUdpPool::new(index, cancel_token.clone()))
+            .collect();
+        let udp_routes = udp_integration::dispatcher(
             &config,
             &compiled.outbounds,
             router.clone(),
             stats.as_deref(),
             policy.for_system().stats,
             udp_resolver,
-            &mux_udp_routes,
-        )?);
+            udp_integration::UdpPools {
+                mux: &mux_udp_routes,
+                native: &native_udp_pools,
+            },
+        )?;
+        let udp_sniffing = Arc::new(sniffing::UdpSniffingDispatcher::new(
+            Arc::new(udp_routes.clone()),
+            compiled.fake_dns.clone(),
+        ));
+        let udp = Some(udp_sniffing.clone() as Arc<dyn udp::UdpDispatcher>);
         let mut api_listener = None;
         let mut api_channel = None;
         let mut api_sender = None;
@@ -238,6 +260,37 @@ impl Server {
             );
             outbound_tags.push(tag.clone());
         }
+        let outbound_set = Arc::new(outbound_registry::OutboundSet::default());
+        for (index, protocol) in compiled.outbounds.iter().enumerate() {
+            outbound_set
+                .insert(outbound_registry::CompiledOutbound {
+                    spec: outbound_registry::OutboundDialSpec::new(
+                        outbound_tags[index].clone(),
+                        Some(protocol.clone()),
+                        compiled.outbound_transports[index].clone(),
+                        config
+                            .outbounds
+                            .get(index)
+                            .is_some_and(|raw| raw.wire_sender_settings_absent),
+                    ),
+                    mux: mux_pools[index].clone(),
+                })
+                .map_err(anyhow::Error::msg)?;
+        }
+        for tag in outbound_tags.iter().skip(compiled.outbounds.len()) {
+            outbound_set
+                .insert(outbound_registry::CompiledOutbound {
+                    spec: outbound_registry::OutboundDialSpec::new(
+                        tag.clone(),
+                        None,
+                        Default::default(),
+                        false,
+                    ),
+                    mux: None,
+                })
+                .map_err(anyhow::Error::msg)?;
+        }
+        router.set_outbound_registry(outbound_set.clone());
         let mut listeners: Vec<ListenerEntry> = Vec::new();
         // The QUIC listeners of the hysteria inbounds: served through the
         // dispatch seam, not the per-stream accept loop.
@@ -256,36 +309,42 @@ impl Server {
         let mut inbound_tokens = std::collections::HashMap::<String, CancellationToken>::new();
         let mut addresses = Vec::new();
         for (raw, inbound, transport) in compiled.inbounds {
+            // A handler owns all ports in its range. Register its accounts and
+            // UDP companion listeners once, rather than once per TCP socket.
+            seeds.push((raw.clone(), inbound.clone(), transport.clone()));
             // Go's PortList: one listener per port of the inbound's range.
-            let sniff = sniffing::SniffingRequest::compile(
+            let sniff = sniffing::SniffingRequest::compile_with_registry(
                 raw.sniffing.as_ref(),
-                &crate::geodata::GeoDataStore::from_env()?,
+                &compiled.geodata_registry,
             )
             .with_context(|| format!("inbound {:?} sniffing", raw.tag))?;
             let sniff = sniff.map(Arc::new);
+            udp_sniffing.register(&raw.tag, sniff.clone());
             let inbound_cancel = cancel_token.child_token();
             inbound_tokens.insert(raw.tag.clone(), inbound_cancel.clone());
             // A path `listen` binds a unix domain socket instead of a TCP
             // listener (Go's system_listener UnixAddr branch): one socket
-            // per inbound, and only the dokodemo forwarder may own it.
+            // per source proxy advertising Network_UNIX. compile_inbound
+            // guards proxy families which do not advertise a Unix worker.
             if let Some(path) = raw.listen.path() {
-                ensure!(
-                    matches!(inbound, Inbound::Dokodemo { .. }),
-                    "the unix listen address {path:?} requires the dokodemo-door inbound"
-                );
                 let address = crate::transport::unix_listener::UnixListenAddress::parse(path)
                     .with_context(|| format!("inbound {:?} listen", raw.tag))?;
                 let listener = crate::transport::unix_listener::UnixListener::bind(&address)
                     .await
                     .with_context(|| format!("cannot bind inbound {:?} on {path}", raw.tag))?;
-                seeds.push((raw.clone(), inbound.clone(), transport.clone()));
-                unix_listeners.push((listener, inbound, raw.tag.clone(), sniff, inbound_cancel));
+                unix_listeners.push((
+                    listener,
+                    inbound,
+                    raw.tag.clone(),
+                    transport.clone(),
+                    sniff,
+                    inbound_cancel,
+                ));
                 continue;
             }
             // TUN owns a device, not a socket: one serve task per inbound
             // (Go's Network() is empty, so no listener is ever bound).
             if let Inbound::Tun { entry } = &inbound {
-                seeds.push((raw.clone(), inbound.clone(), transport.clone()));
                 tun_listeners.push((
                     Arc::clone(entry),
                     raw.tag.clone(),
@@ -302,7 +361,6 @@ impl Server {
                         .clone()
                         .listen_on(SocketAddr::new(raw.listen.ip()?, *port));
                     addresses.push(SocketAddr::new(raw.listen.ip()?, *port));
-                    seeds.push((raw.clone(), inbound.clone(), transport.clone()));
                     wireguard_listeners.push((
                         bound,
                         raw.tag.clone(),
@@ -312,17 +370,18 @@ impl Server {
                 }
                 continue;
             }
-            for port in raw.port.ports() {
+            for port in raw.port.ports().iter().filter(|_| inbound.tcp_enabled()) {
                 // Hysteria owns a QUIC listener per port: no TCP socket is
                 // bound and the streams dispatch through the QUIC seam.
-                if let Inbound::Hysteria { users } = &inbound {
+                if let Inbound::Hysteria { users, validator } = &inbound {
                     let listener =
-                        hysteria_seam::bind_inbound(&raw, users, *port).with_context(|| {
-                            format!(
-                                "cannot bind inbound {:?} on {}:{}",
-                                raw.tag, raw.listen, port
-                            )
-                        });
+                        hysteria_seam::bind_inbound(&raw, users, validator.clone(), *port)
+                            .with_context(|| {
+                                format!(
+                                    "cannot bind inbound {:?} on {}:{}",
+                                    raw.tag, raw.listen, port
+                                )
+                            });
                     let listener = match listener {
                         Ok(listener) => listener,
                         Err(error) => {
@@ -336,7 +395,6 @@ impl Server {
                         }
                     };
                     addresses.push(listener.local_addr());
-                    seeds.push((raw.clone(), inbound.clone(), transport.clone()));
                     hysteria_listeners.push((
                         listener,
                         inbound.clone(),
@@ -369,7 +427,6 @@ impl Server {
                     }
                 };
                 addresses.push(listener.local_addr()?);
-                seeds.push((raw.clone(), inbound.clone(), transport.clone()));
                 listeners.push((
                     listener,
                     inbound.clone(),
@@ -384,11 +441,16 @@ impl Server {
         // root task where the dispatcher and stopping token exist.
         let mut udp_listeners = Vec::new();
         for (raw, inbound, _) in &seeds {
-            if let Inbound::Shadowsocks { account, udp: true } = inbound {
+            if let Inbound::Shadowsocks {
+                validator,
+                udp: true,
+                ..
+            } = inbound
+            {
                 for port in raw.port.ports() {
                     let bound = plain_udp::LegacyShadowsocksUdp::bind(
                         SocketAddr::new(raw.listen.ip()?, *port),
-                        account,
+                        validator.clone(),
                     );
                     let bound = match bound {
                         Ok(bound) => bound,
@@ -402,6 +464,9 @@ impl Server {
                                 .with_context(|| format!("cannot bind inbound {:?} UDP", raw.tag));
                         }
                     };
+                    if !inbound.tcp_enabled() {
+                        addresses.push(bound.local_addr()?);
+                    }
                     udp_listeners.push(UdpEntry::LegacyShadowsocks {
                         bound,
                         tag: raw.tag.clone(),
@@ -411,21 +476,30 @@ impl Server {
             if let Inbound::Dokodemo { udp: true, .. } = inbound {
                 for port in raw.port.ports() {
                     let address = SocketAddr::new(raw.listen.ip()?, *port);
-                    let Inbound::Dokodemo { destination, .. } = inbound else {
+                    let Inbound::Dokodemo {
+                        destination, level, ..
+                    } = inbound
+                    else {
                         unreachable!("checked above");
                     };
                     udp_listeners.push(UdpEntry::Dokodemo {
                         address,
                         destination: destination.clone(),
+                        level: *level,
                         tag: raw.tag.clone(),
                     });
                 }
             }
-            if let Inbound::Shadowsocks2022 { account, udp: true } = inbound {
+            if matches!(
+                inbound,
+                Inbound::Shadowsocks2022 { udp: true, .. }
+                    | Inbound::Shadowsocks2022Multi { udp: true, .. }
+                    | Inbound::Shadowsocks2022Relay { udp: true, .. }
+            ) {
                 for port in raw.port.ports() {
-                    let bound = ss2022_udp_runtime::Ss2022UdpListener::bind(
+                    let bound = ss2022_udp_runtime::Ss2022UdpListener::bind_inbound(
                         SocketAddr::new(raw.listen.ip()?, *port),
-                        account,
+                        inbound,
                     );
                     let bound = match bound {
                         Ok(bound) => bound,
@@ -442,6 +516,9 @@ impl Server {
                                 .with_context(|| format!("cannot bind inbound {:?} UDP", raw.tag));
                         }
                     };
+                    if !inbound.tcp_enabled() {
+                        addresses.push(bound.local_addr()?);
+                    }
                     udp_listeners.push(UdpEntry::Shadowsocks2022 {
                         bound,
                         tag: raw.tag.clone(),
@@ -451,37 +528,64 @@ impl Server {
         }
         // One shared authenticated QUIC session per hysteria outbound, keyed
         // by the dialer Arc identity establish hands back.
-        let mut hysteria_pool = hysteria_seam::HysteriaPool::new();
-        for outbound in &compiled.outbounds {
-            hysteria_pool.seed(outbound);
+        let hysteria_pool = hysteria_seam::HysteriaPool::new();
+        for index in 0..compiled.outbounds.len() {
+            if let Some(entry) = outbound_set.snapshot(index) {
+                hysteria_pool.seed(&entry.spec);
+            }
         }
         let dispatcher = Arc::new(Dispatcher {
-            outbounds: compiled.outbounds,
-            transports: compiled.outbound_transports,
+            xudp_registry: Default::default(),
+            xudp_identity: xudp_identity::XudpIdentity::from_environment()?,
+            users: Default::default(),
+            outbounds: outbound_set,
+            udp_routes,
+            cancel: cancel_token.clone(),
             router,
             udp,
             policy,
             stats: stats.clone(),
-            outbound_tags,
             logger,
             api: api_sender,
             dns: compiled.dns.clone(),
+            geodata: compiled.geodata_registry.clone(),
             reverse: Default::default(),
             wireguard: wireguard_runtime::WireguardPool::new(),
-            masque: Default::default(),
-            mux: mux_pools,
             fake_dns: compiled.fake_dns.clone(),
+            udp_sniffing,
             loopback: Default::default(),
             hysteria: hysteria_pool,
         });
-        for outbound_mux in dispatcher.mux.iter().flatten() {
+        for (index, outbound_mux) in mux_pools
+            .iter()
+            .enumerate()
+            .filter_map(|(index, mux)| mux.as_ref().map(|mux| (index, mux)))
+        {
             for pool in [&outbound_mux.tcp, &outbound_mux.xudp]
                 .into_iter()
                 .flatten()
             {
-                pool.attach(&dispatcher);
+                pool.attach(
+                    &dispatcher,
+                    dispatcher
+                        .outbound_snapshot(index)
+                        .expect("published outbound")
+                        .spec
+                        .clone(),
+                );
             }
         }
+        for (index, pool) in native_udp_pools.iter().enumerate() {
+            pool.attach(
+                &dispatcher,
+                dispatcher
+                    .outbound_snapshot(index)
+                    .expect("published outbound")
+                    .spec
+                    .clone(),
+            );
+        }
+        dns_runtime::attach(&dispatcher, cancel_token.clone())?;
         let observatory = compiled
             .observatory
             .map(|compiled| observatory::new(compiled, dispatcher.clone()))
@@ -506,11 +610,13 @@ impl Server {
             dispatcher.clone(),
             cancel_token.clone(),
             config.routing.clone(),
-            dispatcher.outbound_tags.clone(),
+            outbound_tags,
         );
         registry.attach_router(Arc::clone(&dispatcher.router));
         for (raw, inbound, transport) in seeds {
-            registry.seed_inbound(raw, inbound, transport);
+            registry
+                .seed_inbound(raw, inbound, transport)
+                .map_err(|error| anyhow::anyhow!(error.go_message()))?;
         }
         for (tag, token) in inbound_tokens {
             registry.attach_inbound_cancel(tag, token);
@@ -603,8 +709,14 @@ impl Server {
         });
         let cancel = cancel_token;
         let stopping = cancel.clone();
+        let geodata_reload = compiled.geodata_reload;
         let task = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
+            if let Some(plan) = geodata_reload {
+                let registry = dispatcher.geodata.clone();
+                let stop = stopping.clone();
+                tasks.spawn(async move { plan.run(registry, None, stop).await });
+            }
             if let Some(observer) = observatory.filter(|observer| observer.is_enabled()) {
                 let stop = stopping.clone();
                 tasks.spawn(async move { observer.run(&stop).await });
@@ -619,8 +731,7 @@ impl Server {
                 tasks.spawn(async move {
                     let result = match entry {
                         UdpEntry::Shadowsocks2022 { bound, tag } => {
-                            let _ = tag;
-                            bound.run(dispatcher, stop).await
+                            bound.run(dispatcher, Arc::from(tag), stop).await
                         }
                         UdpEntry::LegacyShadowsocks { bound, tag } => {
                             let tag: Arc<str> = Arc::from(tag);
@@ -629,12 +740,14 @@ impl Server {
                         UdpEntry::Dokodemo {
                             address,
                             destination,
+                            level,
                             tag,
                         } => {
                             let tag: Arc<str> = Arc::from(tag);
                             plain_udp::serve_dokodemo_udp(
                                 address,
                                 destination,
+                                level,
                                 dispatcher,
                                 tag,
                                 stop,
@@ -682,13 +795,13 @@ impl Server {
                         .await
                 });
             }
-            for (listener, inbound, tag, sniff, inbound_stop) in unix_listeners {
+            for (listener, inbound, tag, transport, sniff, inbound_stop) in unix_listeners {
                 let tag: Arc<str> = Arc::from(tag);
                 tasks.spawn(accept_loop(
                     InboundListener::Unix(listener),
                     inbound,
                     tag.to_string(),
-                    InboundTransport::default(),
+                    transport,
                     sniff,
                     dispatcher.clone(),
                     inbound_stop,
@@ -717,6 +830,7 @@ impl Server {
             }
             if tasks.is_empty() {
                 stopping.cancelled().await;
+                dispatcher.router.get().close_retired_webhooks(None).await;
                 return Ok(());
             }
             let result = tokio::select! {
@@ -728,6 +842,7 @@ impl Server {
             };
             stopping.cancel();
             while tasks.join_next().await.is_some() {}
+            dispatcher.router.get().close_retired_webhooks(None).await;
             result
         });
         Ok(Self {
@@ -785,6 +900,15 @@ async fn accept_loop(
     let inbound = Arc::new(inbound);
     let tag: Arc<str> = tag.into();
     let transport = Arc::new(transport);
+    // Unix LocalAddr and object-store addresses cannot form a PROXY TCP tuple.
+    let fallback_addresses_known = !matches!(
+        &listener,
+        InboundListener::Unix(_) | InboundListener::Xdrive(_)
+    );
+    let fallback_local_address = match &listener {
+        InboundListener::Unix(listener) => Some(listener.local_addr_string()),
+        _ => None,
+    };
     let mut sessions = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -796,6 +920,8 @@ async fn accept_loop(
                     Err(error) => break Err(error),
                 };
                 let context = ConnectionContext {
+                    fallback_addresses_known,
+                    fallback_local_address: fallback_local_address.clone(),
                     inbound: inbound.clone(),
                     tag: tag.clone(),
                     dispatcher: dispatcher.clone(),
@@ -826,6 +952,8 @@ async fn accept_loop(
 /// Per-connection inbound plumbing shared by every accepted transport stream.
 #[derive(Clone)]
 struct ConnectionContext {
+    fallback_addresses_known: bool,
+    fallback_local_address: Option<String>,
     inbound: Arc<Inbound>,
     tag: Arc<str>,
     dispatcher: Arc<Dispatcher>,
@@ -841,19 +969,38 @@ async fn handle_connection(
     context: ConnectionContext,
 ) -> Result<()> {
     let ConnectionContext {
+        fallback_addresses_known,
+        fallback_local_address,
         inbound,
         tag,
         dispatcher,
         cancel,
         sniff,
     } = context;
+    let (stream, source, bound) = if transport
+        .sockopt
+        .as_ref()
+        .is_some_and(|options| options.accept_proxy_protocol)
+    {
+        let accepted = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            accepted = crate::transport::proxy_protocol_runtime::accept_proxy_protocol(stream) => accepted?,
+        };
+        let source = accepted.source_addr().unwrap_or(source);
+        let bound = accepted.destination_addr().unwrap_or(bound);
+        (Box::new(accepted) as BoxStream, source, bound)
+    } else {
+        (stream, source, bound)
+    };
     let accepted = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
         accepted = transport.accept(stream) => accepted?,
     };
     match accepted {
-        AcceptedTransport::Single(None) => Ok(()),
-        AcceptedTransport::Single(Some(stream)) => {
+        AcceptedTransport::Single(None, _) => Ok(()),
+        AcceptedTransport::Single(Some(stream), mut metadata) => {
+            metadata.addresses_known = fallback_addresses_known;
+            metadata.local_address = fallback_local_address;
             handle_stream(
                 stream,
                 source,
@@ -863,6 +1010,7 @@ async fn handle_connection(
                 &dispatcher,
                 &cancel,
                 sniff.as_ref().cloned(),
+                metadata,
             )
             .await
         }
@@ -890,9 +1038,47 @@ async fn handle_connection(
                         let dispatcher = dispatcher.clone();
                         let cancel = stream_cancel.clone();
                         let stream_sniff = sniff.clone();
+                        let fallback_local_address = fallback_local_address.clone();
                         streams.spawn(async move {
-                            if let Err(error) = handle_stream(accepted.stream.boxed(), source, bound, &inbound, &tag, &dispatcher, &cancel, stream_sniff).await {
+                            if let Err(error) = handle_stream(accepted.stream.boxed(), source, bound, &inbound, &tag, &dispatcher, &cancel, stream_sniff, fallback::SecurityMetadata { addresses_known: fallback_addresses_known, local_address: fallback_local_address, ..Default::default() }).await {
                                 tracing::debug!(inbound = %tag, %source, error = %format!("{error:#}"), "gRPC logical stream closed");
+                            }
+                        });
+                    }
+                }
+            };
+            stream_cancel.cancel();
+            while streams.join_next().await.is_some() {}
+            result
+        }
+        AcceptedTransport::XhttpH2(mut server) => {
+            // The H2 driver runs independently of accept(), so waiting for a
+            // logical task slot cannot stall established streams' flow control.
+            let mut streams = JoinSet::new();
+            let stream_cancel = cancel.child_token();
+            let result = loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break Ok(()),
+                    completed = streams.join_next(), if !streams.is_empty() => {
+                        if let Some(Err(error)) = completed {
+                            tracing::debug!(inbound = %tag, %source, %error, "XHTTP HTTP/2 stream task ended");
+                        }
+                    }
+                    accepted = server.accept(), if streams.len() < MAX_GRPC_STREAM_TASKS => {
+                        let accepted = match accepted {
+                            Ok(Some(accepted)) => accepted,
+                            Ok(None) => break Ok(()),
+                            Err(error) => break Err(error.into()),
+                        };
+                        let inbound = inbound.clone();
+                        let tag = tag.clone();
+                        let dispatcher = dispatcher.clone();
+                        let cancel = stream_cancel.clone();
+                        let stream_sniff = sniff.clone();
+                        let fallback_local_address = fallback_local_address.clone();
+                        streams.spawn(async move {
+                            if let Err(error) = handle_stream(accepted.boxed(), source, bound, &inbound, &tag, &dispatcher, &cancel, stream_sniff, fallback::SecurityMetadata { addresses_known: fallback_addresses_known, local_address: fallback_local_address, ..Default::default() }).await {
+                                tracing::debug!(inbound = %tag, %source, error = %format!("{error:#}"), "XHTTP HTTP/2 logical stream closed");
                             }
                         });
                     }
@@ -918,6 +1104,7 @@ enum UdpEntry {
     Dokodemo {
         address: SocketAddr,
         destination: Destination,
+        level: u32,
         tag: String,
     },
 }
@@ -930,6 +1117,7 @@ type UnixListenerEntry = (
     crate::transport::unix_listener::UnixListener,
     Inbound,
     String,
+    InboundTransport,
     Option<std::sync::Arc<sniffing::SniffingRequest>>,
     CancellationToken,
 );
@@ -981,6 +1169,7 @@ async fn handle_stream(
     dispatcher: &Arc<Dispatcher>,
     cancel: &CancellationToken,
     sniff: Option<std::sync::Arc<sniffing::SniffingRequest>>,
+    metadata: fallback::SecurityMetadata,
 ) -> Result<()> {
     let policy = dispatcher.policy.for_level(0);
     if let Some(stats) = &dispatcher.stats {
@@ -1006,13 +1195,71 @@ async fn handle_stream(
             None => anyhow::bail!("dns proxy hijack requires a configured DNS app"),
         };
     }
+    let users = dispatcher
+        .users
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(tag)
+        .cloned();
+    let handshake_started = Instant::now();
+    let fallbacks = match inbound {
+        Inbound::Vless { fallbacks, .. } | Inbound::Trojan { fallbacks, .. } => fallbacks.as_ref(),
+        _ => None,
+    };
+    let mut decryption_done = false;
+    if let Some(fallbacks) = fallbacks {
+        // Raw protobuf may combine decryption and fallback even though JSON Build rejects it.
+        if let Inbound::Vless {
+            decryption: Some(server),
+            ..
+        } = inbound
+        {
+            stream = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                result = protocol::vless_encryption::accept(stream, server) => Box::new(result.context("VLESS encrypted fallback session")?),
+            };
+            decryption_done = true;
+        }
+        let first = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            result = timeout(policy.timeouts.handshake, fallback::first_read(&mut stream)) => result.context("fallback initial read handshake timeout")??,
+        };
+        let authenticated = match inbound {
+            Inbound::Vless { accounts, .. } => fallback::is_vless_auth(&first, |id| match &users {
+                Some(users) => users.vless(id).is_some(),
+                None => accounts.iter().any(|account| {
+                    protocol::vless::authentication_id(account.id)
+                        == protocol::vless::authentication_id(id)
+                }),
+            }),
+            Inbound::Trojan { accounts, .. } => {
+                fallback::is_trojan_auth(&first, |key| match &users {
+                    Some(users) => users.trojan(key).is_some(),
+                    None => accounts
+                        .iter()
+                        .any(|account| account.authentication_key() == key),
+                })
+            }
+            _ => unreachable!("fallback proxy families"),
+        };
+        if !authenticated {
+            let fallback = fallbacks.select(&metadata, &first)?;
+            return fallback::relay(
+                stream, first, fallback, source, bound, &metadata, &policy, cancel,
+            )
+            .await;
+        }
+        stream = fallback::replay(stream, first);
+    }
     let (stream, handshake) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(()),
-        result = timeout(policy.timeouts.handshake, proxy_handshake(stream, inbound)) => result.context("proxy handshake timed out")??,
+        result = timeout(policy.timeouts.handshake.saturating_sub(handshake_started.elapsed()), proxy_handshake(stream, inbound, users.as_deref(), decryption_done)) => result.context("proxy handshake timed out")??,
     };
-    let (request, vision) = match handshake {
-        InboundHandshake::Connect(request, vision) => (request, vision),
+    let (request, vision, carrier_udp_only) = match handshake {
+        InboundHandshake::Connect(request, vision, carrier_udp_only) => {
+            (request, vision, carrier_udp_only)
+        }
         InboundHandshake::SocksAssociate(request) => {
             let Inbound::Socks(settings) = inbound else {
                 unreachable!("only SOCKS can associate UDP")
@@ -1034,11 +1281,42 @@ async fn handle_stream(
             let Inbound::Trojan { .. } = inbound else {
                 unreachable!("only Trojan associates UDP over its connection")
             };
-            return trojan_udp_runtime::serve(stream, request, dispatcher, tag, cancel).await;
+            return trojan_udp_runtime::serve(
+                stream, request, source, bound, dispatcher, tag, cancel,
+            )
+            .await;
+        }
+        InboundHandshake::FixedUdp(packets, request) => {
+            let inbound_protocol = match inbound {
+                Inbound::Vless { .. } => "vless",
+                Inbound::Vmess { .. } => "vmess",
+                _ => unreachable!("only VLESS and VMess have ordinary packet streams"),
+            };
+            return fixed_udp_runtime::serve(
+                packets,
+                request,
+                source,
+                bound,
+                dispatcher,
+                tag,
+                cancel,
+                inbound_protocol,
+            )
+            .await;
         }
     };
     dispatch_request(
-        stream, source, bound, inbound, tag, dispatcher, cancel, request, vision, sniff,
+        stream,
+        source,
+        bound,
+        inbound,
+        tag,
+        dispatcher,
+        cancel,
+        request,
+        vision,
+        sniff,
+        carrier_udp_only,
     )
     .await
 }
@@ -1062,6 +1340,7 @@ async fn dispatch_request(
     request: protocol::Request,
     vision: Option<[u8; 16]>,
     sniff: Option<std::sync::Arc<sniffing::SniffingRequest>>,
+    carrier_udp_only: bool,
 ) -> Result<()> {
     // A request whose destination address is v1.mux.cool turns the
     // connection body into a Mux.Cool carrier. The carrier runs on its own
@@ -1071,6 +1350,15 @@ async fn dispatch_request(
         if domain == crate::mux::MUX_DOMAIN)
     {
         request.reply.success(&mut stream, bound).await?;
+        if let Some(uuid) = vision {
+            stream = Box::new(protocol::vless_vision::VisionStream::server(stream, uuid));
+        }
+        if !request.initial_payload.is_empty() {
+            stream = Box::new(sniffing::SniffedStream::new(
+                stream,
+                request.initial_payload.clone(),
+            ));
+        }
         if let Err(error) = dispatcher
             .logger
             .write_access(&crate::logging::AccessRecord::accepted(
@@ -1084,6 +1372,7 @@ async fn dispatch_request(
         let carrier_inbound = Arc::new(inbound.clone());
         let carrier_tag: Arc<str> = tag.into();
         let carrier_user = request.user.clone();
+        let carrier_level = request.level;
         let carrier_cancel = cancel.clone();
         let carrier = tokio::spawn(async move {
             let carrier: std::pin::Pin<
@@ -1093,7 +1382,10 @@ async fn dispatch_request(
                 carrier_inbound,
                 carrier_tag,
                 carrier_user,
+                carrier_level,
+                carrier_udp_only,
                 source,
+                bound,
                 stream,
                 &carrier_cancel,
                 sniff.clone(),
@@ -1130,37 +1422,48 @@ async fn dispatch_common(
     // peeked within Go's budget and replayed into the relay; destOverride
     // replaces the routed (and, without routeOnly, the dialed) destination
     // with the sniffed domain. A failed sniff relays unchanged.
-    // A destination inside the FakeDNS pool maps back to its leased domain
-    // before routing and dialing (Go's dispatcher swaps the target when
-    // IsIPInIPPool); unmapped pool addresses route unchanged.
-    if let (Some(engine), crate::address::Address::Ip(ip)) =
-        (&dispatcher.fake_dns, &request.destination.address)
-        && let Some(domain) = engine.domain_from_ip(*ip)
-    {
-        request.destination.address = crate::address::Address::Domain(domain);
-    }
-    let mut sniffed_protocol = None;
+    let mut sniffed_protocol =
+        matches!(request.reply, protocol::Reply::HttpForward).then_some("http/1.1");
+    let original_destination = request.destination.clone();
     let mut route_destination = request.destination.clone();
     if let Some(sniff) = sniff.as_ref() {
-        let (wrapped, result) = sniffing::sniff(
+        // HTTP handshakes may have read ahead past their headers. Those bytes
+        // belong in the same sniff view and must still replay exactly once.
+        if !request.initial_payload.is_empty() {
+            stream = Box::new(sniffing::SniffedStream::new(
+                stream,
+                std::mem::take(&mut request.initial_payload),
+            ));
+        }
+        let (wrapped, result) = sniffing::sniff_with_metadata(
             stream,
             sniffing::Network::Tcp,
             sniff.metadata_only,
             sniffing::SniffLimits::default(),
+            &request.destination,
+            dispatcher.fake_dns.as_deref(),
         )
         .await;
+        if request.attributes.is_empty() {
+            request.attributes = wrapped.attributes().clone();
+        }
         stream = Box::new(wrapped);
         if let Some(result) = result {
-            sniffed_protocol = Some(result.protocol);
-            if let Some(override_) = sniff.destination_override(&result, &request.destination) {
+            sniffed_protocol = Some(result.result.protocol);
+            if let Some(override_) = sniff.destination_override_with_metadata(
+                &result,
+                &request.destination,
+                dispatcher.fake_dns.as_deref(),
+            ) {
+                let address = crate::address::Address::parse(&override_.domain)?;
                 if override_.route_only {
                     // routeOnly: the router sees the sniffed domain, the
                     // outbound dials the original target (Go's RouteTarget).
-                    route_destination.address = crate::address::Address::Domain(override_.domain);
+                    route_destination.address = address;
                 } else {
                     // Go's Target: the sniffed domain replaces routing AND
                     // dialing.
-                    request.destination.address = crate::address::Address::Domain(override_.domain);
+                    request.destination.address = address;
                     route_destination = request.destination.clone();
                 }
             }
@@ -1183,20 +1486,63 @@ async fn dispatch_common(
                 session_policy.stats,
             )
         });
-        let (selected, routed) = dispatcher.router.select_with_route_sniffed(
-            &RouteContext {
-                destination: &route_destination,
-                source,
-                inbound_tag: tag,
-                user: &request.user,
-                network: "tcp",
-            },
-            sniffed_protocol,
-        );
+        let (selected, routed) = timeout_at(
+            idle_since + session_policy.timeouts.connection_idle,
+            crate::router::webhook::with_session(
+                crate::router::webhook::Event {
+                    level: Some(request.level),
+                    inbound_name: Some(
+                        match inbound {
+                            Inbound::Vmess(_) => "vmess",
+                            Inbound::Vless { .. } => "vless",
+                            Inbound::Trojan { .. } => "trojan",
+                            Inbound::Socks(_) => "socks",
+                            Inbound::Http(_) => "http",
+                            Inbound::Dokodemo { .. } => "dokodemo-door",
+                            Inbound::Shadowsocks { .. } => "shadowsocks",
+                            Inbound::Shadowsocks2022 { .. } => "shadowsocks-2022",
+                            Inbound::Shadowsocks2022Multi { .. } => "shadowsocks-2022-multi",
+                            Inbound::Shadowsocks2022Relay { .. } => "shadowsocks-2022-relay",
+                            Inbound::Hysteria { .. } => "hysteria",
+                            Inbound::Dns(_) => "dns",
+                            Inbound::Tun { .. } => "tun",
+                            Inbound::Wireguard { .. } => "wireguard",
+                        }
+                        .into(),
+                    ),
+                    inbound_local: (!matches!(
+                        inbound,
+                        Inbound::Tun { .. } | Inbound::Wireguard { .. }
+                    ) && bound.port() != 0)
+                        .then(|| bound.to_string()),
+                    original_target: Some(format!("tcp:{original_destination}")),
+                    route_target: (route_destination != request.destination)
+                        .then(|| format!("tcp:{route_destination}")),
+                    ..Default::default()
+                },
+                dispatcher.select_route_attributes(
+                    &RouteContext {
+                        destination: &route_destination,
+                        source,
+                        inbound_tag: tag,
+                        user: &request.user,
+                        network: "tcp",
+                    },
+                    sniffed_protocol,
+                    Some(&request.attributes),
+                    false,
+                ),
+            ),
+        )
+        .await
+        .context("proxy session inactivity timeout during routing")?;
         // Portal indexes sit beyond the real outbounds (the routing-only
         // reverse entries); they dispatch through the reverse app.
-        let portal_selected = selected >= dispatcher.outbounds.len();
-        let outbound = dispatcher.outbounds.get(selected);
+        let entry = dispatcher
+            .outbound_snapshot(selected)
+            .context("selected outbound unavailable")?;
+        let portal_selected = entry.protocol.is_none();
+        let outbound = entry.protocol.as_ref();
         let record = |accepted: bool, reason: String| {
             let mut record = if accepted {
                 crate::logging::AccessRecord::accepted(source, &request.destination)
@@ -1206,7 +1552,7 @@ async fn dispatch_common(
             record.email = request.user.clone();
             record.detour = crate::logging::format_detour(
                 tag,
-                &dispatcher.outbound_tags[selected],
+                &entry.tag,
                 if routed {
                     crate::logging::DetourKind::Routed
                 } else {
@@ -1294,6 +1640,8 @@ async fn dispatch_common(
                     Inbound::Trojan { .. } => "trojan",
                     Inbound::Shadowsocks { .. } => "shadowsocks",
                     Inbound::Shadowsocks2022 { .. } => "shadowsocks-2022",
+                    Inbound::Shadowsocks2022Multi { .. } => "shadowsocks-2022-multi",
+                    Inbound::Shadowsocks2022Relay { .. } => "shadowsocks-2022-relay",
                     Inbound::Dns(_) => "dns",
                     Inbound::Hysteria { .. } => "hysteria",
                     Inbound::Tun { .. } => "tun",
@@ -1347,7 +1695,7 @@ async fn dispatch_common(
                     // extended-CONNECT stream per target connection.
                     let upstream = timeout(
                         DIAL_TIMEOUT,
-                        dispatcher.masque_stream(selected, &request.destination),
+                        dispatcher.masque_stream(&entry.spec, &request.destination),
                     )
                     .await
                     .context("MASQUE outbound connection timed out")
@@ -1371,7 +1719,7 @@ async fn dispatch_common(
                         .reverse
                         .get()
                         .context("reverse portal selected without a reverse app")?;
-                    let tag = dispatcher.outbound_tags[selected].clone();
+                    let tag = entry.tag.clone();
                     let upstream = match timeout(
                         DIAL_TIMEOUT,
                         reverse.open_session(&tag, &request.destination),
@@ -1390,17 +1738,13 @@ async fn dispatch_common(
                     request.reply.success(&mut stream, bound).await?;
                     Dispatch::Relay(upstream)
                 }
-                _ if dispatcher
-                    .mux
-                    .get(selected)
-                    .is_some_and(|mux| mux.as_ref().is_some_and(|mux| mux.tcp.is_some())) =>
-                {
+                _ if entry.mux.as_ref().is_some_and(|mux| mux.tcp.is_some()) => {
                     // Go's mux ClientManager: one stream on a shared carrier
                     // connection to v1.mux.cool:9527 (up to sixteen pick
                     // attempts across workers).
                     let upstream = timeout(
                         DIAL_TIMEOUT,
-                        dispatcher.mux_open_stream(selected, &request.destination),
+                        dispatcher.mux_open_stream(&entry, &request.destination),
                     )
                     .await
                     .context("mux outbound connection timed out")
@@ -1421,10 +1765,8 @@ async fn dispatch_common(
                         .stats
                         .as_ref()
                         .map(|stats| {
-                            stats.outbound_counters(
-                                &dispatcher.outbound_tags[selected],
-                                dispatcher.policy.for_system().stats,
-                            )
+                            stats
+                                .outbound_counters(&entry.tag, dispatcher.policy.for_system().stats)
                         })
                         .unwrap_or_default();
                     let upstream = timeout(
@@ -1432,13 +1774,11 @@ async fn dispatch_common(
                         establish(
                             dispatcher,
                             outbound.context("selected outbound unavailable")?,
-                            dispatcher
-                                .transports
-                                .get(selected)
-                                .context("selected outbound transport unavailable")?,
+                            &entry.transport,
                             &request.destination,
                             resolved.as_deref(),
                             counters,
+                            &entry.spec,
                         ),
                     )
                     .await
@@ -1537,16 +1877,19 @@ enum InboundHandshake {
     /// One proxied TCP request; the second field is the matched VLESS
     /// account's UUID when the request rode the Vision flow (the body wrap
     /// seed, `proxy.NewTrafficState`).
-    Connect(protocol::Request, Option<[u8; 16]>),
+    Connect(protocol::Request, Option<[u8; 16]>, bool),
     /// A SOCKS UDP ASSOCIATE with its control-stream protocol.
     SocksAssociate(protocol::socks::AssociateRequest),
     /// A Trojan UDP association: frames over the request's own connection.
     TrojanUdp(protocol::Request),
+    FixedUdp(protocol::packet_stream::PacketStream, protocol::Request),
 }
 
 async fn proxy_handshake(
     mut stream: BoxStream,
     inbound: &Inbound,
+    users: Option<&user_management::UserManager>,
+    decryption_done: bool,
 ) -> Result<(BoxStream, InboundHandshake)> {
     use protocol::socks::Handshake;
     let request = match inbound {
@@ -1566,22 +1909,46 @@ async fn proxy_handshake(
             unreachable!("the wireguard inbound dispatches through its engine seam")
         }
         Inbound::Vmess(authenticator) => {
-            let (stream, request) = protocol::vmess::stream::accept(stream, authenticator).await?;
-            return Ok((stream, InboundHandshake::Connect(request, None)));
+            return match protocol::vmess::stream::accept_session(stream, authenticator).await? {
+                protocol::vmess::stream::AcceptedSession::Stream(stream, request) => {
+                    Ok((stream, InboundHandshake::Connect(request, None, false)))
+                }
+                protocol::vmess::stream::AcceptedSession::Datagram(packets, request) => {
+                    // The packet session owns its transport; this placeholder
+                    // is never observed by the fixed UDP dispatch branch.
+                    Ok((
+                        Box::new(tokio::io::duplex(1).0),
+                        InboundHandshake::FixedUdp(
+                            protocol::packet_stream::PacketStream::Vmess(packets),
+                            request,
+                        ),
+                    ))
+                }
+            };
         }
-        Inbound::Shadowsocks { account, .. } => {
-            let (stream, request) = protocol::shadowsocks_session::accept(stream, account).await?;
-            return Ok((stream, InboundHandshake::Connect(request, None)));
+        Inbound::Shadowsocks { validator, .. } => {
+            let (stream, request) =
+                protocol::shadowsocks_session::accept_users(stream, validator).await?;
+            return Ok((stream, InboundHandshake::Connect(request, None, false)));
         }
         Inbound::Shadowsocks2022 { account, .. } => {
             let (stream, request) = protocol::shadowsocks2022::accept(stream, account).await?;
-            return Ok((stream, InboundHandshake::Connect(request, None)));
+            return Ok((stream, InboundHandshake::Connect(request, None, false)));
+        }
+        Inbound::Shadowsocks2022Multi { validator, .. } => {
+            let (stream, request) =
+                protocol::shadowsocks2022::accept_multi(stream, validator).await?;
+            return Ok((stream, InboundHandshake::Connect(request, None, false)));
+        }
+        Inbound::Shadowsocks2022Relay { relay, .. } => {
+            let (stream, request) = relay.accept(stream).await?;
+            return Ok((stream, InboundHandshake::Connect(request, None, false)));
         }
         Inbound::Socks(settings) => {
             let handshake = protocol::socks::handshake_with_udp(&mut stream, settings).await?;
             return match handshake {
                 Handshake::Connect(request) => {
-                    Ok((stream, InboundHandshake::Connect(request, None)))
+                    Ok((stream, InboundHandshake::Connect(request, None, false)))
                 }
                 Handshake::Associate(request) => {
                     Ok((stream, InboundHandshake::SocksAssociate(request)))
@@ -1592,11 +1959,12 @@ async fn proxy_handshake(
         Inbound::Vless {
             accounts,
             decryption,
+            ..
         } => {
             // `mlkem768x25519plus` wraps the whole VLESS session: the request
             // header is exchanged inside the encrypted stream, and the shared
             // decryption instance keeps its replay history across connections.
-            let mut stream: BoxStream = match decryption {
+            let mut stream: BoxStream = match decryption.as_ref().filter(|_| !decryption_done) {
                 Some(server) => Box::new(
                     protocol::vless_encryption::accept(stream, server)
                         .await
@@ -1604,28 +1972,59 @@ async fn proxy_handshake(
                 ),
                 None => stream,
             };
-            let accepted = protocol::vless::read_request(&mut stream, accounts).await?;
+            let accepted = match users {
+                Some(users) => {
+                    protocol::vless::read_request_with_lookup(&mut stream, |id| users.vless(id))
+                        .await?
+                }
+                None => protocol::vless::read_request(&mut stream, accounts).await?,
+            };
             // The reader validated the flow against the account; a Vision
             // request carries the account UUID for the body wrap.
             let vision = (accepted.flow == protocol::vless::XRV_FLOW).then_some(accepted.id);
-            return Ok((stream, InboundHandshake::Connect(accepted.request, vision)));
+            if accepted.command == protocol::vless::Command::Udp {
+                protocol::vless::write_response(&mut stream).await?;
+                return Ok((
+                    Box::new(tokio::io::duplex(1).0),
+                    InboundHandshake::FixedUdp(
+                        protocol::packet_stream::PacketStream::vless(stream),
+                        accepted.request,
+                    ),
+                ));
+            }
+            return Ok((
+                stream,
+                InboundHandshake::Connect(accepted.request, vision, accepted.mux_udp_only),
+            ));
         }
         Inbound::Trojan { accounts, .. } => {
-            let accepted = protocol::trojan::read_request(&mut stream, accounts).await?;
+            let accepted = match users {
+                Some(users) => {
+                    protocol::trojan::read_request_with_lookup(&mut stream, |key| users.trojan(key))
+                        .await?
+                }
+                None => protocol::trojan::read_request(&mut stream, accounts).await?,
+            };
             if accepted.udp {
                 return Ok((stream, InboundHandshake::TrojanUdp(accepted.request)));
             }
-            return Ok((stream, InboundHandshake::Connect(accepted.request, None)));
+            return Ok((
+                stream,
+                InboundHandshake::Connect(accepted.request, None, false),
+            ));
         }
-        Inbound::Dokodemo { destination, .. } => Request {
+        Inbound::Dokodemo {
+            destination, level, ..
+        } => Request {
             destination: destination.clone(),
-            level: 0,
+            level: *level,
             user: String::new(),
             initial_payload: Vec::new(),
+            attributes: Default::default(),
             reply: Reply::None,
         },
     };
-    Ok((stream, InboundHandshake::Connect(request, None)))
+    Ok((stream, InboundHandshake::Connect(request, None, false)))
 }
 
 fn source_ip_string(source: SocketAddr) -> String {
@@ -1638,18 +2037,135 @@ fn source_ip_string(source: SocketAddr) -> String {
 }
 
 impl Dispatcher {
+    fn outbound_snapshot(&self, index: usize) -> Option<Arc<outbound_registry::CompiledOutbound>> {
+        self.outbounds.snapshot(index)
+    }
+
+    fn add_outbound(self: &Arc<Self>, raw: &crate::config::OutboundConfig) -> Result<(), String> {
+        let config = Config {
+            outbounds: vec![raw.clone()],
+            ..Default::default()
+        };
+        let mut compiled = config.compile().map_err(|error| format!("{error:#}"))?;
+        let protocol = compiled.outbounds.remove(0);
+        let transport = compiled.outbound_transports.remove(0);
+        let mux = compiled.mux.remove(0).map(|plan| mux_runtime::MuxOutbound {
+            tcp: plan
+                .tcp
+                .map(|limits| mux_runtime::MuxPool::new(limits, crate::mux::Network::Tcp)),
+            xudp: plan
+                .xudp
+                .map(|limits| mux_runtime::MuxPool::new(limits, crate::mux::Network::Udp)),
+            udp443: plan.udp443,
+        });
+        let spec = outbound_registry::OutboundDialSpec::new(
+            raw.tag.clone(),
+            Some(protocol.clone()),
+            transport,
+            raw.wire_sender_settings_absent,
+        );
+        self.outbounds.insert_with(
+            outbound_registry::CompiledOutbound {
+                spec: spec.clone(),
+                mux: mux.clone(),
+            },
+            |index| {
+                self.hysteria.seed(&spec);
+                if let Some(mux) = &mux {
+                    for pool in [&mux.tcp, &mux.xudp].into_iter().flatten() {
+                        pool.attach(self, spec.clone());
+                    }
+                }
+                let mux_udp = mux.as_ref().and_then(|mux| {
+                    mux.xudp
+                        .as_ref()
+                        .or(mux.tcp.as_ref())
+                        .map(|pool| (pool, mux.udp443))
+                });
+                let mut route = udp_routing::RouteOutbound::from_config(
+                    &protocol,
+                    &raw.stream_settings,
+                    raw.tag.clone(),
+                    mux_udp,
+                )
+                .with_sender_absence(spec.wire_sender_settings_absent);
+                if matches!(
+                    protocol,
+                    Outbound::Hysteria { .. }
+                        | Outbound::Vless { .. }
+                        | Outbound::Vmess { .. }
+                        | Outbound::Socks { .. }
+                        | Outbound::Trojan { .. }
+                        | Outbound::Shadowsocks { .. }
+                        | Outbound::Shadowsocks2022 { .. }
+                ) {
+                    let pool = native_udp::NativeUdpPool::new(index, self.cancel.clone());
+                    pool.attach(self, spec.clone());
+                    route = route.with_native(pool);
+                }
+                self.udp_routes.publish(
+                    index,
+                    route,
+                    self.stats.as_deref(),
+                    self.policy.for_system().stats,
+                );
+            },
+        )?;
+        Ok(())
+    }
+
+    async fn select_route(
+        &self,
+        context: &RouteContext<'_>,
+        sniffed_protocol: Option<&str>,
+        skip_dns_resolve: bool,
+    ) -> (usize, bool) {
+        self.select_route_attributes(context, sniffed_protocol, None, skip_dns_resolve)
+            .await
+    }
+
+    async fn select_route_attributes(
+        &self,
+        context: &RouteContext<'_>,
+        sniffed_protocol: Option<&str>,
+        attrs: Option<&crate::router::Attributes>,
+        skip_dns_resolve: bool,
+    ) -> (usize, bool) {
+        self.router
+            .select_with_route_resolver_attributes(
+                context,
+                sniffed_protocol,
+                attrs,
+                skip_dns_resolve,
+                |host| async move {
+                    if let Some(app) = &self.dns {
+                        app.lookup_real_ip(&host, crate::dns::QueryOptions::BOTH)
+                            .await
+                            .map(|answer| answer.ips)
+                            .map_err(std::io::Error::other)
+                    } else {
+                        Ok(tokio::net::lookup_host((host.as_str(), 0))
+                            .await?
+                            .map(|address| address.ip())
+                            .collect())
+                    }
+                },
+            )
+            .await
+    }
+
     /// Open one proxied TCP stream toward `target` through the outbound's
     /// cached MASQUE h2 client, re-dialing the shared tunnel once when the
     /// cached connection has broken.
     async fn masque_stream(
         &self,
-        index: usize,
+        entry: &Arc<outbound_registry::OutboundDialSpec>,
         target: &Destination,
     ) -> Result<(crate::transport::BoxStream, SocketAddr)> {
-        let Outbound::Masque { server, .. } = &self.outbounds[index] else {
+        let Some(Outbound::Masque { server, .. }) = &entry.protocol else {
             anyhow::bail!("MASQUE dispatch selected a non-masque outbound");
         };
-        let transport = &self.transports[index];
+        let transport = &entry.transport;
         let (settings, tls) = match (&transport.masque, &transport.masque_tls) {
             (Some(settings), Some(tls)) => (settings.clone(), tls.clone()),
             _ => anyhow::bail!("MASQUE outbound requires the masque transport with TLS"),
@@ -1686,13 +2202,16 @@ impl Dispatcher {
                     .await
             }
         };
-        let mut cache = self.masque.lock().await;
-        if let Some(client) = cache.get(&index) {
+        let mut cache = entry.masque.lock().await;
+        if let Some(client) = cache.as_ref() {
             if let Ok(stream) = open(client.clone()).await {
-                return Ok((stream, SocketAddr::from(([0, 0, 0, 0], 0))));
+                return Ok((
+                    outbound_registry::retain_stream(stream, client.clone()),
+                    SocketAddr::from(([0, 0, 0, 0], 0)),
+                ));
             }
             // The shared tunnel broke; drop it and dial a fresh one below.
-            cache.remove(&index);
+            cache.take();
         }
         let mut last = None;
         for address in addresses {
@@ -1703,8 +2222,11 @@ impl Dispatcher {
                     let client = std::sync::Arc::new(client);
                     match open(client.clone()).await {
                         Ok(stream) => {
-                            cache.insert(index, client);
-                            return Ok((stream, SocketAddr::from(([0, 0, 0, 0], 0))));
+                            *cache = Some(client.clone());
+                            return Ok((
+                                outbound_registry::retain_stream(stream, client),
+                                SocketAddr::from(([0, 0, 0, 0], 0)),
+                            ));
                         }
                         Err(error) => last = Some(error.into()),
                     }
@@ -1733,6 +2255,7 @@ async fn establish(
     target: &Destination,
     resolved: Option<&[SocketAddr]>,
     counters: TrafficCounters,
+    spec: &Arc<outbound_registry::OutboundDialSpec>,
 ) -> Result<(crate::transport::BoxStream, SocketAddr)> {
     let remote = match outbound {
         Outbound::Freedom { redirect, .. } => {
@@ -1760,7 +2283,7 @@ async fn establish(
             // netstack's TCP path; the pool owns the Noise pumps.
             return dispatcher
                 .wireguard
-                .connect(dispatcher, settings, target)
+                .connect(dispatcher, settings, target, &spec.wireguard)
                 .await;
         }
         Outbound::Hysteria { dialer } => {

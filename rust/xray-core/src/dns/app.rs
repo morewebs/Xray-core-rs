@@ -15,17 +15,20 @@
 //! Every client error (including NXDOMAIN/NODATA) lets the next client run,
 //! as in Go's serial query mode.
 //!
-//! Options the Go app supports that are not integrated here are rejected with
-//! errors naming them: `localhost`/system DNS, FakeDNS, DoH/DoT/QUIC
-//! transports, `UseSystem` strategy (system route discovery), hostname
-//! bootstrap for non-numeric servers, `enableParallelQuery` (policy-group
-//! racing) and `useSystemHosts`. Go's error tree is flattened to
+//! Parallel queries race adjacent policy-equivalent servers while preserving
+//! group priority and completing background cache fills. Localhost/default OS
+//! DNS, OS hosts snapshots and UseSystem route-family detection mirror Go.
+//! Unsupported transport variants are rejected explicitly. Go's error tree is flattened to
 //! `DnsError` kinds; the merged failure keeps Go's
 //! "returning nil for domain" wrapper text.
 
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -33,7 +36,95 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use super::{CacheConfig, DnsError, QueryOptions, Resolver, ResolverConfig, Upstream, wire};
-use crate::geodata::{self, DomainMatcher, GeoDataStore, IpMatcher};
+use crate::geodata::{
+    self, DomainMatcher, DynamicDomainMatcher, DynamicIpMatcher, GeoDataRegistry, GeoDataStore,
+    IpMatcher,
+};
+
+#[derive(Clone, Debug)]
+enum DomainSelector {
+    Snapshot(DomainMatcher),
+    Live(Arc<DynamicDomainMatcher>),
+}
+impl DomainSelector {
+    fn matching_rules(&self, name: &str) -> Vec<u32> {
+        match self {
+            Self::Snapshot(matcher) => matcher.matching_rules(name),
+            Self::Live(matcher) => matcher.matching_rules(name),
+        }
+    }
+    fn match_any(&self, name: &str) -> bool {
+        match self {
+            Self::Snapshot(matcher) => matcher.match_any(name),
+            Self::Live(matcher) => matcher.match_any(name),
+        }
+    }
+    fn match_host(&self, name: &str) -> bool {
+        match self {
+            Self::Snapshot(matcher) => matcher.match_host(name),
+            Self::Live(matcher) => matcher.match_host(name),
+        }
+    }
+}
+#[derive(Debug)]
+enum IpSelector {
+    Snapshot(IpMatcher),
+    Live(Arc<DynamicIpMatcher>),
+}
+impl IpSelector {
+    fn filter_ips(&self, ips: &[IpAddr]) -> (Vec<IpAddr>, Vec<IpAddr>) {
+        match self {
+            Self::Snapshot(matcher) => matcher.filter_ips(ips),
+            Self::Live(matcher) => matcher.filter_ips(ips),
+        }
+    }
+}
+enum SelectorBuilder<'a> {
+    Snapshot(&'a GeoDataStore),
+    Live(&'a Arc<GeoDataRegistry>),
+}
+impl SelectorBuilder<'_> {
+    fn parse_domain_rule(
+        &self,
+        value: &str,
+        kind: geodata::domain::Type,
+    ) -> Result<geodata::DomainRule> {
+        match self {
+            Self::Snapshot(store) => store.parse_domain_rule(value, kind),
+            Self::Live(store) => store.parse_domain_rule(value, kind),
+        }
+    }
+    fn parse_domain_rules(
+        &self,
+        values: &[String],
+        kind: geodata::domain::Type,
+    ) -> Result<Vec<geodata::DomainRule>> {
+        match self {
+            Self::Snapshot(store) => store.parse_domain_rules(values, kind),
+            Self::Live(store) => store.parse_domain_rules(values, kind),
+        }
+    }
+    fn parse_ip_rules(&self, values: &[String]) -> Result<Vec<geodata::IpRule>> {
+        match self {
+            Self::Snapshot(store) => store.parse_ip_rules(values),
+            Self::Live(store) => store.parse_ip_rules(values),
+        }
+    }
+    fn build_domain_matcher(&self, rules: &[geodata::DomainRule]) -> Result<DomainSelector> {
+        match self {
+            Self::Snapshot(store) => {
+                Ok(DomainSelector::Snapshot(store.build_domain_matcher(rules)?))
+            }
+            Self::Live(store) => Ok(DomainSelector::Live(store.build_domain_matcher(rules)?)),
+        }
+    }
+    fn build_ip_matcher(&self, rules: &[geodata::IpRule]) -> Result<IpSelector> {
+        match self {
+            Self::Snapshot(store) => Ok(IpSelector::Snapshot(store.build_ip_matcher(rules)?)),
+            Self::Live(store) => Ok(IpSelector::Live(store.build_ip_matcher(rules)?)),
+        }
+    }
+}
 
 /// Go `app/dns.LookupIP` returns hosts answers with TTL 10.
 pub const HOSTS_TTL: u32 = 10;
@@ -49,6 +140,9 @@ pub struct DnsAppConfig {
     #[serde(deserialize_with = "null_vec")]
     pub servers: Vec<NameServerConfig>,
     pub hosts: Option<BTreeMap<String, HostValue>>,
+    /// Wire-only projection preserving repeated/overlapping host selectors.
+    #[serde(rename = "_hostEntries")]
+    pub host_entries: Vec<(String, HostValue)>,
     pub client_ip: Option<IpAddr>,
     pub tag: String,
     pub query_strategy: String,
@@ -93,6 +187,64 @@ pub struct NameServerOptions {
     pub final_query: bool,
     #[serde(rename = "unexpectedIPs", deserialize_with = "string_list")]
     pub unexpected_ips: Vec<String>,
+    /// Preserve the wire's grouping identity through the protobuf projection.
+    /// JSON configurations calculate it from Go's uncompiled policy fields.
+    #[serde(rename = "_policyID")]
+    pub policy_id: Option<u32>,
+}
+
+/// Go infra/conf.DNSConfig.Build policy keys deliberately include the raw
+/// strategy aliases and tags, while excluding server address/cache/timeout.
+pub(crate) fn assign_policy_ids(servers: &[NameServerConfig]) -> Vec<u32> {
+    let mut identities = BTreeMap::<String, u32>::new();
+    servers
+        .iter()
+        .map(|server| {
+            let options = match server {
+                NameServerConfig::Address(address) => NameServerOptions {
+                    address: address.clone(),
+                    ..Default::default()
+                },
+                NameServerConfig::Options(options) => options.clone(),
+            };
+            if let Some(id) = options.policy_id {
+                return id;
+            }
+            let mut key = format!(
+                "client={}|skip={}|qs={}|tag={}|",
+                options
+                    .client_ip
+                    .map(canonical_ip)
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "none".into()),
+                u8::from(options.skip_fallback),
+                options.query_strategy.trim().to_lowercase(),
+                options.tag.trim().to_lowercase()
+            );
+            for (tag, values) in [
+                ("domains", &options.domains),
+                ("expected", &options.expected_ips),
+                ("expect", &options.expect_ips),
+                ("unexpected", &options.unexpected_ips),
+            ] {
+                let mut values: Vec<_> = values
+                    .iter()
+                    .map(|value| value.trim().to_lowercase())
+                    .collect();
+                values.sort();
+                key.push_str(tag);
+                key.push('=');
+                key.push_str(&if values.is_empty() {
+                    "[]".into()
+                } else {
+                    values.join(",")
+                });
+                key.push('|');
+            }
+            let next = identities.len() as u32 + 1;
+            *identities.entry(key).or_insert(next)
+        })
+        .collect()
 }
 
 /// A `hosts` value: one address or a list of addresses.
@@ -201,10 +353,7 @@ fn parse_upstream(
 ) -> Result<super::ServerLink> {
     ensure!(!address.is_empty(), "nameserver address is not specified");
     if address.eq_ignore_ascii_case("localhost") {
-        bail!(
-            "DNS nameserver {address:?} (localhost system DNS) is not integrated in DnsApp; \
-             configure an explicit server"
-        );
+        bail!("system DNS uses an OS client rather than a DNS wire transport");
     }
     if address.eq_ignore_ascii_case("fakedns") {
         // Callers supply the engine (Go's post-processing installs defaults
@@ -218,30 +367,26 @@ fn parse_upstream(
     }
     if let Some((scheme, _)) = address.split_once("://") {
         let scheme = scheme.to_ascii_lowercase();
-        if port != 0 {
-            // Go silently ignores the port field for URL servers; rejecting the
-            // contradiction keeps the effective port unsurprising.
-            bail!("URL nameservers must specify their port in the URL, not the port field");
-        }
         return match scheme.as_str() {
-            "udp" | "tcp" => {
-                let upstream = Upstream::parse(address)
-                    .with_context(|| format!("DNS nameserver {address:?}"))?;
-                Ok(super::ServerLink::Classic(upstream))
+            "udp" | "tcp" | "tcp+local" => {
+                let uri: http::Uri = address.parse().context("invalid classic DNS URL")?;
+                let authority = uri
+                    .authority()
+                    .context("classic DNS URL requires authority")?;
+                let target =
+                    crate::address::Destination::parse_authority(authority.as_str(), Some(53))?;
+                Ok(classic_link(
+                    target,
+                    if scheme == "udp" {
+                        super::Transport::Udp
+                    } else {
+                        super::Transport::Tcp
+                    },
+                ))
             }
-            "tcp+local" => {
-                let upstream =
-                    Upstream::parse(&format!("tcp://{}", &address["tcp+local://".len()..]))
-                        .with_context(|| format!("DNS nameserver {address:?}"))?;
-                Ok(super::ServerLink::Classic(upstream))
-            }
-            "https" | "https+local" | "tls" | "tls+local" => {
+            "https" | "https+local" | "h2c" | "h2c+local" | "tls" | "tls+local" => {
                 Ok(super::ServerLink::Encrypted(build_encrypted(address)?))
             }
-            "h2c" | "h2c+local" => bail!(
-                "DNS nameserver scheme {scheme:?} (cleartext HTTP/2 DNS) is not integrated; \
-                 use https"
-            ),
             "quic" | "quic+local" => bail!(
                 "DNS nameserver scheme {scheme:?} (DNS-over-QUIC) is rejected by design; \
                  use https or tls"
@@ -253,23 +398,31 @@ fn parse_upstream(
         .strip_prefix('[')
         .and_then(|name| name.strip_suffix(']'))
         .unwrap_or(address);
-    let ip = host.parse::<IpAddr>().map_err(|_| {
-        anyhow::anyhow!(
-            "DNS nameserver {address:?} requires explicit hostname bootstrap, \
-             which is not integrated in DnsApp"
-        )
-    })?;
-    Ok(super::ServerLink::Classic(Upstream::udp(SocketAddr::new(
-        ip,
-        if port == 0 { 53 } else { port },
-    ))))
+    Ok(classic_link(
+        crate::address::Destination::new(host, if port == 0 { 53 } else { port })?,
+        super::Transport::Udp,
+    ))
 }
 
-/// Build an encrypted (DoH/DoT) client from a nameserver URL. The Go `#ip`
-/// fragment pins explicit bootstrap addresses; a routed endpoint whose host
-/// is a domain without a fragment needs the runtime dialer plus a resolver
-/// for the server's own host, neither of which is integrated — such servers
-/// fail explicitly instead of silently using the system resolver.
+fn classic_link(
+    destination: crate::address::Destination,
+    transport: super::Transport,
+) -> super::ServerLink {
+    match destination.address {
+        crate::address::Address::Ip(ip) => super::ServerLink::Classic(Upstream {
+            address: SocketAddr::new(ip, destination.port),
+            transport,
+        }),
+        _ => super::ServerLink::Domain {
+            destination,
+            transport,
+        },
+    }
+}
+
+/// Preserve the URL's routed/local mode. The native `#ip` bootstrap extension
+/// pins dial addresses without changing TLS identity; routed requests still
+/// pass through the selected outbound.
 fn build_encrypted(address: &str) -> Result<std::sync::Arc<super::encrypted::EncryptedClient>> {
     let (url, fragment) = match address.split_once('#') {
         Some((url, fragment)) => (url, Some(fragment)),
@@ -285,35 +438,7 @@ fn build_encrypted(address: &str) -> Result<std::sync::Arc<super::encrypted::Enc
             })
             .collect::<Result<Vec<_>>>()?,
     };
-    let numeric_host = url
-        .split_once("://")
-        .map(|(_, rest)| {
-            let host = rest.split(['/', ':']).next().unwrap_or_default();
-            let host = host
-                .strip_prefix('[')
-                .and_then(|host| host.strip_suffix(']'))
-                .unwrap_or(host);
-            host.parse::<IpAddr>().is_ok()
-        })
-        .unwrap_or(false);
-    // `+local` schemes, numeric hosts and explicit bootstrap addresses all
-    // dial directly (Go: the # fragment pins the endpoint), so the effective
-    // endpoint is always the local mode. A routed domain endpoint without
-    // pins needs the runtime dialer, which is not integrated: fail
-    // explicitly.
-    let local_path = url.contains("+local") || numeric_host || !bootstrap.is_empty();
-    if !local_path {
-        bail!(
-            "routed encrypted DNS server {address:?} requires the runtime dialer,              which is not integrated; use an +local scheme, a numeric host or a              #bootstrap fragment"
-        );
-    }
-    let effective = match url.split_once("://") {
-        Some((scheme, rest)) if !scheme.ends_with("+local") => {
-            format!("{scheme}+local://{rest}")
-        }
-        _ => url.to_owned(),
-    };
-    let endpoint = super::encrypted::EncryptedEndpoint::parse(&effective)
+    let endpoint = super::encrypted::EncryptedEndpoint::parse(url)
         .with_context(|| format!("DNS nameserver {address:?}"))?;
     let mut config = super::encrypted::EncryptedConfig::new(endpoint.clone());
     config.bootstrap = bootstrap;
@@ -346,12 +471,22 @@ enum HostLookup {
 
 #[derive(Clone, Debug, Default)]
 struct StaticHosts {
-    matcher: Option<DomainMatcher>,
+    matcher: Option<DomainSelector>,
     responses: Vec<Vec<HostResponse>>,
 }
 
 impl StaticHosts {
     fn build(geodata: &GeoDataStore, hosts: &BTreeMap<String, HostValue>) -> Result<Self> {
+        Self::build_entries(
+            &SelectorBuilder::Snapshot(geodata),
+            &hosts
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn build_entries(geodata: &SelectorBuilder<'_>, hosts: &[(String, HostValue)]) -> Result<Self> {
         let mut rules = Vec::with_capacity(hosts.len());
         let mut responses = Vec::with_capacity(hosts.len());
         // The Go input is a map with unspecified iteration order; lexical
@@ -461,22 +596,84 @@ pub struct DnsResult {
 }
 
 struct DnsClient {
+    network: super::app_network::NetworkSlot,
     name: String,
+    fake: bool,
     tag: String,
-    resolver: Resolver,
+    resolver: Option<Resolver>,
+    check_system: bool,
+    policy_id: u32,
+    cache_enabled: bool,
+    timeout: Duration,
     skip_fallback: bool,
     final_query: bool,
     /// Per-server query strategy override, already intersected with the
     /// global strategy at build time (Go's `ResolveIpOptionOverride`).
     query_options: QueryOptions,
-    domains: Option<DomainMatcher>,
-    expected: Option<IpMatcher>,
-    unexpected: Option<IpMatcher>,
+    domains: Option<DomainSelector>,
+    expected: Option<IpSelector>,
+    unexpected: Option<IpSelector>,
     act_prior: bool,
     act_unprior: bool,
 }
 
 impl DnsClient {
+    async fn query_ip(&self, name: &str, options: QueryOptions) -> super::Result<DnsResult> {
+        let cancel = self
+            .network
+            .get()
+            .map(|network| network.cancellation())
+            .unwrap_or_default();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DnsError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "DNS runtime stopped"))),
+            result = tokio::time::timeout(self.timeout, self.query_ip_inner(name, options)) => result.unwrap_or(Err(DnsError::Timeout)),
+        }
+    }
+
+    async fn query_ip_inner(&self, name: &str, options: QueryOptions) -> super::Result<DnsResult> {
+        let options = intersect(
+            options,
+            if self.check_system {
+                super::system::route_families()
+            } else {
+                self.query_options
+            },
+        );
+        if !has_family(options) {
+            return Err(DnsError::EmptyResponse);
+        }
+        let mut answer = if let Some(resolver) = &self.resolver {
+            let answer = resolver.lookup_ip(name, options).await?;
+            DnsResult {
+                ips: answer.ips,
+                ttl: answer.ttl,
+            }
+        } else {
+            let addresses = tokio::net::lookup_host((name, 0)).await?;
+            let mut ips = Vec::new();
+            for address in addresses {
+                let ip = canonical_ip(address.ip());
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+            DnsResult {
+                ips,
+                ttl: super::DEFAULT_TTL,
+            }
+        };
+        answer
+            .ips
+            .retain(|ip| (ip.is_ipv4() && options.ipv4) || (ip.is_ipv6() && options.ipv6));
+        if !self.apply_ip_policy(&mut answer.ips) {
+            return Err(DnsError::EmptyResponse);
+        }
+        Ok(DnsResult {
+            ips: answer.ips,
+            ttl: answer.ttl,
+        })
+    }
     fn matches_domain(&self, domain: &str) -> bool {
         self.domains
             .as_ref()
@@ -525,18 +722,28 @@ impl DnsClient {
 /// Ported Go DNS app: hosts mapping plus per-server cached clients with the
 /// source's selection, fallback and query-strategy policy.
 pub struct DnsApp {
+    geodata_generation: Option<(Arc<GeoDataRegistry>, AtomicU64)>,
+    network: super::app_network::NetworkSlot,
     /// The FakeDNS engine backing `fakedns` nameservers, when configured.
     fake_dns: Option<std::sync::Arc<super::fakedns::FakeDnsEngine>>,
-    clients: Vec<DnsClient>,
+    clients: Vec<Arc<DnsClient>>,
     hosts: StaticHosts,
     /// Global query strategy option (Go `s.ipOption`).
     query_options: QueryOptions,
+    check_system: bool,
     disable_fallback: bool,
     disable_fallback_if_match: bool,
+    parallel: bool,
     tag: String,
 }
 
 impl DnsApp {
+    /// Install the runtime transport after its dispatcher is constructed.
+    pub fn attach_network(&self, network: Arc<dyn super::app_network::AppNetwork>) -> Result<()> {
+        self.network
+            .set(network)
+            .map_err(|_| anyhow::anyhow!("DNS application network is already attached"))
+    }
     /// The domain leased to a fake address, if the engine knows it.
     pub fn fake_dns_domain(&self, ip: IpAddr) -> Option<String> {
         self.fake_dns.as_ref()?.domain_from_ip(ip)
@@ -566,6 +773,32 @@ impl DnsApp {
     pub fn from_config_with_fake_dns(
         config: &DnsAppConfig,
         geodata: &GeoDataStore,
+        fake_dns: Option<std::sync::Arc<super::fakedns::FakeDnsEngine>>,
+    ) -> Result<Self> {
+        Self::from_config_with_selectors(config, &SelectorBuilder::Snapshot(geodata), fake_dns)
+    }
+
+    pub fn from_value_with_registry_and_fake_dns(
+        value: &serde_json::Value,
+        registry: Arc<GeoDataRegistry>,
+        fake_dns: Option<Arc<super::fakedns::FakeDnsEngine>>,
+    ) -> Result<Self> {
+        let config = serde_json::from_value::<DnsAppConfig>(value.clone())
+            .context("DNS app configuration")?;
+        Self::from_config_with_registry(&config, registry, fake_dns)
+    }
+
+    pub fn from_config_with_registry(
+        config: &DnsAppConfig,
+        registry: Arc<GeoDataRegistry>,
+        fake_dns: Option<Arc<super::fakedns::FakeDnsEngine>>,
+    ) -> Result<Self> {
+        Self::from_config_with_selectors(config, &SelectorBuilder::Live(&registry), fake_dns)
+    }
+
+    fn from_config_with_selectors(
+        config: &DnsAppConfig,
+        geodata: &SelectorBuilder<'_>,
         mut fake_dns: Option<std::sync::Arc<super::fakedns::FakeDnsEngine>>,
     ) -> Result<Self> {
         // Go's FakeDNSPostProcessingStage: a fakedns nameserver without a
@@ -588,29 +821,20 @@ impl DnsApp {
                 &super::fakedns::FakeDnsSettings::defaults(ipv4, ipv6),
             )?));
         }
-        ensure!(
-            !config.enable_parallel_query,
-            "enableParallelQuery requires policy-group racing, which is not integrated in DnsApp"
-        );
-        ensure!(
-            !config.use_system_hosts,
-            "useSystemHosts requires reading the OS hosts file, which is not integrated in DnsApp; \
-             provide explicit hosts mappings"
-        );
-        ensure!(
-            !config.servers.is_empty(),
-            "no DNS servers configured; the implicit localhost (system DNS) client \
-             is not integrated in DnsApp"
-        );
         let global_strategy = resolve_query_strategy(&config.query_strategy);
-        ensure!(
-            global_strategy != QueryStrategy::UseSys,
-            "queryStrategy UseSystem requires system route discovery, which is not integrated in DnsApp"
-        );
         let query_options = strategy_options(global_strategy, QueryOptions::BOTH);
-        let empty_hosts = BTreeMap::new();
-        let hosts = StaticHosts::build(geodata, config.hosts.as_ref().unwrap_or(&empty_hosts))
-            .context("failed to create hosts")?;
+        let mut host_entries = config
+            .hosts
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>();
+        host_entries.extend(config.host_entries.clone());
+        if config.use_system_hosts {
+            host_entries.extend(super::system::read_hosts()?);
+        }
+        let hosts =
+            StaticHosts::build_entries(geodata, &host_entries).context("failed to create hosts")?;
         // Go generateRandomTag when the config tag is empty.
         let default_tag = if config.tag.is_empty() {
             format!("xray.system.{}", uuid::Uuid::new_v4())
@@ -618,8 +842,16 @@ impl DnsApp {
             config.tag.clone()
         };
 
-        let mut clients = Vec::with_capacity(config.servers.len());
-        for (index, server) in config.servers.iter().enumerate() {
+        let implicit = [NameServerConfig::Address("localhost".into())];
+        let servers = if config.servers.is_empty() {
+            implicit.as_slice()
+        } else {
+            &config.servers
+        };
+        let mut clients = Vec::with_capacity(servers.len());
+        let network = Arc::new(std::sync::OnceLock::new());
+        let policy_ids = assign_policy_ids(&config.servers);
+        for (index, server) in servers.iter().enumerate() {
             let options = match server {
                 NameServerConfig::Address(address) => NameServerOptions {
                     address: address.clone(),
@@ -627,14 +859,26 @@ impl DnsApp {
                 },
                 NameServerConfig::Options(options) => options.clone(),
             };
-            let upstream = parse_upstream(&options.address, options.port, fake_dns.as_ref())
-                .with_context(|| format!("DNS server {index}"))?;
+            let local = options.address.eq_ignore_ascii_case("localhost");
+            let upstream = if local {
+                None
+            } else {
+                Some(
+                    parse_upstream(&options.address, options.port, fake_dns.as_ref())
+                        .with_context(|| format!("DNS server {index}"))?,
+                )
+            };
             let name = match &upstream {
-                super::ServerLink::Classic(upstream) => match upstream.transport {
+                None => "localhost".to_owned(),
+                Some(super::ServerLink::Classic(upstream)) => match upstream.transport {
                     super::Transport::Udp => format!("UDP://{}", upstream.address),
                     super::Transport::Tcp => format!("TCP://{}", upstream.address),
                 },
-                super::ServerLink::Encrypted(client) => match client.endpoint().protocol() {
+                Some(super::ServerLink::Domain {
+                    destination,
+                    transport,
+                }) => format!("{transport:?}://{destination}"),
+                Some(super::ServerLink::Encrypted(client)) => match client.endpoint().protocol() {
                     super::encrypted::EncryptedProtocol::Https => {
                         format!("HTTPS://{}", client.endpoint().host())
                     }
@@ -642,15 +886,10 @@ impl DnsApp {
                         format!("TLS://{}", client.endpoint().host())
                     }
                 },
-                super::ServerLink::FakeDns(_) => "FAKEDNS://pool".to_owned(),
+                Some(super::ServerLink::FakeDns(_)) => "FAKEDNS://pool".to_owned(),
             };
 
             let strategy = resolve_query_strategy(&options.query_strategy);
-            ensure!(
-                strategy != QueryStrategy::UseSys,
-                "DNS server {index}: queryStrategy UseSystem requires system route discovery, \
-                 which is not integrated in DnsApp"
-            );
             let client_options = strategy_options(strategy, query_options);
             ensure!(
                 has_family(client_options),
@@ -658,14 +897,31 @@ impl DnsApp {
                 options.address
             );
 
-            let domains = if options.domains.is_empty() {
+            let mut domain_rules = options.domains.clone();
+            if local && !config.servers.is_empty() {
+                domain_rules.extend(
+                    [
+                        "regexp:^[^.]+$",
+                        "domain:local",
+                        "domain:localdomain",
+                        "domain:localhost",
+                        "domain:lan",
+                        "domain:home.arpa",
+                        "domain:example",
+                        "domain:invalid",
+                        "domain:test",
+                    ]
+                    .map(str::to_owned),
+                );
+            }
+            let domains = if domain_rules.is_empty() {
                 None
             } else {
                 Some(
                     geodata
                         .build_domain_matcher(
                             &geodata
-                                .parse_domain_rules(&options.domains, geodata::domain::Type::Substr)
+                                .parse_domain_rules(&domain_rules, geodata::domain::Type::Substr)
                                 .with_context(|| format!("DNS server {index} domain rules"))?,
                         )
                         .with_context(|| format!("DNS server {index} domain rules"))?,
@@ -700,23 +956,44 @@ impl DnsApp {
                 Instant::now().checked_add(timeout).is_some(),
                 "DNS server {index} timeoutMs exceeds the platform timer range"
             );
-            let resolver = Resolver::new(ResolverConfig {
-                servers: vec![upstream],
-                timeout,
-                cache,
-                client_ip: options.client_ip.or(config.client_ip),
-                ..ResolverConfig::default()
-            })
-            .with_context(|| format!("failed to create DNS client {index}"))?;
+            let cache_enabled = cache.enabled && !local;
             let tag = if options.tag.is_empty() {
                 default_tag.clone()
             } else {
                 options.tag.clone()
             };
-            clients.push(DnsClient {
+            let resolver = upstream
+                .map(|upstream| {
+                    Resolver::new(ResolverConfig {
+                        servers: vec![upstream],
+                        timeout,
+                        cache,
+                        client_ip: options.client_ip.or(config.client_ip),
+                        ..ResolverConfig::default()
+                    })
+                })
+                .transpose()
+                .with_context(|| format!("failed to create DNS client {index}"))?;
+            if let Some(resolver) = &resolver {
+                resolver.bind_application(super::app_network::NetworkBinding {
+                    slot: network.clone(),
+                    tag: tag.clone(),
+                    local: options
+                        .address
+                        .split_once("://")
+                        .is_some_and(|(scheme, _)| scheme.ends_with("+local")),
+                });
+            }
+            clients.push(Arc::new(DnsClient {
+                network: network.clone(),
                 name,
+                fake: options.address.eq_ignore_ascii_case("fakedns"),
                 tag,
                 resolver,
+                policy_id: policy_ids.get(index).copied().unwrap_or(0),
+                check_system: strategy == QueryStrategy::UseSys,
+                cache_enabled,
+                timeout,
                 skip_fallback: options.skip_fallback,
                 final_query: options.final_query,
                 query_options: client_options,
@@ -725,15 +1002,24 @@ impl DnsApp {
                 unexpected,
                 act_prior,
                 act_unprior,
-            });
+            }));
         }
 
         Ok(Self {
+            geodata_generation: match geodata {
+                SelectorBuilder::Live(registry) => {
+                    Some(((*registry).clone(), AtomicU64::new(registry.generation())))
+                }
+                SelectorBuilder::Snapshot(_) => None,
+            },
+            network,
             clients,
             hosts,
             query_options,
+            check_system: global_strategy == QueryStrategy::UseSys,
             disable_fallback: config.disable_fallback,
             disable_fallback_if_match: config.disable_fallback_if_match,
+            parallel: config.enable_parallel_query,
             tag: default_tag,
             fake_dns,
         })
@@ -748,13 +1034,15 @@ impl DnsApp {
     pub fn cache_len(&self) -> usize {
         self.clients
             .iter()
-            .map(|client| client.resolver.cache_len())
+            .map(|client| client.resolver.as_ref().map_or(0, Resolver::cache_len))
             .sum()
     }
 
     pub fn clear_cache(&self) {
         for client in &self.clients {
-            client.resolver.clear_cache();
+            if let Some(resolver) = &client.resolver {
+                resolver.clear_cache();
+            }
         }
     }
 
@@ -804,8 +1092,36 @@ impl DnsApp {
     /// strategy, resolve static hosts (TTL 10), then query the selected
     /// clients serially, falling through on every error or empty answer.
     pub async fn lookup_ip(&self, domain: &str, opts: QueryOptions) -> Result<DnsResult> {
+        self.lookup_ip_inner(domain, opts, true).await
+    }
+
+    /// Routing's DNS context uses FakeEnable=false in Go. Fake pools are
+    /// destinations for interception, never answers to routing IP conditions.
+    pub async fn lookup_real_ip(&self, domain: &str, opts: QueryOptions) -> Result<DnsResult> {
+        self.lookup_ip_inner(domain, opts, false).await
+    }
+
+    async fn lookup_ip_inner(
+        &self,
+        domain: &str,
+        opts: QueryOptions,
+        fake: bool,
+    ) -> Result<DnsResult> {
+        if let Some((registry, seen)) = &self.geodata_generation {
+            let generation = registry.generation();
+            if seen.fetch_max(generation, Ordering::AcqRel) < generation {
+                self.clear_cache();
+            }
+        }
         let mut name = normalize_domain(domain)?;
-        let options = intersect(opts, self.query_options);
+        let options = intersect(
+            opts,
+            if self.check_system {
+                super::system::route_families()
+            } else {
+                self.query_options
+            },
+        );
         if !has_family(options) {
             return Err(DnsError::EmptyResponse.into());
         }
@@ -822,16 +1138,16 @@ impl DnsApp {
                 });
             }
         }
+        if self.parallel {
+            return self.parallel_query(&name, options, fake).await;
+        }
         let mut errors: Vec<DnsError> = Vec::new();
         for index in self.sort_clients(&name) {
             let client = &self.clients[index];
-            let options = intersect(options, client.query_options);
-            if !has_family(options) {
-                // Go's client returns ErrEmptyResponse without querying.
-                errors.push(DnsError::EmptyResponse);
+            if client.fake && !fake {
                 continue;
             }
-            let answer = match client.resolver.lookup_ip(&name, options).await {
+            let answer = match client.query_ip(&name, options).await {
                 Ok(answer) => answer,
                 Err(error) => {
                     tracing::debug!(
@@ -844,20 +1160,84 @@ impl DnsApp {
                     continue;
                 }
             };
-            let mut answer = answer;
-            answer
-                .ips
-                .retain(|ip| (ip.is_ipv4() && options.ipv4) || (ip.is_ipv6() && options.ipv6));
-            if !client.apply_ip_policy(&mut answer.ips) {
-                errors.push(DnsError::EmptyResponse);
-                continue;
-            }
-            return Ok(DnsResult {
-                ips: answer.ips,
-                ttl: answer.ttl,
-            });
+            return Ok(answer);
         }
         let merged = merge_query_errors(&name, errors);
+        if matches!(merged, DnsError::EmptyResponse) {
+            return Err(merged.into());
+        }
+        Err(anyhow::Error::new(merged).context(format!("returning nil for domain {name}")))
+    }
+
+    /// Launch all selected clients concurrently, race only adjacent clients
+    /// with identical policy IDs, and hold later groups' answers until every
+    /// earlier group fails. Cached clients finish after an early return to
+    /// warm their cache, just as Go's context.WithoutCancel query goroutines.
+    async fn parallel_query(
+        &self,
+        name: &str,
+        options: QueryOptions,
+        fake: bool,
+    ) -> Result<DnsResult> {
+        let clients = self.sort_clients(name);
+        let mut groups = Vec::<std::ops::Range<usize>>::new();
+        for (position, index) in clients.iter().enumerate() {
+            if position == 0
+                || self.clients[clients[position - 1]].policy_id != self.clients[*index].policy_id
+            {
+                groups.push(position..position + 1);
+            } else {
+                groups.last_mut().unwrap().end = position + 1;
+            }
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(clients.len().max(1));
+        for (position, index) in clients.iter().enumerate() {
+            let client = Arc::clone(&self.clients[*index]);
+            let sender = sender.clone();
+            let name = name.to_owned();
+            // Detached tasks own their client and a bounded query budget.
+            // Sending a result after the winner returns remains harmless.
+            tokio::spawn(async move {
+                let result = if client.fake && !fake {
+                    Err(DnsError::EmptyResponse)
+                } else {
+                    let budget = if client.cache_enabled {
+                        client.timeout.saturating_mul(2)
+                    } else {
+                        client.timeout
+                    };
+                    tokio::time::timeout(budget, client.query_ip(&name, options))
+                        .await
+                        .unwrap_or(Err(DnsError::Timeout))
+                };
+                let _ = sender.send((position, result)).await;
+            });
+        }
+        drop(sender);
+        let mut results: Vec<Option<super::Result<DnsResult>>> = std::iter::repeat_with(|| None)
+            .take(clients.len())
+            .collect();
+        let mut next_group = 0;
+        let mut errors = Vec::new();
+        while let Some((position, result)) = receiver.recv().await {
+            results[position] = Some(result);
+            while let Some(group) = groups.get(next_group) {
+                if let Some(winner) = group
+                    .clone()
+                    .find(|position| results[*position].as_ref().is_some_and(Result::is_ok))
+                {
+                    return Ok(results[winner].take().unwrap().unwrap());
+                }
+                if group.clone().any(|position| results[position].is_none()) {
+                    break;
+                }
+                for position in group.clone() {
+                    errors.push(results[position].take().unwrap().unwrap_err());
+                }
+                next_group += 1;
+            }
+        }
+        let merged = merge_query_errors(name, errors);
         if matches!(merged, DnsError::EmptyResponse) {
             return Err(merged.into());
         }
@@ -868,9 +1248,9 @@ impl DnsApp {
 /// Go's `*` marker turns an IP filter into a preference; the remaining rules
 /// build the matcher (Go strips `*` in `infra/conf/dns.go` Build).
 fn compile_ip_filter(
-    geodata: &GeoDataStore,
+    geodata: &SelectorBuilder<'_>,
     values: &[String],
-) -> Result<(Option<IpMatcher>, bool)> {
+) -> Result<(Option<IpSelector>, bool)> {
     let prefer = values.iter().any(|value| value == "*");
     let rules: Vec<String> = values
         .iter()
@@ -951,16 +1331,46 @@ mod tests {
                 "{address} did not build an encrypted client"
             );
         }
-        // A routed domain endpoint without pins names the missing dialer.
-        let error = parse_upstream("https://dns.example/dns-query", 0, None)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("runtime dialer"), "{error}");
-        // QUIC stays rejected by design; h2c names its gap.
+        // Remote mode stays remote, including numeric and bootstrap endpoints.
+        for address in [
+            "https://dns.example/dns-query",
+            "https://127.0.0.1/dns-query",
+            "https://dns.example/dns-query#127.0.0.1",
+            "https://[::1]/dns-query",
+        ] {
+            let super::super::ServerLink::Encrypted(client) =
+                parse_upstream(address, 0, None).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(
+                client.endpoint().mode(),
+                super::super::encrypted::DialMode::Routed
+            );
+        }
+        // QUIC is not implemented yet. H2c preserves source routed/local modes.
         assert!(parse_upstream("quic://dns.example", 0, None).is_err());
-        assert!(parse_upstream("h2c://dns.example", 0, None).is_err());
-        // The port field stays contradictory for URL servers.
-        assert!(parse_upstream("https+local://127.0.0.1/dns-query", 53, None).is_err());
+        for (url, mode) in [
+            (
+                "h2c://dns.example",
+                super::super::encrypted::DialMode::Routed,
+            ),
+            (
+                "h2c+local://dns.example",
+                super::super::encrypted::DialMode::Local,
+            ),
+        ] {
+            let super::super::ServerLink::Encrypted(client) =
+                parse_upstream(url, 53, None).unwrap()
+            else {
+                panic!()
+            };
+            assert!(client.endpoint().is_h2c());
+            assert_eq!(client.endpoint().mode(), mode);
+            assert_eq!(client.endpoint().port(), 443);
+        }
+        // URL endpoints use their URL port, ignoring the outer port field.
+        assert!(parse_upstream("https+local://127.0.0.1/dns-query", 53, None).is_ok());
     }
 
     /// An in-process DoH fixture: one TLS+h2 connection answering every
@@ -1046,6 +1456,12 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(first.ips, second.ips);
+            assert!(
+                app.lookup_real_ip("origin.example", super::QueryOptions::BOTH)
+                    .await
+                    .is_err(),
+                "routing must not reuse cached fake DNS leases"
+            );
             // The engine reverse-maps the fake addresses back to the domain.
             for ip in first.ips {
                 assert_eq!(app.fake_dns_domain(ip), Some("origin.example".to_owned()));
@@ -1060,8 +1476,8 @@ mod tests {
         timeout(std::time::Duration::from_secs(10), async {
             let (client_tls, port, log, server) = doh_fixture(vec![ip("192.0.2.7")]).await;
             // The URL names the certificate's host; the bootstrap addresses
-            // pin the dial to the fixture's loopback address, exactly like
-            // `build_encrypted` handles Go's #ip fragment.
+            // pin the dial to the fixture's loopback address with the native
+            // explicit-bootstrap extension.
             let endpoint = EncryptedEndpoint::parse(&format!(
                 "https+local://resolver.example:{port}/dns-query"
             ))
@@ -1093,6 +1509,199 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    type RoutedRequests = Arc<Mutex<Vec<(String, crate::address::Destination, &'static str)>>>;
+    struct RoutedFixture {
+        endpoint: SocketAddr,
+        requests: RoutedRequests,
+    }
+
+    struct ActiveQuery(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ActiveQuery {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    struct PendingNetwork {
+        cancel: tokio_util::sync::CancellationToken,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl super::super::app_network::AppNetwork for PendingNetwork {
+        fn cancellation(&self) -> tokio_util::sync::CancellationToken {
+            self.cancel.clone()
+        }
+        fn connect_tcp<'a>(
+            &'a self,
+            _tag: &'a str,
+            _target: &'a crate::address::Destination,
+            _protocol: &'static str,
+        ) -> super::super::app_network::NetworkFuture<'a, crate::transport::BoxStream> {
+            Box::pin(async { panic!("UDP fixture") })
+        }
+        fn exchange_udp<'a>(
+            &'a self,
+            _tag: &'a str,
+            target: &'a crate::address::Destination,
+            query: &'a [u8],
+        ) -> super::super::app_network::NetworkFuture<'a, Vec<u8>> {
+            Box::pin(async move {
+                self.active
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _active = ActiveQuery(self.active.clone());
+                if target.port == 53 {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                // Ensure the other cached query is in flight before winning.
+                while self.active.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                    tokio::task::yield_now().await;
+                }
+                let request = wire::decode(query).unwrap();
+                Ok(wire::encode_response(
+                    request.header.id,
+                    &request.questions[0],
+                    &[ip("192.0.2.12")],
+                    60,
+                    0,
+                    None,
+                    512,
+                )
+                .unwrap())
+            })
+        }
+    }
+    #[tokio::test]
+    async fn runtime_shutdown_cancels_detached_parallel_cache_fill() {
+        let app = app(
+            serde_json::json!({"enableParallelQuery":true,"queryStrategy":"UseIPv4","servers":[{"address":"127.0.0.1","port":53,"timeoutMs":30000},{"address":"127.0.0.1","port":54,"timeoutMs":30000}]}),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        app.attach_network(Arc::new(PendingNetwork {
+            cancel: cancel.clone(),
+            active: active.clone(),
+        }))
+        .unwrap();
+        assert_eq!(
+            timeout(
+                Duration::from_secs(2),
+                app.lookup_ip("pending.test", QueryOptions::IPV4)
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .ips,
+            [ip("192.0.2.12")]
+        );
+        assert_eq!(
+            active.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the losing query warms its cache"
+        );
+        cancel.cancel();
+        timeout(Duration::from_millis(200), async {
+            while active.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("runtime cancellation must terminate detached DNS exchange");
+    }
+
+    impl super::super::app_network::AppNetwork for RoutedFixture {
+        fn connect_tcp<'a>(
+            &'a self,
+            tag: &'a str,
+            target: &'a crate::address::Destination,
+            protocol: &'static str,
+        ) -> super::super::app_network::NetworkFuture<'a, crate::transport::BoxStream> {
+            Box::pin(async move {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((tag.into(), target.clone(), protocol));
+                Ok(
+                    Box::new(tokio::net::TcpStream::connect(self.endpoint).await?)
+                        as crate::transport::BoxStream,
+                )
+            })
+        }
+        fn exchange_udp<'a>(
+            &'a self,
+            _tag: &'a str,
+            _target: &'a crate::address::Destination,
+            _query: &'a [u8],
+        ) -> super::super::app_network::NetworkFuture<'a, Vec<u8>> {
+            Box::pin(async { panic!("encrypted DNS must use TCP") })
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_doh_preserves_client_tag_domain_protocol_and_tls_identity() {
+        let (client_tls, port, log, server) = doh_fixture(vec![ip("192.0.2.23")]).await;
+        let endpoint =
+            EncryptedEndpoint::parse(&format!("https://resolver.example:{port}/dns-query"))
+                .unwrap();
+        let mut config = EncryptedConfig::new(endpoint);
+        config.tls = client_tls;
+        let resolver = Resolver::new(ResolverConfig {
+            servers: vec![super::super::ServerLink::Encrypted(Arc::new(
+                super::super::encrypted::EncryptedClient::new(config).unwrap(),
+            ))],
+            ..Default::default()
+        })
+        .unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let network: Arc<dyn super::super::app_network::AppNetwork> = Arc::new(RoutedFixture {
+            endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+            requests: requests.clone(),
+        });
+        assert!(slot.set(network).is_ok());
+        resolver.bind_application(super::super::app_network::NetworkBinding {
+            slot,
+            tag: "dns-private".into(),
+            local: false,
+        });
+        let answer = timeout(
+            Duration::from_secs(3),
+            resolver.lookup_ip("service.test", QueryOptions::IPV4),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(answer.ips, [ip("192.0.2.23")]);
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [(
+                "dns-private".into(),
+                crate::address::Destination::new("resolver.example", port).unwrap(),
+                "https"
+            )]
+        );
+        assert!(
+            resolver
+                .query("service.test", RecordType::A)
+                .await
+                .unwrap()
+                .from_cache
+        );
+        assert!(
+            resolver
+                .query("resolver.example", RecordType::A)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("resolve itself")
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "self-bootstrap must stop before routing"
+        );
+        server.abort();
     }
 
     fn encrypted_tls_pair(
@@ -1139,6 +1748,10 @@ mod tests {
 
     impl UdpFixture {
         async fn start(answers: Vec<IpAddr>, ttl: u32, code: u16) -> Self {
+            Self::start_delayed(answers, ttl, code, Duration::ZERO).await
+        }
+
+        async fn start_delayed(answers: Vec<IpAddr>, ttl: u32, code: u16, delay: Duration) -> Self {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let address = socket.local_addr().unwrap();
             let log = Arc::new(Mutex::new(Vec::new()));
@@ -1159,6 +1772,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push((question.name.clone(), question.record_type.0));
+                    tokio::time::sleep(delay).await;
                     let Ok(response) = wire::encode_response(
                         query.header.id,
                         &question,
@@ -1199,6 +1813,132 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn live_geodata_reload_updates_hosts_server_selection_and_cached_ip_filters() {
+        use prost::Message;
+        use xray_proto::xray::common::geodata::{
+            Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList,
+        };
+        let directory =
+            std::env::temp_dir().join(format!("xray-dns-live-geodata-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let publish = |suffix: &str, octets: [u8; 4]| {
+            let sites = GeoSiteList {
+                entry: vec![
+                    GeoSite {
+                        code: "HOST".into(),
+                        domain: vec![Domain {
+                            r#type: geodata::domain::Type::Full as i32,
+                            value: format!("{suffix}-host.test"),
+                            ..Default::default()
+                        }],
+                    },
+                    GeoSite {
+                        code: "ROUTE".into(),
+                        domain: vec![Domain {
+                            r#type: geodata::domain::Type::Full as i32,
+                            value: format!("{suffix}-route.test"),
+                            ..Default::default()
+                        }],
+                    },
+                ],
+            };
+            let ips = GeoIpList {
+                entry: vec![GeoIp {
+                    code: "DNS".into(),
+                    cidr: vec![Cidr {
+                        ip: octets.to_vec(),
+                        prefix: 24,
+                    }],
+                    reverse_match: false,
+                }],
+            };
+            std::fs::write(directory.join("geosite.dat"), sites.encode_to_vec()).unwrap();
+            std::fs::write(directory.join("geoip.dat"), ips.encode_to_vec()).unwrap();
+        };
+        publish("old", [192, 0, 2, 0]);
+        let registry = Arc::new(GeoDataRegistry::new(GeoDataStore::new(&directory)));
+        let routed = UdpFixture::start(vec![ip("192.0.2.10"), ip("203.0.113.10")], 60, 0).await;
+        let fallback = UdpFixture::start(vec![ip("198.51.100.10")], 60, 0).await;
+        let app = DnsApp::from_value_with_registry_and_fake_dns(&serde_json::json!({
+            "hosts":{"geosite:host":"192.0.2.99"},
+            "servers":[
+                {"address":"127.0.0.1","port":routed.address.port(),"domains":["geosite:route","full:cache.test"],"expectedIPs":["geoip:dns"],"skipFallback":true},
+                {"address":"127.0.0.1","port":fallback.address.port()}
+            ]
+        }), registry.clone(), None).unwrap();
+        assert_eq!(
+            app.lookup_ip("old-host.test", QueryOptions::IPV4)
+                .await
+                .unwrap()
+                .ips,
+            [ip("192.0.2.99")]
+        );
+        assert_eq!(
+            app.lookup_ip("old-route.test", QueryOptions::IPV4)
+                .await
+                .unwrap()
+                .ips,
+            [ip("192.0.2.10")]
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                app.lookup_ip("cache.test", QueryOptions::IPV4)
+                    .await
+                    .unwrap()
+                    .ips,
+                [ip("192.0.2.10")]
+            );
+        }
+        assert_eq!(routed.count(), 2);
+        publish("new", [203, 0, 113, 0]);
+        registry.reload().unwrap();
+        assert_eq!(
+            app.lookup_ip("new-host.test", QueryOptions::IPV4)
+                .await
+                .unwrap()
+                .ips,
+            [ip("192.0.2.99")]
+        );
+        assert_eq!(
+            app.lookup_ip("old-host.test", QueryOptions::IPV4)
+                .await
+                .unwrap()
+                .ips,
+            [ip("198.51.100.10")]
+        );
+        assert_eq!(
+            app.lookup_ip("old-route.test", QueryOptions::IPV4)
+                .await
+                .unwrap()
+                .ips,
+            [ip("198.51.100.10")]
+        );
+        assert_eq!(
+            app.lookup_ip("new-route.test", QueryOptions::IPV4)
+                .await
+                .unwrap()
+                .ips,
+            [ip("203.0.113.10")]
+        );
+        assert_eq!(
+            app.lookup_ip("cache.test", QueryOptions::IPV4)
+                .await
+                .unwrap()
+                .ips,
+            [ip("203.0.113.10")]
+        );
+        assert_eq!(
+            routed.count(),
+            4,
+            "new generation must retire previously cached resolver answers"
+        );
+        assert_eq!(fallback.count(), 2);
+        std::fs::remove_file(directory.join("geosite.dat")).unwrap();
+        std::fs::remove_file(directory.join("geoip.dat")).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
     impl Drop for UdpFixture {
         fn drop(&mut self) {
             self.task.abort();
@@ -1207,6 +1947,203 @@ mod tests {
 
     fn app(value: serde_json::Value) -> DnsApp {
         DnsApp::from_value(&value).unwrap()
+    }
+
+    #[test]
+    fn policy_identity_matches_go_raw_rules_and_preserves_wire_ids() {
+        let config: DnsAppConfig = serde_json::from_value(serde_json::json!({"servers":[
+            {"address":"192.0.2.1","domains":[" A.TEST ","b.test"],"queryStrategy":" UseIPv4 ","tag":" DNS "},
+            {"address":"192.0.2.2","domains":["b.test","a.test"],"queryStrategy":"useipv4","tag":"dns","disableCache":true,"timeoutMs":20},
+            {"address":"192.0.2.3","domains":["a.test","b.test"],"queryStrategy":"use_ip4","tag":"dns"},
+            {"address":"192.0.2.4","_policyID":0},
+            {"address":"192.0.2.5","_policyID":42}
+        ]})).unwrap();
+        assert_eq!(assign_policy_ids(&config.servers), [1, 1, 2, 0, 42]);
+    }
+
+    #[tokio::test]
+    async fn parallel_equivalent_clients_race_and_losers_warm_cache() {
+        let slow =
+            UdpFixture::start_delayed(vec![ip("192.0.2.1")], 60, 0, Duration::from_millis(100))
+                .await;
+        let fast = UdpFixture::start(vec![ip("192.0.2.2")], 90, 0).await;
+        let plan = app(
+            serde_json::json!({"enableParallelQuery":true,"queryStrategy":"UseIPv4","servers":[
+                {"address":"127.0.0.1","port":slow.address.port()},
+                {"address":"127.0.0.1","port":fast.address.port()}
+            ]}),
+        );
+        assert_eq!(plan.clients[0].policy_id, plan.clients[1].policy_id);
+        let answer = plan
+            .lookup_ip("race.test", QueryOptions::BOTH)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, [ip("192.0.2.2")]);
+        assert_eq!(answer.ttl, 90);
+        timeout(Duration::from_secs(2), async {
+            while plan.clients[0].resolver.as_ref().unwrap().cache_len() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let cached = plan.clients[0]
+            .query_ip("race.test", QueryOptions::IPV4)
+            .await
+            .unwrap();
+        assert_eq!(cached.ips, [ip("192.0.2.1")]);
+        assert_eq!(
+            slow.count(),
+            1,
+            "early winner must not cancel the other cache fill"
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_later_group_answers_wait_for_earlier_policy() {
+        for code in [0, 3] {
+            let first = UdpFixture::start_delayed(
+                vec![ip("192.0.2.1")],
+                60,
+                code,
+                Duration::from_millis(80),
+            )
+            .await;
+            let later = UdpFixture::start(vec![ip("192.0.2.2")], 90, 0).await;
+            let plan = app(
+                serde_json::json!({"enableParallelQuery":true,"queryStrategy":"UseIPv4","servers":[
+                    {"address":"127.0.0.1","port":first.address.port(),"tag":"priority"},
+                    {"address":"127.0.0.1","port":later.address.port(),"tag":"fallback"}
+                ]}),
+            );
+            let answer = plan
+                .lookup_ip("groups.test", QueryOptions::BOTH)
+                .await
+                .unwrap();
+            assert_eq!(
+                answer.ips,
+                [if code == 0 {
+                    ip("192.0.2.1")
+                } else {
+                    ip("192.0.2.2")
+                }]
+            );
+            assert_eq!(
+                later.count(),
+                1,
+                "later groups launch immediately despite answer holdback"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_group_identity_merges_only_adjacent_servers() {
+        let first = UdpFixture::start_delayed(vec![], 60, 3, Duration::from_millis(20)).await;
+        let middle =
+            UdpFixture::start_delayed(vec![ip("192.0.2.2")], 60, 0, Duration::from_millis(70))
+                .await;
+        let last = UdpFixture::start(vec![ip("192.0.2.3")], 60, 0).await;
+        let plan = app(
+            serde_json::json!({"enableParallelQuery":true,"queryStrategy":"UseIPv4","servers":[
+                {"address":"127.0.0.1","port":first.address.port(),"_policyID":7},
+                {"address":"127.0.0.1","port":middle.address.port(),"_policyID":8},
+                {"address":"127.0.0.1","port":last.address.port(),"_policyID":7}
+            ]}),
+        );
+        assert_eq!(
+            plan.lookup_ip("adjacent.test", QueryOptions::BOTH)
+                .await
+                .unwrap()
+                .ips,
+            [ip("192.0.2.2")]
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_final_query_prevents_later_clients_from_starting() {
+        let first = UdpFixture::start(vec![ip("192.0.2.1")], 60, 0).await;
+        let later = UdpFixture::start(vec![ip("192.0.2.2")], 60, 0).await;
+        let plan = app(
+            serde_json::json!({"enableParallelQuery":true,"queryStrategy":"UseIPv4","servers":[
+                {"address":"127.0.0.1","port":first.address.port(),"domains":["full:cutoff.test"],"finalQuery":true},
+                {"address":"127.0.0.1","port":later.address.port()}
+            ]}),
+        );
+        assert_eq!(
+            plan.lookup_ip("cutoff.test", QueryOptions::BOTH)
+                .await
+                .unwrap()
+                .ips,
+            [ip("192.0.2.1")]
+        );
+        assert_eq!(later.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn default_and_explicit_system_dns_resolve_localhost_with_source_ttl() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"servers":["localhost"]}),
+        ] {
+            let plan = app(value);
+            let answer = timeout(
+                Duration::from_secs(3),
+                plan.lookup_ip("localhost", QueryOptions::IPV4),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(!answer.ips.is_empty());
+            assert!(answer.ips.iter().all(|ip| ip.is_loopback() && ip.is_ipv4()));
+            assert_eq!(answer.ttl, super::super::DEFAULT_TTL);
+            assert_eq!(plan.cache_len(), 0, "OS resolver owns its own cache");
+        }
+        let plan = app(serde_json::json!({"servers":["192.0.2.53","localhost"]}));
+        assert_eq!(plan.sort_clients("intranet")[0], 1);
+        assert_eq!(plan.sort_clients("service.home.arpa")[0], 1);
+    }
+
+    #[tokio::test]
+    async fn system_route_strategy_filters_global_static_host_families() {
+        let options = super::super::system::route_families();
+        let plan = app(
+            serde_json::json!({"queryStrategy":"UseSystem","hosts":{"routes.test":["192.0.2.1","2001:db8::1"]}}),
+        );
+        let answer = plan.lookup_ip("routes.test", QueryOptions::BOTH).await;
+        if options.ipv4 || options.ipv6 {
+            let expected: Vec<_> = [ip("192.0.2.1"), ip("2001:db8::1")]
+                .into_iter()
+                .filter(|ip| {
+                    if ip.is_ipv4() {
+                        options.ipv4
+                    } else {
+                        options.ipv6
+                    }
+                })
+                .collect();
+            assert_eq!(answer.unwrap().ips, expected);
+        } else {
+            assert!(matches!(
+                answer.unwrap_err().downcast_ref::<DnsError>(),
+                Some(DnsError::EmptyResponse)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn projected_duplicate_hosts_union_ips_and_discard_mixed_aliases() {
+        let plan = app(serde_json::json!({"_hostEntries":[
+            ["full:duplicate.test",["192.0.2.1"]],
+            ["full:duplicate.test","alias.test"],
+            ["full:duplicate.test",["2001:db8::1"]]
+        ]}));
+        assert_eq!(
+            plan.lookup_ip("duplicate.test", QueryOptions::BOTH)
+                .await
+                .unwrap()
+                .ips,
+            [ip("192.0.2.1"), ip("2001:db8::1")]
+        );
     }
 
     #[test]
@@ -1533,18 +2470,7 @@ mod tests {
     fn unsupported_options_and_malformed_config_are_rejected() {
         for bad in [
             serde_json::json!({"servers": ["192.0.2.1"], "typo": true}),
-            serde_json::json!({}),
-            serde_json::json!({"servers": [], "hosts": {}}),
-            serde_json::json!({"servers": ["192.0.2.1"], "enableParallelQuery": true}),
-            serde_json::json!({"servers": ["192.0.2.1"], "useSystemHosts": true}),
-            serde_json::json!({"servers": ["192.0.2.1"], "queryStrategy": "UseSystem"}),
-            serde_json::json!({"servers": [{"address": "192.0.2.1", "queryStrategy": "UseSystem"}]}),
-            serde_json::json!({"servers": ["https://dns.example/dns-query"]}),
-            serde_json::json!({"servers": ["h2c://192.0.2.1/dns-query"]}),
             serde_json::json!({"servers": ["quic+local://192.0.2.1"]}),
-            serde_json::json!({"servers": ["localhost"]}),
-            serde_json::json!({"servers": ["dns.example"]}),
-            serde_json::json!({"servers": [{"address": "tcp://192.0.2.1", "port": 53}]}),
             serde_json::json!({"servers": ["192.0.2.1"], "hosts": {"bad.test": "#4096"}}),
             serde_json::json!({"servers": ["192.0.2.1"], "hosts": {"bad.test": "not a domain!"}}),
             serde_json::json!({"servers": ["192.0.2.1"], "clientIp": "dns.example"}),
@@ -1555,6 +2481,18 @@ mod tests {
         }
         // The classic forms and alias strategies all build.
         for good in [
+            serde_json::json!({"servers": ["https://dns.example/dns-query"]}),
+            serde_json::json!({"servers": ["h2c://192.0.2.1/dns-query"]}),
+            serde_json::json!({"servers": ["dns.example"]}),
+            serde_json::json!({"servers": ["tcp://dns.example:53"]}),
+            serde_json::json!({}),
+            serde_json::json!({"servers": [], "hosts": {}}),
+            serde_json::json!({"servers": ["192.0.2.1"], "enableParallelQuery": true}),
+            serde_json::json!({"servers": ["192.0.2.1"], "useSystemHosts": true}),
+            serde_json::json!({"servers": ["192.0.2.1"], "queryStrategy": "UseSystem"}),
+            serde_json::json!({"servers": [{"address": "192.0.2.1", "queryStrategy": "UseSystem"}]}),
+            serde_json::json!({"servers": ["localhost"]}),
+            serde_json::json!({"servers": [{"address": "tcp://192.0.2.1", "port": 5353}]}),
             serde_json::json!({"servers": ["192.0.2.1"]}),
             serde_json::json!({"servers": ["udp://192.0.2.1:5353", "tcp://192.0.2.2:53", "tcp+local://[2001:db8::1]:53", "2001:db8::2"]}),
             serde_json::json!({"servers": [{"address": "192.0.2.1", "port": 5353}], "queryStrategy": "UseIP", "tag": "dns-tag", "clientIp": "203.0.113.8", "hosts": {"a.test": "b.test"}}),

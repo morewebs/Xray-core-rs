@@ -28,7 +28,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::mpsc,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::interval_at,
 };
 use tokio_rustls::rustls;
@@ -42,7 +42,7 @@ use crate::{
     transport::hysteria::{
         self, AUTH_HOST, AUTH_PATH, AuthResponse, AuthenticatedConnection, CLOSE_OK, ClientOptions,
         CongestionMode, HEADER_AUTH, MAX_DATAGRAM_FRAME_SIZE, NativeCongestion,
-        negotiate_congestion,
+        negotiate_congestion, parse_receive_bandwidth,
     },
 };
 
@@ -194,10 +194,8 @@ impl HysteriaTransportSettings {
 // ---------------------------------------------------------------------------
 
 /// The congestion mapping the integrator applies to Go's `quicParams`.
-/// `reno` selects Quinn's NewReno; every Hysteria-native mode (BBR profiles,
-/// Brutal, and the Auto/Brutal default) fails explicitly through the codec's
-/// own negotiation instead of silently downgrading, exactly like
-/// `NegotiatedCongestion::supported_native_controller`.
+/// Select the source controller after the peer advertises its receive rate.
+/// BBR profiles and Brutal use source-derived native engines.
 pub fn native_congestion(
     mode: CongestionMode,
     profile: hysteria::BbrProfile,
@@ -218,6 +216,7 @@ pub struct HysteriaServerOptions {
     /// The proxy settings users; non-empty enables the UDP session manager
     /// (`ResponseHeaderUDPEnabled` is `validator != nil` in Go).
     pub users: Vec<HysteriaUser>,
+    pub validator: Option<Arc<crate::protocol::hysteria_runtime::HysteriaUserValidator>>,
     /// `hysteriaSettings.auth`: the single-secret fallback when no users are
     /// configured. An empty secret never authenticates.
     pub auth: String,
@@ -236,11 +235,17 @@ impl Default for HysteriaServerOptions {
     fn default() -> Self {
         Self {
             users: Vec::new(),
+            validator: None,
             auth: String::new(),
             masquerade: Masquerade::NotFound,
             udp_idle_timeout: Duration::from_secs(60),
             receive_bytes_per_second: 0,
-            congestion: NativeCongestion::QuinnNewReno,
+            congestion: NativeCongestion::Policy {
+                mode: CongestionMode::Auto,
+                profile: hysteria::BbrProfile::Standard,
+                transmit_bytes_per_second: 0,
+                disable_loss_compensation: false,
+            },
             quic: crate::transport::finalmask::QuicParams::default(),
         }
     }
@@ -251,14 +256,14 @@ impl HysteriaServerOptions {
     /// `auth` secret must exist, and the masquerade must compile.
     pub fn validate(&self) -> Result<&Self> {
         ensure!(
-            !self.users.is_empty() || !self.auth.is_empty(),
+            !self.users.is_empty() || self.validator.is_some() || !self.auth.is_empty(),
             "hysteria inbound requires users or hysteriaSettings auth"
         );
         Ok(self)
     }
 
     fn udp_enabled(&self) -> bool {
-        !self.users.is_empty()
+        self.validator.is_some() || !self.users.is_empty()
     }
 }
 
@@ -770,10 +775,13 @@ impl h3::quic::Connection<Bytes> for RoutedConnection {
 /// Diverts one accepted bidirectional stream: 0x401-headed streams go to the
 /// endpoint's TCP queue (only after authentication), every other stream is
 /// replayed to h3 with its first two bytes intact.
+type RoutedTcp = (SocketAddr, (quinn::SendStream, quinn::RecvStream));
+
 async fn route_one(
+    conn: quinn::Connection,
     streams: (quinn::SendStream, quinn::RecvStream),
     authenticated: Arc<AtomicBool>,
-    tcp: mpsc::Sender<(quinn::SendStream, quinn::RecvStream)>,
+    tcp: mpsc::Sender<RoutedTcp>,
     http: mpsc::Sender<RoutedBidi>,
 ) {
     let (mut send, mut recv) = streams;
@@ -793,7 +801,7 @@ async fn route_one(
         }
         // Dropping on a full or closed queue resets the stream (Go's addConn
         // is unbounded goroutine spawning; the bounded queue throttles it).
-        let _ = tcp.send((send, recv)).await;
+        let _ = tcp.send((conn.remote_address(), (send, recv))).await;
         return;
     }
     let routed = RoutedBidi::new((send, recv), Bytes::copy_from_slice(&head));
@@ -805,7 +813,7 @@ async fn route_one(
 async fn route_bidi(
     conn: quinn::Connection,
     authenticated: Arc<AtomicBool>,
-    tcp: mpsc::Sender<(quinn::SendStream, quinn::RecvStream)>,
+    tcp: mpsc::Sender<RoutedTcp>,
     http: mpsc::Sender<RoutedBidi>,
 ) {
     loop {
@@ -814,8 +822,9 @@ async fn route_bidi(
                 let task_authenticated = authenticated.clone();
                 let task_tcp = tcp.clone();
                 let task_http = http.clone();
+                let task_conn = conn.clone();
                 tokio::spawn(async move {
-                    route_one(streams, task_authenticated, task_tcp, task_http).await
+                    route_one(task_conn, streams, task_authenticated, task_tcp, task_http).await
                 });
             }
             Err(_) => return,
@@ -859,12 +868,18 @@ impl SessionRegistry {
 /// overwrites the first four bytes with the session id).
 pub struct UdpSession {
     id: u32,
+    source: SocketAddr,
     conn: quinn::Connection,
     registry: Arc<SessionRegistry>,
     incoming: mpsc::Receiver<Bytes>,
 }
 
 impl UdpSession {
+    /// The peer address when this session was admitted; retained across later rebinding.
+    pub fn remote_address(&self) -> SocketAddr {
+        self.source
+    }
+
     pub fn id(&self) -> u32 {
         self.id
     }
@@ -967,6 +982,7 @@ async fn receive_datagrams(
                 );
                 Some(UdpSession {
                     id,
+                    source: conn.remote_address(),
                     conn: conn.clone(),
                     registry: registry.clone(),
                     incoming: receiver,
@@ -993,12 +1009,16 @@ pub enum HysteriaEvent {
     /// runtime reads the `TcpRequest`, answers with a `TcpResponse` and
     /// dispatches the stream.
     Tcp {
+        /// Source captured when the authenticated proxy stream was handed off.
+        source: SocketAddr,
         user: Option<HysteriaUser>,
         stream: (quinn::SendStream, quinn::RecvStream),
     },
     /// A new client UDP session (its first datagram is already queued in
     /// [`UdpSession::recv_raw`]).
     Udp {
+        /// Source captured at this UDP session's admission.
+        source: SocketAddr,
         user: Option<HysteriaUser>,
         session: UdpSession,
     },
@@ -1006,14 +1026,14 @@ pub enum HysteriaEvent {
 
 /// A served QUIC connection. Dropping it closes the connection.
 pub struct HysteriaConnection {
-    source: SocketAddr,
+    connection: quinn::Connection,
     events: mpsc::Receiver<HysteriaEvent>,
     driver: JoinHandle<()>,
 }
 
 impl HysteriaConnection {
     pub fn remote_address(&self) -> SocketAddr {
-        self.source
+        self.connection.remote_address()
     }
 
     /// The next protocol event, or `None` when the connection ended.
@@ -1073,18 +1093,21 @@ impl ConnectionAuth {
         if self.authenticated {
             return self.capabilities().to_http_response().ok();
         }
-        let auth = request.headers().get(HEADER_AUTH)?.to_str().ok()?;
-        let user = self
-            .options
-            .users
-            .iter()
-            .find(|user| {
-                !user.auth.is_empty() && bool::from(auth.as_bytes().ct_eq(user.auth.as_bytes()))
-            })
-            .cloned();
+        let auth = match request.headers().get(HEADER_AUTH) {
+            Some(value) => value.to_str().ok()?,
+            None => "",
+        };
+        let validator = self.options.validator.clone().unwrap_or_else(|| {
+            Arc::new(
+                crate::protocol::hysteria_runtime::HysteriaUserValidator::new(&self.options.users),
+            )
+        });
+        let populated = validator.count() > 0;
+        let user = if populated { validator.get(auth) } else { None };
         if let Some(user) = user {
             self.user = Some(user);
-        } else if !self.options.auth.is_empty()
+        } else if !populated
+            && !self.options.auth.is_empty()
             && bool::from(auth.as_bytes().ct_eq(self.options.auth.as_bytes()))
         {
             self.user = None;
@@ -1093,6 +1116,23 @@ impl ConnectionAuth {
         }
         self.authenticated = true;
         self.capabilities().to_http_response().ok()
+    }
+}
+
+/// The driver may be aborted while the listener remains live. Its child
+/// tasks must release their QUIC handles and UDP routes on that path too.
+struct ConnectionPumps {
+    connection: quinn::Connection,
+    registry: Arc<SessionRegistry>,
+    tasks: JoinSet<()>,
+}
+
+impl Drop for ConnectionPumps {
+    fn drop(&mut self) {
+        self.registry.close_all();
+        self.tasks.abort_all();
+        self.connection
+            .close(quinn::VarInt::from_u32(CLOSE_OK), b"");
     }
 }
 
@@ -1105,20 +1145,25 @@ async fn serve_connection(
     let source = conn.remote_address();
     let authenticated = Arc::new(AtomicBool::new(false));
     let sessions_enabled = Arc::new(AtomicBool::new(false));
-    let (tcp_tx, mut tcp_rx) = mpsc::channel::<(quinn::SendStream, quinn::RecvStream)>(64);
+    let (tcp_tx, mut tcp_rx) = mpsc::channel::<RoutedTcp>(64);
     let (http_tx, http_rx) = mpsc::channel::<RoutedBidi>(64);
     let registry = Arc::new(SessionRegistry {
         sessions: StdMutex::new(HashMap::new()),
         udp_idle_timeout: options.udp_idle_timeout,
     });
     let (session_tx, mut session_rx) = mpsc::channel::<UdpSession>(64);
-    let routing = tokio::spawn(route_bidi(
+    let mut pumps = ConnectionPumps {
+        connection: conn.clone(),
+        registry: registry.clone(),
+        tasks: JoinSet::new(),
+    };
+    pumps.tasks.spawn(route_bidi(
         conn.clone(),
         authenticated.clone(),
         tcp_tx,
         http_tx,
     ));
-    let datagrams = tokio::spawn(receive_datagrams(
+    pumps.tasks.spawn(receive_datagrams(
         conn.clone(),
         registry.clone(),
         session_tx,
@@ -1154,6 +1199,10 @@ async fn serve_connection(
                         let (response, body) = match auth.handle(&request) {
                             Some(response) => {
                                 if !authenticated.load(Ordering::Relaxed) {
+                                    if let Err(error)=options.congestion.apply_authenticated(&conn,parse_receive_bandwidth(request.headers())) {
+                                        tracing::debug!(%source,%error,"hysteria authenticated congestion policy failed");
+                                        break;
+                                    }
                                     authenticated.store(true, Ordering::Relaxed);
                                     if auth.options.udp_enabled() {
                                         sessions_enabled.store(true, Ordering::Relaxed);
@@ -1183,9 +1232,10 @@ async fn serve_connection(
                 }
             }
             stream = tcp_rx.recv() => {
-                let Some(stream) = stream else { continue };
+                let Some((source, stream)) = stream else { continue };
                 if events
                     .send(HysteriaEvent::Tcp {
+                        source,
                         user: auth.user.clone(),
                         stream,
                     })
@@ -1199,6 +1249,7 @@ async fn serve_connection(
                 let Some(session) = session else { continue };
                 if events
                     .send(HysteriaEvent::Udp {
+                        source: session.remote_address(),
                         user: auth.user.clone(),
                         session,
                     })
@@ -1211,10 +1262,7 @@ async fn serve_connection(
             _ = sweeper.tick() => registry.expire(),
         }
     }
-    registry.close_all();
-    routing.abort();
-    datagrams.abort();
-    conn.close(quinn::VarInt::from_u32(CLOSE_OK), b"");
+    drop(pumps);
 }
 
 /// The inbound QUIC listener: binds the UDP socket, accepts QUIC
@@ -1246,6 +1294,7 @@ impl HysteriaEndpointListener {
         ));
         let quic = &options.quic;
         let mut transport = quinn::TransportConfig::default();
+        transport.initial_mtu(1280).direct_address_rebinding(true);
         // Go hub.go's receive-window defaults and datagram settings, with the
         // quicParams overrides compiled in.
         transport.stream_receive_window(quinn::VarInt::from_u64(
@@ -1267,6 +1316,10 @@ impl HysteriaEndpointListener {
             NativeCongestion::QuinnNewReno => transport.congestion_controller_factory(Arc::new(
                 quinn::congestion::NewRenoConfig::default(),
             )),
+            NativeCongestion::Policy { .. } | NativeCongestion::Source(_) => transport
+                .congestion_controller_factory(
+                    crate::transport::hysteria_congestion::reno_bridge::RenoFactory::new(),
+                ),
             NativeCongestion::QuinnBbr => transport
                 .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default())),
         };
@@ -1321,14 +1374,14 @@ async fn accept_loop(
                 continue;
             }
         };
-        let source = conn.remote_address();
+        let connection_observer = conn.clone();
         let (events, event_queue) = mpsc::channel::<HysteriaEvent>(64);
         let task_options = options.clone();
         let driver = tokio::spawn(async move {
             serve_connection(conn, task_options, events).await;
         });
         let connection = HysteriaConnection {
-            source,
+            connection: connection_observer,
             events: event_queue,
             driver,
         };
@@ -1569,29 +1622,170 @@ mod tests {
     }
 
     #[test]
-    fn congestion_mapping_fails_hysteria_native_modes_explicitly() {
-        let reno = native_congestion(
-            CongestionMode::Reno,
-            hysteria::BbrProfile::Standard,
-            0,
-            0,
-            false,
-        )
-        .unwrap();
-        assert_eq!(reno, NativeCongestion::QuinnNewReno);
-        for (mode, name) in [
-            (CongestionMode::Bbr, "bbr"),
-            (CongestionMode::Auto, "auto"),
-            (CongestionMode::Brutal, "brutal"),
-            (CongestionMode::ForceBrutal, "force-brutal"),
-        ] {
-            let error = native_congestion(mode, hysteria::BbrProfile::Standard, 100, 100, false)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("not ported") || error.contains("not implemented"),
-                "{name}: {error}"
+    fn source_congestion_mapping_uses_actual_peer_receive_rate() {
+        assert_eq!(
+            native_congestion(
+                CongestionMode::Reno,
+                hysteria::BbrProfile::Standard,
+                0,
+                0,
+                false
+            )
+            .unwrap(),
+            NativeCongestion::Source(hysteria::NegotiatedCongestion::Reno)
+        );
+        for mode in [CongestionMode::Auto, CongestionMode::Brutal] {
+            assert_eq!(
+                native_congestion(mode, hysteria::BbrProfile::Standard, 200, 100, true).unwrap(),
+                NativeCongestion::Source(hysteria::NegotiatedCongestion::Brutal {
+                    transmit_bytes_per_second: 100,
+                    disable_loss_compensation: true
+                })
+            );
+            assert_eq!(
+                native_congestion(mode, hysteria::BbrProfile::Standard, 200, 0, false).unwrap(),
+                NativeCongestion::Source(hysteria::NegotiatedCongestion::Bbr(
+                    hysteria::BbrProfile::Standard
+                ))
             );
         }
+        assert_eq!(
+            native_congestion(
+                CongestionMode::ForceBrutal,
+                hysteria::BbrProfile::Standard,
+                200,
+                100,
+                false
+            )
+            .unwrap(),
+            NativeCongestion::Source(hysteria::NegotiatedCongestion::Brutal {
+                transmit_bytes_per_second: 200,
+                disable_loss_compensation: false
+            })
+        );
+    }
+    #[tokio::test]
+    async fn authenticated_policy_isolated_per_connection_and_cancellation() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = cert.cert.der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key.into())
+            .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+        ));
+        let mut transport = quinn::TransportConfig::default();
+        transport.initial_mtu(1280).mtu_discovery_config(None);
+        server.transport_config(Arc::new(transport));
+        let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = endpoint.local_addr().unwrap();
+        let options = Arc::new(HysteriaServerOptions {
+            auth: "secret".into(),
+            receive_bytes_per_second: 400_000,
+            congestion: NativeCongestion::Policy {
+                mode: CongestionMode::Brutal,
+                profile: hysteria::BbrProfile::Standard,
+                transmit_bytes_per_second: 512_000,
+                disable_loss_compensation: true,
+            },
+            ..Default::default()
+        });
+        let (captured_tx, mut captured_rx) = mpsc::channel(3);
+        let (events, _events_rx) = mpsc::channel(64);
+        let server_task = tokio::spawn(async move {
+            let mut drivers = JoinSet::new();
+            for _ in 0..3 {
+                let connection = endpoint.accept().await.unwrap().await.unwrap();
+                captured_tx.send(connection.clone()).await.unwrap();
+                let options = options.clone();
+                let events = events.clone();
+                drivers.spawn(serve_connection(connection, options, events));
+            }
+            while drivers.join_next().await.is_some() {}
+            endpoint.wait_idle().await;
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let client_tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let dial = |auth: &str, rx: u64| {
+            hysteria::AuthenticatedConnection::connect(
+                "127.0.0.1:0".parse().unwrap(),
+                address,
+                "localhost",
+                &client_tls,
+                ClientOptions::new(
+                    hysteria::AuthRequest {
+                        auth: auth.into(),
+                        receive_bytes_per_second: rx,
+                    },
+                    NativeCongestion::QuinnNewReno,
+                ),
+            )
+        };
+        assert!(dial("invalid", 1).await.is_err());
+        let denied = captured_rx.recv().await.unwrap();
+        assert_eq!(
+            denied.congestion_state().metrics().pacing_rate,
+            None,
+            "failed auth must retain pre-auth controller"
+        );
+        let first = dial("secret", 65_536).await.unwrap();
+        let first_server = captured_rx.recv().await.unwrap();
+        assert_eq!(
+            first_server.congestion_state().metrics().pacing_rate,
+            Some(65_536 * 8)
+        );
+        let second = dial("secret", 256_000).await.unwrap();
+        let second_server = captured_rx.recv().await.unwrap();
+        assert_eq!(
+            second_server.congestion_state().metrics().pacing_rate,
+            Some(256_000 * 8)
+        );
+        assert_eq!(
+            first_server.congestion_state().metrics().pacing_rate,
+            Some(65_536 * 8),
+            "second peer RX must not mutate first controller"
+        );
+        let repeated = first
+            .repeat_auth(hysteria::AuthRequest {
+                auth: "changed".into(),
+                receive_bytes_per_second: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(repeated.receive_bytes_per_second, 400_000);
+        assert_eq!(
+            first_server.congestion_state().metrics().pacing_rate,
+            Some(65_536 * 8),
+            "repeated auth must not reset or renegotiate the existing controller"
+        );
+        first.close();
+        tokio::time::timeout(Duration::from_secs(2), first_server.closed())
+            .await
+            .unwrap();
+        assert!(
+            second_server.close_reason().is_none(),
+            "one cancelled connection must leave the other live"
+        );
+        second.close();
+        tokio::time::timeout(Duration::from_secs(2), second_server.closed())
+            .await
+            .unwrap();
+        drop(first);
+        drop(second);
+        drop(denied);
+        drop(first_server);
+        drop(second_server);
+        tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let released = std::net::UdpSocket::bind(address).unwrap();
+        drop(released);
     }
 }

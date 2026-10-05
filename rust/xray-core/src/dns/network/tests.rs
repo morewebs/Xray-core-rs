@@ -863,7 +863,19 @@ async fn real_doh_uses_static_bootstrap_http_authority_and_cache() {
                 query.extend_from_slice(&chunk);
                 body.flow_control().release_capacity(chunk.len()).unwrap();
             }
-            assert_eq!(wire::decode(&query).unwrap().header.id, 0);
+            let message = wire::decode(&query).unwrap();
+            assert_eq!(message.header.id, 0);
+            assert_eq!(message.additionals.len(), 1);
+            let opt = &message.additionals[0];
+            assert_eq!(opt.record_type, wire::RecordType::OPT);
+            let wire::RecordData::Other(options) = &opt.data else {
+                panic!("DoH query must carry source EDNS padding");
+            };
+            assert_eq!(u16::from_be_bytes([options[0], options[1]]), 12);
+            let padding = usize::from(u16::from_be_bytes([options[2], options[3]]));
+            assert!((100..300).contains(&padding));
+            assert_eq!(options.len(), padding + 4);
+            assert!(options[4..].iter().all(|byte| *byte == 0));
             let reply = http::Response::builder()
                 .header("content-type", "application/dns-message")
                 .body(())
@@ -908,5 +920,9 @@ async fn real_doh_uses_static_bootstrap_http_authority_and_cache() {
         );
     }
     assert_eq!(connector.calls.load(Ordering::SeqCst), 1);
-    server.await.unwrap();
+    dns.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("DNS shutdown must close its pooled HTTP/2 carrier")
+        .unwrap();
 }

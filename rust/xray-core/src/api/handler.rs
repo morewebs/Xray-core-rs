@@ -125,7 +125,20 @@ pub trait HandlerStore: Send + Sync + 'static {
 
     /// `inbound.Manager.ListHandlers` as active handler configs, untagged
     /// handlers included.
-    async fn list_inbounds(&self) -> Vec<InboundHandlerConfig>;
+    async fn list_inbounds(&self) -> Result<Vec<InboundHandlerConfig>, HandlerStoreError>;
+
+    /// A tag-only listing does not need to project the handler's settings.
+    async fn list_inbound_tags(&self) -> Result<Vec<InboundHandlerConfig>, HandlerStoreError> {
+        Ok(self
+            .list_inbounds()
+            .await?
+            .into_iter()
+            .map(|config| InboundHandlerConfig {
+                tag: config.tag,
+                ..Default::default()
+            })
+            .collect())
+    }
 
     /// `UserManager` access on the tagged inbound. A non-empty `email`
     /// selects a single user; a miss returns one default user, which is the
@@ -148,7 +161,7 @@ pub trait HandlerStore: Send + Sync + 'static {
     /// `outbound.Manager.ListHandlers` minus the management API outbound the
     /// source filters out (its `*commander.Outbound`); only the runtime knows
     /// that handler's identity.
-    async fn list_outbounds(&self) -> Vec<OutboundHandlerConfig>;
+    async fn list_outbounds(&self) -> Result<Vec<OutboundHandlerConfig>, HandlerStoreError>;
 }
 
 fn unknown_status(error: HandlerStoreError) -> Status {
@@ -382,19 +395,21 @@ impl wire::handler_service_server::HandlerService for HandlerService {
         request: Request<wire::ListInboundsRequest>,
     ) -> Result<Response<wire::ListInboundsResponse>, Status> {
         let request = request.into_inner();
-        let inbounds = self
-            .store
-            .list_inbounds()
-            .await
-            .into_iter()
-            .map(|mut config| {
-                if request.is_only_tags {
-                    config.receiver_settings = None;
-                    config.proxy_settings = None;
-                }
-                config
-            })
-            .collect();
+        let inbounds = if request.is_only_tags {
+            self.store.list_inbound_tags().await
+        } else {
+            self.store.list_inbounds().await
+        }
+        .map_err(unknown_status)?
+        .into_iter()
+        .map(|mut config| {
+            if request.is_only_tags {
+                config.receiver_settings = None;
+                config.proxy_settings = None;
+            }
+            config
+        })
+        .collect();
         Ok(Response::new(wire::ListInboundsResponse { inbounds }))
     }
 
@@ -466,6 +481,7 @@ impl wire::handler_service_server::HandlerService for HandlerService {
             .store
             .list_outbounds()
             .await
+            .map_err(unknown_status)?
             .into_iter()
             .map(|mut config| {
                 // The source lists tag, sender and proxy settings only.
@@ -646,8 +662,8 @@ mod tests {
             }
         }
 
-        async fn list_inbounds(&self) -> Vec<InboundHandlerConfig> {
-            self.state.lock().unwrap().inbounds.clone()
+        async fn list_inbounds(&self) -> Result<Vec<InboundHandlerConfig>, HandlerStoreError> {
+            Ok(self.state.lock().unwrap().inbounds.clone())
         }
 
         async fn get_inbound_users(
@@ -707,8 +723,8 @@ mod tests {
             Ok(())
         }
 
-        async fn list_outbounds(&self) -> Vec<OutboundHandlerConfig> {
-            self.state.lock().unwrap().outbounds.clone()
+        async fn list_outbounds(&self) -> Result<Vec<OutboundHandlerConfig>, HandlerStoreError> {
+            Ok(self.state.lock().unwrap().outbounds.clone())
         }
     }
 

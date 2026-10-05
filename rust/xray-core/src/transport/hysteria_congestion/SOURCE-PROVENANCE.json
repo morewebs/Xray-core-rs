@@ -1,0 +1,38 @@
+{
+  "transport/internet/hysteria/congestion/bbr/bbr_sender.go": {
+    "sha256": "2d4bf68f3479382dd22f5de133cc36235cbe4fe07be8f9057d4f6c9e6837d170",
+    "lines": 1088
+  },
+  "transport/internet/hysteria/congestion/bbr/bandwidth_sampler.go": {
+    "sha256": "16fb21e17af2750d0687f13eceab1d2eba61e4be7c8cff520dc873d556d9bb7e",
+    "lines": 877
+  },
+  "transport/internet/hysteria/congestion/bbr/bandwidth.go": {
+    "sha256": "88c1645d59e0ef379cee2f3b40f32c5f9a9b83a1973a70c2874c75112057145c",
+    "lines": 27
+  },
+  "transport/internet/hysteria/congestion/bbr/windowed_filter.go": {
+    "sha256": "e573928f676d7ab9a6b8bbfd3530eb4a99fa96bc2861e7c271e242f6d2becce2",
+    "lines": 162
+  },
+  "transport/internet/hysteria/congestion/bbr/packet_number_indexed_queue.go": {
+    "sha256": "f01bdc184723d7b153713128e48758ca18fca9e4ffb157f18c2b2edecfbf7f1a",
+    "lines": 199
+  },
+  "transport/internet/hysteria/congestion/bbr/ringbuffer.go": {
+    "sha256": "0a0ff11bd56a8c64a53db421b0d71560144c8690db7c726bc9fbc93465b0e589",
+    "lines": 118
+  },
+  "transport/internet/hysteria/congestion/bbr/clock.go": {
+    "sha256": "189e4ad09b252e33505b67760d4e362ee34fb7b000bf69903e2747dec3bacaab",
+    "lines": 18
+  },
+  "transport/internet/hysteria/congestion/common/pacer.go": {
+    "sha256": "ca7cb0bd5897e573050522d7c8ec85b21964843d7cd2ac2fb0929f375442ed3c",
+    "lines": 80
+  },
+  "transport/internet/hysteria/congestion/brutal/brutal.go": {
+    "sha256": "b60f1ccf6ceabb5fbd370b7ea8c016105226a3c8a5e7f9ae7f41dcd12bdccbc4",
+    "lines": 193
+  }
+}

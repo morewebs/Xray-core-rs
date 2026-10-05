@@ -4,14 +4,20 @@ These packages contain the **partial native Rust migration**. They are not the
 existing Go release and do not establish full protocol, configuration, CLI or
 operating-system parity. `rust/MIGRATION.md` is the source-level completion
 checklist. No Go executable, Go subprocess or Go FFI is used to build the Rust
-binary. Existing Go release workflows and Docker image definitions are preserved.
+binary. Go production sources and workflows have been retired; historical Go
+releases and pinned reference sources remain available independently. The Rust
+package workflow builds artifacts and does not publish releases.
 
 ## Native build and archives
 
 Requirements: Python 3.11+, Rust at least the workspace `rust-version` (currently
-1.88), Cargo, the native platform linker/C toolchain, and the checked-in
+1.89), Cargo, the native platform linker/C toolchain, and the checked-in
 `Cargo.lock`. Cargo may fetch locked dependencies. Protobuf generation uses the
 workspace's vendored `protoc` dependency; the packaging script adds no dependencies.
+
+The declared minimum accounts for the Unix transport's standard-library file
+locking APIs, [stabilized in Rust 1.89](https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock).
+Current local validation uses Rust 1.96; a run on the minimum toolchain is still due.
 
 From the repository root, inspect the build commands without starting external
 processes or writing output:
@@ -74,8 +80,8 @@ compatible with older Linux distributions. Windows archives are unsigned and hav
 no installer or Windows service. macOS archives are unsigned and not notarized;
 the runner build does not establish an older macOS deployment baseline.
 
-The inventory also covers every OS/architecture combination in the Go
-`.github/workflows/release.yml`, including additional MIPS soft-float binaries.
+The inventory also records every OS/architecture combination in the historical
+Go `.github/workflows/release.yml`, including additional MIPS soft-float binaries.
 The pending entries record candidate Rust triples and concrete missing validation.
 They include 32-bit targets, Windows ARM64, other Linux CPUs, Android, FreeBSD and
 OpenBSD. Some need a custom/build-std toolchain or have no corresponding validated
@@ -87,8 +93,8 @@ The inventory does not map the separate Go Windows 7 legacy release workflow.
 five native targets on relevant pushes, pull requests, or manual dispatch. It uses
 the stable toolchain available at execution and records the actual version. It
 retains workflow artifacts for seven days. Its token has only `contents: read`;
-it does not create releases, upload release assets, push images or replace the Go
-workflow. Broader Rust checks remain in the existing `rust.yml` workflow.
+it does not create releases, upload release assets or push images. Broader Rust
+checks and pinned-reference interoperability are configured in `rust.yml`.
 
 ## Container build
 
@@ -134,8 +140,13 @@ python -B -m unittest discover -s rust/packaging -p 'test_*.py' -v
 They cover dry-run side effects, target and host rejection, minimum compiler
 rejection, smoke-failure propagation, archive contents/modes, digest correctness,
 overwrite rejection, empty executables and deterministic fixture archives. Release
-compilation, native runner execution, Docker builds and Docker execution still
-require integration validation. These packaging files do not certify any of them.
+compilation, native runner execution, Docker builds and Docker execution need
+separate integration evidence. The September 29 local Windows x86-64 checkpoint
+passed a locked optimized build, package creation, CRC/digest checks, and both
+CLI smoke checks after extracting the actual archive. See
+[the current audit](../../Docs/MIGRATION_STATUS.md) for its artifact and scope.
+The remaining native CI targets and container execution have not been validated
+locally; packaging contract tests alone do not certify them.
 
 Protocol/transport parity, native TUN and host networking privileges, service
 lifecycle, platform socket behavior, geodata distribution, signing/notarization,

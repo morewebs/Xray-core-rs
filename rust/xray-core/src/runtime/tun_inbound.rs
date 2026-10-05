@@ -182,6 +182,7 @@ pub fn compile_inbound(settings: &serde_json::Value) -> anyhow::Result<TunInboun
         inbound: Inbound::Dokodemo {
             destination: Destination::from(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1)),
             udp: true,
+            level: 0,
         },
     });
     let inbound = Inbound::Tun {
@@ -518,6 +519,7 @@ impl DispatcherSeam {
             udp,
             replies,
             tag,
+            self.user_level,
             counters,
             stop.clone(),
             inbox,
@@ -537,6 +539,7 @@ impl TunSessions for DispatcherSeam {
             destination: Destination::from(destination),
             user: String::new(),
             initial_payload: Vec::new(),
+            attributes: Default::default(),
             reply: protocol::Reply::None,
         };
         let dispatcher = Arc::clone(&self.dispatcher);
@@ -558,6 +561,7 @@ impl TunSessions for DispatcherSeam {
                 request,
                 None,
                 sniff,
+                false,
             )
             .await
             {
@@ -690,6 +694,7 @@ async fn udp_flow(
     udp: Arc<dyn UdpDispatcher>,
     replies: UdpReplies,
     tag: Arc<str>,
+    user_level: u32,
     counters: TrafficCounters,
     stop: CancellationToken,
     mut inbox: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
@@ -720,13 +725,13 @@ async fn udp_flow(
                 let Some((destination, payload)) = datagram else { break };
                 counters.add_uplink(payload.len());
                 let action = udp
-                    .dispatch(DispatchContext {
+                    .dispatch_source(DispatchContext { session: Some(super::udp::SessionMetadata::proxy("tun",user_level,None)),
                         destination: Destination::from(destination),
                         source: session.source,
                         inbound_tag: Arc::clone(&tag),
                         user: Arc::clone(&user),
                         network: "udp",
-                    })
+                    }, &payload, "tun")
                     .await;
                 let action = match action {
                     Ok(action) => action,
@@ -1235,6 +1240,7 @@ mod tests {
             direct_dispatcher(),
             native_dispatcher.udp.clone(),
             "tun".into(),
+            0,
             TrafficCounters::default(),
             stop.clone(),
             inbox,

@@ -1,8 +1,8 @@
 //! Hysteria 2 HTTP/3 authentication and native Quinn client helpers.
 //!
 //! The wire handshake follows `transport/internet/hysteria/{config,dialer,hub}.go`.
-//! Quinn's congestion controllers are explicit alternatives, not a port of the
-//! pinned apernet/quic-go BBR profiles or Brutal controller. Listener stream
+//! Source BBR profiles and Brutal use native event engines with independent
+//! pacing hooks and one-time authenticated controller replacement. Listener stream
 //! dispatch, masquerading, finalmask sockets and application routing are outside
 //! this module. Merely establishing QUIC never produces an authenticated client.
 
@@ -38,6 +38,8 @@ pub const HEADER_PADDING: &str = "hysteria-padding";
 pub const AUTH_STATUS: u16 = 233;
 pub const CLOSE_OK: u32 = 0x100;
 pub const CLOSE_PROTOCOL_ERROR: u32 = 0x101;
+/// Conservative outgoing frame budget. Peers may send larger negotiated
+/// QUIC datagrams; protocol decoding and reassembly bound incoming frames.
 pub const MAX_DATAGRAM_FRAME_SIZE: usize = 1200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -289,29 +291,95 @@ pub fn negotiate_congestion(
     }
 }
 
-/// Explicit native controller choices. Quinn BBR has no equivalent of the
-/// pinned Xray profile tuning. No implicit default hides that difference.
+/// Source controllers retain their independent pacing and profile behavior.
+/// Configured policies resolve against the authenticated peer's receive rate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeCongestion {
     QuinnNewReno,
     QuinnBbr,
+    Source(NegotiatedCongestion),
+    /// Preserve policy until the HTTP/3 peer advertises its actual RX rate.
+    Policy {
+        mode: CongestionMode,
+        profile: BbrProfile,
+        transmit_bytes_per_second: u64,
+        disable_loss_compensation: bool,
+    },
 }
 
 impl NegotiatedCongestion {
     pub fn supported_native_controller(self) -> Result<NativeCongestion> {
         match self {
-            Self::Reno => Ok(NativeCongestion::QuinnNewReno),
-            Self::Bbr(profile) => bail!(
-                "the pinned Hysteria BBR profile {:?} is not ported (quinn's \
-                 experimental BBR is a different controller); set \
-                 finalmask.quicParams.congestion to \"reno\"",
-                profile
-            ),
-            Self::Brutal { .. } => bail!(
-                "Hysteria Brutal congestion control is not implemented; set \
-                 finalmask.quicParams.congestion to \"reno\""
-            ),
+            Self::Reno => Ok(NativeCongestion::Source(Self::Reno)),
+            Self::Brutal {
+                transmit_bytes_per_second: 0,
+                ..
+            } => bail!("Brutal transmit rate must be nonzero"),
+            source => Ok(NativeCongestion::Source(source)),
         }
+    }
+}
+
+impl NativeCongestion {
+    pub fn from_quic_params(quic: &crate::transport::finalmask::QuicParams) -> Result<Self> {
+        let mode = CongestionMode::from_name(&quic.congestion)?;
+        let profile = BbrProfile::from_name(&quic.bbr_profile)?;
+        ensure!(
+            mode != CongestionMode::ForceBrutal || quic.brutal_up_bps != 0,
+            "force-brutal requires up"
+        );
+        Ok(Self::Policy {
+            mode,
+            profile,
+            transmit_bytes_per_second: quic.brutal_up_bps,
+            disable_loss_compensation: quic.brutal_disable_loss_compensation,
+        })
+    }
+    pub fn resolve(self, peer_rx: u64) -> Result<Self> {
+        match self {
+            Self::Policy {
+                mode,
+                profile,
+                transmit_bytes_per_second,
+                disable_loss_compensation,
+            } => negotiate_congestion(
+                mode,
+                profile,
+                transmit_bytes_per_second,
+                peer_rx,
+                disable_loss_compensation,
+            )
+            .supported_native_controller(),
+            choice => Ok(choice),
+        }
+    }
+    /// Replace this connection's controller once, after accepted authentication.
+    /// Failed or repeated authentication never resets its pacing/recovery state.
+    pub fn apply_authenticated(self, connection: &quinn::Connection, peer_rx: u64) -> Result<()> {
+        use crate::transport::hysteria_congestion::quinn_bridge::{BbrFactory, BrutalFactory};
+        match self.resolve(peer_rx)? {
+            Self::QuinnNewReno | Self::Source(NegotiatedCongestion::Reno) => {}
+            Self::QuinnBbr => {}
+            Self::Source(NegotiatedCongestion::Bbr(profile)) => {
+                let profile = match profile {
+                    BbrProfile::Conservative => "conservative",
+                    BbrProfile::Standard => "standard",
+                    BbrProfile::Aggressive => "aggressive",
+                };
+                connection.set_congestion_controller_factory(
+                    BbrFactory::new(profile).map_err(anyhow::Error::msg)?,
+                );
+            }
+            Self::Source(NegotiatedCongestion::Brutal {
+                transmit_bytes_per_second,
+                disable_loss_compensation,
+            }) => connection.set_congestion_controller_factory(
+                BrutalFactory::new(transmit_bytes_per_second, disable_loss_compensation)
+                    .map_err(anyhow::Error::msg)?,
+            ),
+            Self::Policy { .. } => unreachable!("policy was resolved with actual peer RX"),
+        }
+        Ok(())
     }
 }
 
@@ -363,6 +431,7 @@ impl ClientOptions {
             "Hysteria idle timeout must be positive"
         );
         let mut config = quinn::TransportConfig::default();
+        config.initial_mtu(1280);
         config.stream_receive_window(quinn::VarInt::from_u64(
             self.windows.0.min(u32::MAX as u64),
         )?);
@@ -383,6 +452,10 @@ impl ClientOptions {
             NativeCongestion::QuinnNewReno => config.congestion_controller_factory(Arc::new(
                 quinn::congestion::NewRenoConfig::default(),
             )),
+            NativeCongestion::Policy { .. } | NativeCongestion::Source(_) => config
+                .congestion_controller_factory(
+                    crate::transport::hysteria_congestion::reno_bridge::RenoFactory::new(),
+                ),
             NativeCongestion::QuinnBbr => config
                 .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default())),
         };
@@ -462,7 +535,12 @@ impl AuthenticatedConnection {
         .context("Hysteria HTTP/3 authentication timed out")
         .and_then(|result| result);
         match response {
-            Ok(response) => client.peer = response,
+            Ok(response) => {
+                options
+                    .congestion
+                    .apply_authenticated(&client.connection, response.receive_bytes_per_second)?;
+                client.peer = response;
+            }
             Err(error) => {
                 client
                     .connection
@@ -477,6 +555,14 @@ impl AuthenticatedConnection {
 
     pub fn peer_capabilities(&self) -> AuthResponse {
         self.inner.peer
+    }
+    #[cfg(test)]
+    pub(super) async fn repeat_auth(&self, request: AuthRequest) -> Result<AuthResponse> {
+        let mut sender = self.inner.http_sender.clone();
+        let mut stream = sender.send_request(request.to_http_request()?).await?;
+        stream.finish().await?;
+        let response = stream.recv_response().await?;
+        AuthResponse::from_http_response(&response)
     }
     pub fn local_address(&self) -> io::Result<SocketAddr> {
         self.inner.endpoint.local_addr()
@@ -517,7 +603,15 @@ impl AuthenticatedConnection {
     /// Sends complete application datagrams. A zero packet ID is replaced with a
     /// random nonzero ID if fragmentation is needed. Session allocation and
     /// destination/source policy are the caller's responsibility.
-    pub fn send_udp(&self, mut message: UdpMessage) -> Result<usize> {
+    pub fn send_udp(&self, message: UdpMessage) -> Result<usize> {
+        self.send_udp_counted(message, &crate::features::stats::TrafficCounters::default())
+    }
+
+    pub(crate) fn send_udp_counted(
+        &self,
+        mut message: UdpMessage,
+        counters: &crate::features::stats::TrafficCounters,
+    ) -> Result<usize> {
         ensure!(self.inner.peer.udp_enabled, "Hysteria peer disabled UDP");
         let maximum = self
             .inner
@@ -530,9 +624,10 @@ impl AuthenticatedConnection {
         }
         let fragments = message.fragment(maximum)?;
         for fragment in &fragments {
-            self.inner
-                .connection
-                .send_datagram(Bytes::from(fragment.encode()?))?;
+            let wire = Bytes::from(fragment.encode()?);
+            let size = wire.len();
+            self.inner.connection.send_datagram(wire)?;
+            counters.add_uplink(size);
         }
         Ok(fragments.len())
     }
@@ -540,13 +635,18 @@ impl AuthenticatedConnection {
     /// Returns one wire fragment; use the bounded protocol UdpReassembler and
     /// a session table above this layer. Only one receive loop should own this.
     pub async fn receive_udp_fragment(&self) -> Result<UdpMessage> {
-        ensure!(self.inner.peer.udp_enabled, "Hysteria peer disabled UDP");
-        let datagram = self.inner.connection.read_datagram().await?;
-        ensure!(
-            datagram.len() <= MAX_DATAGRAM_FRAME_SIZE,
-            "oversized Hysteria datagram"
-        );
+        let datagram = self.receive_udp_wire().await?;
         Ok(UdpMessage::decode(&datagram)?)
+    }
+
+    pub(crate) async fn receive_udp_wire(&self) -> Result<Bytes> {
+        ensure!(self.inner.peer.udp_enabled, "Hysteria peer disabled UDP");
+        Ok(self.inner.connection.read_datagram().await?)
+    }
+
+    /// Whether QUIC has already terminated this cached session.
+    pub fn is_closed(&self) -> bool {
+        self.inner.connection.close_reason().is_some()
     }
 
     pub fn close(&self) {
@@ -742,16 +842,17 @@ mod tests {
                 disable_loss_compensation: false
             }
         );
-        assert!(
+        assert_eq!(
             NegotiatedCongestion::Bbr(profile)
                 .supported_native_controller()
-                .is_err()
+                .unwrap(),
+            NativeCongestion::Source(NegotiatedCongestion::Bbr(profile))
         );
         assert_eq!(
             NegotiatedCongestion::Reno
                 .supported_native_controller()
                 .unwrap(),
-            NativeCongestion::QuinnNewReno
+            NativeCongestion::Source(NegotiatedCongestion::Reno)
         );
     }
 

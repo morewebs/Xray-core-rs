@@ -39,7 +39,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use bytes::{Buf, Bytes, BytesMut};
 use h2::{RecvStream, SendStream, client::ResponseFuture, ext::Protocol as ConnectProtocol};
 use http::{
@@ -262,6 +262,22 @@ impl Settings {
         if settings.path.is_empty() {
             settings.path = DEFAULT_PATH.to_owned();
         }
+        // infra/conf.MasqueConfig.Build lowers these RFC 6570 expressions
+        // into the wildcard wire template before transport construction.
+        for (from, to) in [
+            ("{target}", "*"),
+            ("{ipproto}", "*"),
+            ("{?target,ipproto}", "?target=*&ipproto=*"),
+            ("{?ipproto,target}", "?ipproto=*&target=*"),
+            ("{&target,ipproto}", "&target=*&ipproto=*"),
+            ("{&ipproto,target}", "&ipproto=*&target=*"),
+        ] {
+            settings.path = settings.path.replace(from, to);
+        }
+        ensure!(
+            !settings.path.contains(['{', '}']),
+            "MASQUE path has an unsupported URI template expression"
+        );
         settings.validate()?;
         Ok(settings)
     }
@@ -282,6 +298,11 @@ impl Settings {
             bail!("MASQUE path template must contain a '*' target placeholder");
         }
         for (name, value) in &self.headers {
+            ensure!(
+                !name.eq_ignore_ascii_case("host")
+                    && !name.eq_ignore_ascii_case("capsule-protocol"),
+                "MASQUE headers cannot contain {name:?}"
+            );
             if name.is_empty()
                 || !name
                     .bytes()
@@ -1300,6 +1321,21 @@ mod tests {
     }
 
     #[test]
+    fn source_uri_template_expressions_normalize_before_validation() {
+        for (source, wire) in [
+            ("/ip/{target}/{ipproto}/", "/ip/*/*/"),
+            ("/ip/{target}{?target,ipproto}", "/ip/*?target=*&ipproto=*"),
+            ("/ip/{target}{?ipproto,target}", "/ip/*?ipproto=*&target=*"),
+            ("/ip/{target}{&target,ipproto}", "/ip/*&target=*&ipproto=*"),
+        ] {
+            assert_eq!(
+                Settings::from_value(&json!({"path":source})).unwrap().path,
+                wire
+            );
+        }
+    }
+
+    #[test]
     fn settings_rejection_matrix() {
         for settings in [
             json!("masque"),
@@ -1312,6 +1348,8 @@ mod tests {
             json!({"path": "/no-star"}),
             json!({"path": "/tpl/{}/*"}),
             json!({"headers": {"Bad Header": "v"}}),
+            json!({"headers": {"Host": "proxy.example"}}),
+            json!({"headers": {"Capsule-Protocol": "?1"}}),
             json!({"headers": {"x-a": "line\r\nbreak"}}),
             json!({"host": "a b"}),
         ] {

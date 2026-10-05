@@ -29,6 +29,9 @@ pub struct Account {
 }
 
 impl Account {
+    pub(crate) fn authentication_key(&self) -> [u8; 56] {
+        self.key
+    }
     /// Compile a password once, matching Go's `hexSha224` byte for byte.
     pub fn new(password: &str, email: impl Into<String>) -> Self {
         Self::with_level(password, email, 0)
@@ -71,18 +74,26 @@ pub async fn read_request<R: AsyncRead + Unpin>(
     reader: &mut R,
     accounts: &[Account],
 ) -> Result<Accepted> {
+    read_request_with_lookup(reader, |key| {
+        accounts
+            .iter()
+            .rev()
+            .find(|account| bool::from(account.key.ct_eq(&key)))
+            .cloned()
+    })
+    .await
+}
+
+pub(crate) async fn read_request_with_lookup<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut lookup: impl FnMut([u8; 56]) -> Option<Account>,
+) -> Result<Accepted> {
     let mut key = [0; 56];
     reader
         .read_exact(&mut key)
         .await
         .context("read Trojan password hash")?;
-    let mut authenticated = None;
-    for account in accounts {
-        if bool::from(account.key.ct_eq(&key)) {
-            authenticated = Some(account);
-        }
-    }
-    let account = authenticated.context("invalid Trojan user")?;
+    let account = lookup(key).context("invalid Trojan user")?;
     read_crlf(reader)
         .await
         .context("Trojan authentication CRLF")?;
@@ -120,6 +131,7 @@ pub async fn read_request<R: AsyncRead + Unpin>(
             user: account.email.clone(),
             level: account.level,
             initial_payload: Vec::new(),
+            attributes: Default::default(),
             reply: Reply::None,
         },
         udp,
@@ -131,11 +143,28 @@ pub async fn write_request<W: AsyncWrite + Unpin>(
     account: &Account,
     destination: &Destination,
 ) -> Result<()> {
+    write_command(writer, account, destination, TCP_COMMAND).await
+}
+
+pub async fn write_udp_request<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    account: &Account,
+    destination: &Destination,
+) -> Result<()> {
+    write_command(writer, account, destination, UDP_COMMAND).await
+}
+
+async fn write_command<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    account: &Account,
+    destination: &Destination,
+    command: u8,
+) -> Result<()> {
     // Fully validate the destination before sending any part of the header.
     let mut header = Vec::with_capacity(321);
     header.extend_from_slice(&account.key);
     header.extend_from_slice(&CRLF);
-    header.push(TCP_COMMAND);
+    header.push(command);
     destination.write_socks(&mut header).await?;
     header.extend_from_slice(&CRLF);
     writer

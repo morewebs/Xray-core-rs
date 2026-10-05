@@ -22,22 +22,26 @@
 //! | `tcpFastOpen` false/0/negative | applicable no-op | OS default for this build's sockets is TFO-off, matching the requested disable (Go quirk: explicit 0 skips like unset) |
 //! | `tproxy` | unsupported | compile error: IP_TRANSPARENT is Linux-only; socket2 `set_ip_transparent` is `all`-feature + Linux |
 //! | `acceptProxyProtocol` | applicable | runtime-level: `transport::proxy_protocol_runtime::accept_proxy_protocol` before the transport accept chain |
-//! | `domainStrategy` | applicable | dial-level: validated enum exposed for the dialer's DNS resolution (admission) |
+//! | `domainStrategy` | parsed; nondefault stream values unsupported | transport integration rejects unconnected dialer DNS strategies |
 //! | `dialerProxy` | unsupported | compile error: needs the tagged-dialer runtime (dial through another outbound handler) |
 //! | `tcpKeepAliveInterval` / `tcpKeepAliveIdle` | applicable | `apply_outbound` (Chrome 45s/45s defaults like Go's dialer), `apply_inbound` (default disabled like Go's listener), `apply_keepalive` per accepted connection |
 //! | `tcpCongestion` | unsupported | compile error: TCP_CONGESTION is Linux-only in Go; no socket2 setter |
 //! | `tcpWindowClamp` | unsupported | compile error: Linux-only in Go; no socket2 setter |
 //! | `tcpMaxSeg` | unsupported | compile error: Linux-only in Go; socket2's setter is `all`-feature gated |
-//! | `penetrate` | applicable | XHTTP dialer-level: download settings inherit the main sockopt (delegated to the XHTTP dialer) |
+//! | `penetrate` | parsed; enabled stream values unsupported | download socket-option inheritance is not connected |
 //! | `tcpUserTimeout` | unsupported | compile error: Linux-only in Go (Windows never applies it); socket2 `set_tcp_user_timeout` is `all`-feature gated |
 //! | `v6only` | applicable | `apply_inbound` on an IPv6 socket via socket2 `set_only_v6`, BEFORE bind (Go's Control hook runs pre-bind) |
 //! | `interface` | unsupported | compile error: needs SO_BINDTODEVICE (Linux) or IP_UNICAST_IF (Windows); socket2 exposes neither in defaults |
 //! | `tcpMptcp` | unsupported | compile error: Go uses net SetMultipathTCP; neither socket2 nor tokio exposes a toggle |
 //! | `customSockopt` | unsupported | compile error per system-matching entry: raw setsockopt needs libc; `unsafe` is forbidden |
 //! | `customSockopt` system mismatch | applicable skip | Go's filter: debug-log and skip entries whose `system` is not this OS |
-//! | `addressPortStrategy` | applicable | DNS-level: validated enum exposed for the resolver (SRV/TXT strategies) |
-//! | `happyEyeballs` | applicable | dial-level: validated config with Go defaults (interleave 1, maxConcurrentTry 4) for the racing dialer |
-//! | `trustedXForwardedFor` | applicable | hub-level: exposed for gRPC/HTTPUpgrade/XHTTP to derive the remote address |
+//! | `addressPortStrategy` | parsed; nondefault stream values unsupported | SRV/TXT dialer selection is not connected |
+//! | `happyEyeballs` | parsed; nondefault stream values unsupported | source defaults are retained; configurable racing is not connected |
+//! | `trustedXForwardedFor` | parsed; nonempty stream values unsupported | HTTP transport remote-address derivation is not connected |
+//!
+//! Stream-level admission in `config.rs` also checks the selected transport:
+//! socket application is connected for common TCP paths, while adapters with
+//! independent socket ownership reject options they cannot apply.
 //!
 //! Go applies socket options in the dialer/listener Control hook and only
 //! LOGS failures (`failed to apply socket options`); `apply_*` here returns
@@ -141,6 +145,8 @@ pub struct SockoptSettings {
     /// value silently becomes `Off` exactly like Go's default switch arm.
     pub tproxy: String,
     pub accept_proxy_protocol: bool,
+    #[serde(rename = "_receiveOriginalDestAddress")]
+    pub receive_original_dest_address: bool,
     /// Raw string; validated by `compile()` (Go validates in `Build`).
     pub domain_strategy: String,
     pub dialer_proxy: String,
@@ -202,6 +208,12 @@ impl SockoptSettings {
     /// configured option this build cannot honor with an error naming the
     /// option and the reason (MIGRATION.md: never silently downgrade).
     pub fn compile(&self) -> anyhow::Result<CompiledSockopt> {
+        if self.receive_original_dest_address {
+            return Err(unsupported(
+                "receiveOriginalDestAddress",
+                "native original-destination socket receive is not integrated",
+            ));
+        }
         let tfo = self.tcp_fast_open.unwrap_or(TfoSetting::Skip);
         let tproxy = TProxyMode::parse(&self.tproxy);
         let domain_strategy = DomainStrategy::parse(&self.domain_strategy)?;

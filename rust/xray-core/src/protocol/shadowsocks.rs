@@ -21,7 +21,7 @@ use aes_gcm::{
     Aes128Gcm, Aes256Gcm,
     aead::{AeadInPlace, KeyInit},
 };
-use chacha20poly1305::ChaCha20Poly1305;
+use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use hkdf::Hkdf;
 use md5::{Digest, Md5};
 use rand::{RngCore, rngs::OsRng};
@@ -40,13 +40,14 @@ pub enum CipherKind {
     Aes128Gcm,
     Aes256Gcm,
     ChaCha20Poly1305,
+    XChaCha20Poly1305,
 }
 
 impl CipherKind {
     pub const fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm => 16,
-            Self::Aes256Gcm | Self::ChaCha20Poly1305 => 32,
+            Self::Aes256Gcm | Self::ChaCha20Poly1305 | Self::XChaCha20Poly1305 => 32,
         }
     }
 
@@ -54,11 +55,20 @@ impl CipherKind {
         self.key_len()
     }
 
+    pub const fn nonce_len(self) -> usize {
+        if matches!(self, Self::XChaCha20Poly1305) {
+            24
+        } else {
+            12
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Aes128Gcm => "aes-128-gcm",
             Self::Aes256Gcm => "aes-256-gcm",
             Self::ChaCha20Poly1305 => "chacha20-ietf-poly1305",
+            Self::XChaCha20Poly1305 => "xchacha20-ietf-poly1305",
         }
     }
 }
@@ -74,6 +84,9 @@ impl FromStr for CipherKind {
             | "chacha20-ietf-poly1305"
             | "chacha20_poly1305"
             | "aead_chacha20_poly1305" => Ok(Self::ChaCha20Poly1305),
+            "xchacha20-poly1305" | "xchacha20-ietf-poly1305" | "aead_xchacha20_poly1305" => {
+                Ok(Self::XChaCha20Poly1305)
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unsupported legacy Shadowsocks AEAD TCP method",
@@ -132,21 +145,26 @@ fn check_key(kind: CipherKind, key: &[u8]) -> io::Result<()> {
     }
 }
 
-#[derive(Default)]
 struct NonceSequence {
-    bytes: [u8; NONCE_LEN],
+    bytes: Vec<u8>,
     exhausted: bool,
 }
 
 impl NonceSequence {
-    fn next(&mut self) -> io::Result<[u8; NONCE_LEN]> {
+    fn new(length: usize) -> Self {
+        Self {
+            bytes: vec![0; length],
+            exhausted: false,
+        }
+    }
+    fn next(&mut self) -> io::Result<Vec<u8>> {
         if self.exhausted {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Shadowsocks nonce counter exhausted",
             ));
         }
-        let current = self.bytes;
+        let current = self.bytes.clone();
         for byte in &mut self.bytes {
             *byte = byte.wrapping_add(1);
             if *byte != 0 {
@@ -159,11 +177,17 @@ impl NonceSequence {
         Ok(current)
     }
 }
+impl Default for NonceSequence {
+    fn default() -> Self {
+        Self::new(NONCE_LEN)
+    }
+}
 
 enum Cipher {
     Aes128(Box<Aes128Gcm>),
     Aes256(Box<Aes256Gcm>),
     ChaCha(Box<ChaCha20Poly1305>),
+    XChaCha(Box<XChaCha20Poly1305>),
 }
 
 struct SessionCipher {
@@ -186,10 +210,13 @@ impl SessionCipher {
             CipherKind::ChaCha20Poly1305 => Cipher::ChaCha(Box::new(
                 ChaCha20Poly1305::new_from_slice(&subkey).map_err(invalid_key)?,
             )),
+            CipherKind::XChaCha20Poly1305 => Cipher::XChaCha(Box::new(
+                XChaCha20Poly1305::new_from_slice(&subkey).map_err(invalid_key)?,
+            )),
         };
         Ok(Self {
             cipher,
-            nonce: NonceSequence::default(),
+            nonce: NonceSequence::new(kind.nonce_len()),
         })
     }
 
@@ -205,6 +232,11 @@ impl SessionCipher {
             }
             Cipher::ChaCha(cipher) => cipher.encrypt_in_place(
                 chacha20poly1305::Nonce::from_slice(&nonce),
+                b"",
+                &mut buffer,
+            ),
+            Cipher::XChaCha(cipher) => cipher.encrypt_in_place(
+                chacha20poly1305::XNonce::from_slice(&nonce),
                 b"",
                 &mut buffer,
             ),
@@ -228,6 +260,9 @@ impl SessionCipher {
             Cipher::ChaCha(cipher) => {
                 cipher.decrypt_in_place(chacha20poly1305::Nonce::from_slice(&nonce), b"", buffer)
             }
+            Cipher::XChaCha(cipher) => {
+                cipher.decrypt_in_place(chacha20poly1305::XNonce::from_slice(&nonce), b"", buffer)
+            }
         };
         result.map_err(|_| {
             buffer.zeroize();
@@ -249,6 +284,21 @@ impl SessionCipher {
         record.extend_from_slice(&self.seal(payload)?);
         Ok(record)
     }
+}
+
+/// Authenticate a user's first length record without admitting a salt or
+/// changing the selected stream's nonce sequence.
+pub(super) fn authenticates_prefix(kind: CipherKind, key: &[u8], prefix: &[u8]) -> bool {
+    let salt_len = kind.salt_len();
+    if prefix.len() < salt_len + LENGTH_RECORD_LEN {
+        return false;
+    }
+    SessionCipher::new(kind, key, &prefix[..salt_len])
+        .and_then(|mut cipher| {
+            let mut length = prefix[salt_len..salt_len + LENGTH_RECORD_LEN].to_vec();
+            cipher.open(&mut length)
+        })
+        .is_ok()
 }
 
 #[derive(Clone, Copy)]
@@ -791,7 +841,7 @@ mod tests {
         expected[0] = 0;
         expected[1] = 1;
         assert_eq!(nonce.next().unwrap(), expected);
-        nonce.bytes = [255; NONCE_LEN];
+        nonce.bytes.fill(255);
         assert_eq!(nonce.next().unwrap(), [255; NONCE_LEN]);
         assert!(nonce.next().is_err());
         assert!(nonce.next().is_err());
@@ -815,8 +865,43 @@ mod tests {
             CipherKind::ChaCha20Poly1305
         );
         assert!("2022-blake3-aes-128-gcm".parse::<CipherKind>().is_err());
-        assert!("xchacha20-poly1305".parse::<CipherKind>().is_err());
+        assert_eq!(
+            "xchacha20-ietf-poly1305".parse::<CipherKind>().unwrap(),
+            CipherKind::XChaCha20Poly1305
+        );
         assert!("none".parse::<CipherKind>().is_err());
+    }
+
+    #[tokio::test]
+    async fn xchacha_uses_full_nonce_and_authenticates_records() {
+        let kind = CipherKind::XChaCha20Poly1305;
+        let key = password_to_key(kind, b"xchacha-test-password");
+        let salt = [31; 32];
+        let mut writer = AeadWriter::with_salt(Vec::new(), kind, &key, &salt).unwrap();
+        writer.write_all(b"first record").await.unwrap();
+        writer.flush().await.unwrap();
+        writer.write_all(b"second record").await.unwrap();
+        writer.shutdown().await.unwrap();
+        let wire = writer.into_inner();
+        let mut reader = AeadReader::from_key(wire.as_slice(), kind, &key).unwrap();
+        let mut plaintext = Vec::new();
+        reader.read_to_end(&mut plaintext).await.unwrap();
+        assert_eq!(plaintext, b"first recordsecond record");
+        for index in salt.len()..salt.len() + LENGTH_RECORD_LEN + 12 + TAG_LEN {
+            let mut bad = wire.clone();
+            bad[index] ^= 1;
+            let mut reader = AeadReader::from_key(bad.as_slice(), kind, &key).unwrap();
+            let mut plaintext = Vec::new();
+            assert!(reader.read_to_end(&mut plaintext).await.is_err());
+            assert!(plaintext.is_empty());
+        }
+        let mut nonce = NonceSequence::new(24);
+        assert_eq!(nonce.next().unwrap(), [0; 24]);
+        nonce.bytes[..12].fill(255);
+        nonce.next().unwrap();
+        let next = nonce.next().unwrap();
+        assert_eq!(&next[..12], &[0; 12]);
+        assert_eq!(next[12], 1);
     }
 
     #[tokio::test]

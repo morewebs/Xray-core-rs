@@ -4,6 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use super::{Dispatcher, admission, establish};
+use crate::router::OutboundRegistry;
 use crate::{
     address::Destination,
     config::{Outbound, observatory::CompiledObservatory},
@@ -23,21 +24,20 @@ impl RoutedProbeDialer for ObservatoryDialer {
     ) -> Result<BoxStream> {
         let dispatcher = &self.0;
         let index = dispatcher
-            .outbound_tags
-            .iter()
-            .position(|tag| tag == outbound_tag)
-            .context("unknown observatory outbound")?;
-        let outbound = dispatcher
             .outbounds
-            .get(index)
+            .lookup(outbound_tag)
+            .context("unknown observatory outbound")?;
+        let entry = dispatcher
+            .outbound_snapshot(index)
             .context("observatory outbound unavailable")?;
+        let outbound = entry
+            .protocol
+            .as_ref()
+            .context("observatory selected a portal")?;
         if matches!(outbound, Outbound::Api | Outbound::Blackhole { .. }) {
             bail!("selected outbound cannot carry observatory TCP probes");
         }
-        let transport = dispatcher
-            .transports
-            .get(index)
-            .context("observatory outbound transport unavailable")?;
+        let transport = &entry.transport;
         let resolved =
             match admission::admit(outbound, "observatory", target, dispatcher.dns.as_ref()).await?
             {
@@ -61,6 +61,7 @@ impl RoutedProbeDialer for ObservatoryDialer {
             target,
             resolved.as_deref(),
             counters,
+            &entry.spec,
         )
         .await?;
         Ok(stream)
@@ -71,9 +72,9 @@ pub(super) fn new(
     compiled: CompiledObservatory,
     dispatcher: Arc<Dispatcher>,
 ) -> Result<Arc<ObservatoryRuntime>> {
-    ObservatoryRuntime::new(
+    ObservatoryRuntime::new_with_registry(
         compiled,
-        dispatcher.outbound_tags.clone(),
+        dispatcher.outbounds.clone(),
         Arc::new(ObservatoryDialer(dispatcher)),
     )
     .map(Arc::new)

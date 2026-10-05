@@ -20,104 +20,75 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
+use tokio::{net::UdpSocket, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::Dispatcher;
-use crate::{
-    address::Destination,
-    protocol::{
-        shadowsocks_session,
-        shadowsocks_udp::{LegacyCipher, LegacyUdp},
-    },
-};
+use crate::{address::Destination, protocol::shadowsocks_session};
 
-/// One client peer's relay socket toward the admitted endpoints, with a
-/// bounded pump that returns remote replies to the listener loop.
+/// One authenticated source session owns one routed link. The inbound keeps
+/// its five-minute lifetime while the link's source dispatcher timer expires after 60s.
 struct Peer {
-    relay: Arc<UdpSocket>,
+    association: super::udp_affinity::Association,
     stop: CancellationToken,
+    last_seen: Instant,
 }
 
-/// A remote reply: which peer's relay received it and the payload.
 struct PeerReply {
     client: SocketAddr,
-    from: SocketAddr,
-    payload: Vec<u8>,
-}
-
-fn relay_bind(peer: SocketAddr) -> Arc<UdpSocket> {
-    let bind = if peer.is_ipv4() {
-        SocketAddr::from(([0, 0, 0, 0], 0))
-    } else {
-        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 0))
-    };
-    let socket = std::net::UdpSocket::bind(bind).expect("bind a peer relay socket");
-    socket
-        .set_nonblocking(true)
-        .expect("non-blocking relay socket");
-    Arc::new(UdpSocket::from_std(socket).expect("register relay socket"))
-}
-
-/// The shared dispatch half: route one datagram, returning the admitted
-/// endpoint or `None` for a drop or dispatch error.
-async fn route(
-    dispatcher: &Dispatcher,
-    inbound_tag: &Arc<str>,
-    user: &Arc<str>,
-    destination: &Destination,
-    source: SocketAddr,
-) -> Option<SocketAddr> {
-    let udp = dispatcher.udp.as_ref()?;
-    let action = udp
-        .dispatch(super::udp::DispatchContext {
-            destination: destination.clone(),
-            source,
-            inbound_tag: Arc::clone(inbound_tag),
-            user: Arc::clone(user),
-            network: "udp",
-        })
-        .await
-        .ok()?;
-    match action {
-        super::udp::DispatchAction::Direct(target) => Some(target),
-        super::udp::DispatchAction::TrackedDirect { target, .. } => Some(target),
-        super::udp::DispatchAction::Drop | super::udp::DispatchAction::Xudp { .. } => None,
-    }
+    reply: super::udp_affinity::Reply,
 }
 
 impl Peer {
-    fn new(client: SocketAddr, replies: mpsc::Sender<PeerReply>) -> Self {
-        let relay = relay_bind(client);
-        let stop = CancellationToken::new();
-        let pump_socket = Arc::clone(&relay);
-        let pump_replies = replies.clone();
-        let pump_stop = stop.clone();
-        let pump_client = client;
-        tokio::spawn(async move {
-            let mut buffer = vec![0u8; 65_535];
-            loop {
-                let received = tokio::select! {
-                    biased;
-                    _ = pump_stop.cancelled() => return,
-                    received = timeout(Duration::from_secs(300), pump_socket.recv_from(&mut buffer)) => received,
-                };
-                match received {
-                    Ok(Ok((size, from))) => {
-                        let reply = PeerReply {
-                            client: pump_client,
-                            from,
-                            payload: buffer[..size].to_vec(),
-                        };
-                        if pump_replies.send(reply).await.is_err() {
-                            return;
-                        }
-                    }
-                    _ => return,
-                }
-            }
+    fn new(
+        dispatcher: &Dispatcher,
+        client: SocketAddr,
+        replies: mpsc::Sender<PeerReply>,
+        parent: &CancellationToken,
+    ) -> Result<Self> {
+        let stop = parent.child_token();
+        let reply: super::udp_affinity::ReplyHandler = Arc::new(move |reply| {
+            let replies = replies.clone();
+            Box::pin(async move {
+                let _ = replies.send(PeerReply { client, reply }).await;
+            })
         });
-        Self { relay, stop }
+        let limits = super::udp::Limits::default();
+        let association = super::udp_affinity::Association::new(
+            dispatcher
+                .udp
+                .as_ref()
+                .context("UDP dispatcher unavailable")?
+                .clone(),
+            dispatcher.xudp_identity.cone,
+            &stop,
+            reply,
+            limits.peer_idle_timeout,
+            limits.operation_timeout,
+        );
+        Ok(Self {
+            association,
+            stop,
+            last_seen: Instant::now(),
+        })
+    }
+
+    async fn send(
+        &mut self,
+        context: super::udp::DispatchContext,
+        payload: &[u8],
+        protocol: &'static str,
+    ) {
+        self.last_seen = Instant::now();
+        let target =
+            crate::mux::Target::from_destination(crate::mux::Network::Udp, &context.destination);
+        if let Err(error) = self
+            .association
+            .send(context, &target, payload, protocol)
+            .await
+        {
+            tracing::debug!(%error, "plain UDP association packet dropped");
+        }
     }
 }
 
@@ -130,29 +101,27 @@ impl Drop for Peer {
 /// One legacy Shadowsocks UDP listener bound beside its TCP listener.
 pub(super) struct LegacyShadowsocksUdp {
     socket: Arc<UdpSocket>,
-    codec: LegacyUdp,
-    user: Arc<str>,
+    users: Arc<shadowsocks_session::UserValidator>,
 }
 
 impl LegacyShadowsocksUdp {
+    pub(super) fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
     /// Bind the UDP socket and build the account codec (the derived AEAD key
     /// with its bounded salt replay cache).
     pub(super) fn bind(
         address: SocketAddr,
-        account: &shadowsocks_session::Account,
+        users: Arc<shadowsocks_session::UserValidator>,
     ) -> Result<Self> {
         let socket = std::net::UdpSocket::bind(address)
             .with_context(|| format!("bind legacy Shadowsocks UDP listener on {address}"))?;
         socket
             .set_nonblocking(true)
             .context("set legacy Shadowsocks UDP listener non-blocking")?;
-        let (kind, key) = account.aead_material();
-        let cipher = LegacyCipher::from_key(kind, &key)
-            .map_err(|error| anyhow::anyhow!("legacy Shadowsocks UDP cipher: {error}"))?;
         Ok(Self {
             socket: Arc::new(UdpSocket::from_std(socket)?),
-            codec: LegacyUdp::new(cipher),
-            user: Arc::from(account.email.as_str()),
+            users,
         })
     }
 
@@ -162,14 +131,14 @@ impl LegacyShadowsocksUdp {
         inbound_tag: Arc<str>,
         cancel: CancellationToken,
     ) -> Result<()> {
-        let Self {
-            socket,
-            mut codec,
-            user,
-        } = self;
+        let Self { socket, users } = self;
         let mut buffer = vec![0u8; 65_535];
         let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
+        // Go pins inbound.User on the first valid datagram of a source session.
+        // Subsequent packets and replies retain it across API removal.
+        let mut authenticated: HashMap<SocketAddr, shadowsocks_session::Account> = HashMap::new();
         let (replies_tx, mut replies_rx) = mpsc::channel::<PeerReply>(64);
+        let mut expiry = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 biased;
@@ -177,14 +146,20 @@ impl LegacyShadowsocksUdp {
                     peers.clear();
                     return Ok(());
                 }
+                _ = expiry.tick() => {
+                    peers.retain(|_, peer| !peer.stop.is_cancelled() && peer.last_seen.elapsed() < Duration::from_secs(300));
+                    authenticated.retain(|source, _| peers.contains_key(source));
+                }
                 reply = replies_rx.recv() => {
                     // Seal the remote reply and return it to its client.
                     let Some(reply) = reply else { continue };
-                    match codec.encode(
-                        &Destination::from(reply.from),
-                        &reply.payload,
-                        Instant::now(),
-                        &mut rand::rngs::OsRng,
+                    if !reply.reply.is_current() { continue; }
+                    let Some(peer)=peers.get_mut(&reply.client) else { continue };
+                    peer.last_seen=Instant::now();
+                    let Some(account)=authenticated.get(&reply.client) else { continue };
+                    match account.encode_udp(
+                        &reply.reply.target.destination(),
+                        &reply.reply.payload,
                     ) {
                         Ok(sealed) => {
                             let _ = socket.send_to(&sealed, reply.client).await;
@@ -197,35 +172,45 @@ impl LegacyShadowsocksUdp {
                 received = socket.recv_from(&mut buffer) => {
                     let (size, source) = received.context("legacy Shadowsocks UDP receive failed")?;
                     let wire = buffer[..size].to_vec();
-                    let datagram = match codec.decode(&wire, Instant::now()) {
-                        Ok(datagram) => datagram,
-                        Err(error) => {
+                    let selected=if let Some(account)=authenticated.get(&source) {
+                        account.decode_udp(&wire).ok().map(|datagram|(account.clone(),datagram))
+                    } else {
+                        users.accounts().into_iter().find_map(|account|account.decode_udp(&wire).ok().map(|datagram|(account,datagram)))
+                    };
+                    let (account,datagram) = match selected {
+                        Some(selected) => selected,
+                        None => {
                             // Unauthenticated or malformed packets are dropped
                             // without touching any session state.
-                            tracing::debug!(%source, %error, "legacy Shadowsocks UDP packet dropped");
+                            tracing::debug!(%source, "legacy Shadowsocks UDP packet dropped");
                             continue;
                         }
                     };
+                    if !authenticated.contains_key(&source) && authenticated.len()>=super::udp::Limits::default().max_peers { continue; }
+                    let user:Arc<str>=Arc::from(account.email.as_str());
+                    let metadata=super::udp::SessionMetadata::proxy("shadowsocks",account.level,Some(socket.local_addr()?));
+                    authenticated.entry(source).or_insert(account);
                     if datagram.payload.is_empty() {
                         // The explicit association close.
                         peers.remove(&source);
+                        authenticated.remove(&source);
                         continue;
                     }
-                    let Some(target) = route(
-                        &dispatcher,
-                        &inbound_tag,
-                        &user,
-                        &datagram.destination,
-                        source,
-                    )
-                    .await
-                    else {
-                        continue;
-                    };
-                    let peer = peers
-                        .entry(source)
-                        .or_insert_with(|| Peer::new(source, replies_tx.clone()));
-                    let _ = peer.relay.send_to(&datagram.payload, target).await;
+                    if !peers.contains_key(&source) {
+                        peers.insert(source, Peer::new(&dispatcher, source, replies_tx.clone(), &cancel)?);
+                    }
+                    let peer = peers.get_mut(&source).expect("source association inserted");
+                    peer.send(
+                        super::udp::DispatchContext { session: Some(metadata),
+                            destination: datagram.destination,
+                            source,
+                            inbound_tag: Arc::clone(&inbound_tag),
+                            user,
+                            network: "udp",
+                        },
+                        &datagram.payload,
+                        "shadowsocks",
+                    ).await;
                 }
             }
         }
@@ -237,6 +222,7 @@ impl LegacyShadowsocksUdp {
 pub(super) async fn serve_dokodemo_udp(
     address: SocketAddr,
     destination: Destination,
+    level: u32,
     dispatcher: Arc<Dispatcher>,
     inbound_tag: Arc<str>,
     cancel: CancellationToken,
@@ -250,6 +236,7 @@ pub(super) async fn serve_dokodemo_udp(
     let mut buffer = vec![0u8; 65_535];
     let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
     let (replies_tx, mut replies_rx) = mpsc::channel::<PeerReply>(64);
+    let mut expiry = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
             biased;
@@ -257,29 +244,36 @@ pub(super) async fn serve_dokodemo_udp(
                 peers.clear();
                 return Ok(());
             }
+            _ = expiry.tick() => {
+                peers.retain(|_, peer| !peer.stop.is_cancelled() && peer.last_seen.elapsed() < Duration::from_secs(300));
+            }
             reply = replies_rx.recv() => {
                 // A reply from an admitted endpoint returns to its peer.
                 let Some(reply) = reply else { continue };
-                let _ = socket.send_to(&reply.payload, reply.client).await;
+                if !reply.reply.is_current() { continue; }
+                let Some(peer)=peers.get_mut(&reply.client) else { continue };
+                peer.last_seen=Instant::now();
+                let _ = socket.send_to(&reply.reply.payload, reply.client).await;
             }
             received = socket.recv_from(&mut buffer) => {
                 let (size, source) = received.context("dokodemo UDP receive failed")?;
                 let payload = buffer[..size].to_vec();
-                let Some(target) = route(
-                    &dispatcher,
-                    &inbound_tag,
-                    &user,
-                    &destination,
-                    source,
-                )
-                .await
-                else {
-                    continue;
-                };
-                let peer = peers
-                    .entry(source)
-                    .or_insert_with(|| Peer::new(source, replies_tx.clone()));
-                let _ = peer.relay.send_to(&payload, target).await;
+                if !peers.contains_key(&source) && peers.len() >= super::udp::Limits::default().max_peers { continue; }
+                if !peers.contains_key(&source) {
+                    peers.insert(source, Peer::new(&dispatcher, source, replies_tx.clone(), &cancel)?);
+                }
+                let peer = peers.get_mut(&source).expect("source association inserted");
+                peer.send(
+                    super::udp::DispatchContext { session: Some(super::udp::SessionMetadata::proxy("dokodemo-door",level,Some(socket.local_addr()?))),
+                        destination: destination.clone(),
+                        source,
+                        inbound_tag: Arc::clone(&inbound_tag),
+                        user: Arc::clone(&user),
+                        network: "udp",
+                    },
+                    &payload,
+                    "dokodemo-door",
+                ).await;
             }
         }
     }

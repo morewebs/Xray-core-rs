@@ -4,11 +4,13 @@
 //! without writing a response; the encrypted response is queued until the first
 //! write, flush, or shutdown after the runtime has connected the destination.
 //! Outbound response authentication is lazy, so writes never wait for a response.
-//! UDP and Mux need packet/session dispatch and are explicitly rejected here.
+//! Command-specific constructors wrap this authenticated transport for streams,
+//! fixed-target UDP packets, and Mux carriers.
 //! The codec permits at most 65,536 frames per direction, including the EOF
 //! frame, rather than reusing a nonce after the wire counter wraps.
 
 use std::{
+    future::poll_fn,
     io,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -33,6 +35,11 @@ use crate::{
 /// Share one replay authenticator across every connection on the inbound.
 pub type SharedAuthenticator = Arc<Mutex<ServerAuthenticator>>;
 
+pub enum AcceptedSession {
+    Stream(BoxStream, Request),
+    Datagram(Box<DatagramStream>, Request),
+}
+
 // Fixed fields38 + port2 + family1 + domain length1 + domain255 + padding15 + FNV4.
 const MAX_REQUEST_PLAINTEXT: usize = 316;
 const MAX_REQUEST_WIRE: usize =
@@ -52,9 +59,27 @@ fn unix_time() -> Result<i64> {
 /// Cancelling this owning future drops the connection, not a partially consumed
 /// stream returned to the caller. No authenticator lock is held across an await.
 pub async fn accept(
-    mut stream: BoxStream,
+    stream: BoxStream,
     authenticator: &SharedAuthenticator,
 ) -> Result<(BoxStream, Request)> {
+    match accept_session(stream, authenticator).await? {
+        AcceptedSession::Stream(stream, request) => {
+            ensure!(
+                request.destination.port != 0,
+                "VMess legacy stream adapter supports TCP only"
+            );
+            Ok((stream, request))
+        }
+        AcceptedSession::Datagram(_, _) => anyhow::bail!(
+            "VMess legacy stream adapter supports TCP only; use packet dispatch for UDP"
+        ),
+    }
+}
+
+pub async fn accept_session(
+    mut stream: BoxStream,
+    authenticator: &SharedAuthenticator,
+) -> Result<AcceptedSession> {
     let mut wire = vec![0; crypto::REQUEST_HEADER_PREFIX_LEN];
     stream
         .read_exact(&mut wire)
@@ -75,46 +100,51 @@ pub async fn accept(
         .read_exact(&mut wire[crypto::REQUEST_HEADER_PREFIX_LEN..])
         .await
         .context("read VMess request payload")?;
-    let (authenticated, user) = {
+    let (authenticated, user, level) = {
         let mut auth = authenticator
             .lock()
             .map_err(|_| anyhow::anyhow!("VMess authenticator mutex poisoned"))?;
         let request = auth.open_request(&wire, unix_time()?)?;
-        let user = auth
+        let account = auth
             .account(request.account_index)
-            .context("VMess authenticated account disappeared")?
-            .email()
-            .to_owned();
-        (request, user)
+            .context("VMess authenticated account disappeared")?;
+        let user = account.email().to_owned();
+        let level = account.level();
+        (request, user, level)
     };
     ensure!(
         authenticated.consumed == wire.len(),
         "VMess request envelope length mismatch"
     );
+    let destination = match authenticated.header.command {
+        Command::Mux => Destination {
+            address: crate::address::Address::Domain(crate::mux::MUX_DOMAIN.to_owned()),
+            port: 0,
+        },
+        _ => authenticated
+            .header
+            .destination
+            .clone()
+            .context("VMess request has no destination")?,
+    };
     ensure!(
-        authenticated.header.command == Command::Tcp,
-        "VMess stream adapter supports TCP only; UDP datagrams and Mux require separate dispatch"
-    );
-    let destination = authenticated
-        .header
-        .destination
-        .clone()
-        .context("VMess TCP request has no destination")?;
-    ensure!(
-        destination.port != 0,
+        destination.port != 0 || authenticated.header.command == Command::Mux,
         "VMess destination port must be nonzero"
     );
     let session = VmessStream::server(stream, &authenticated.header)?;
-    Ok((
-        Box::new(session),
-        Request {
-            level: 0,
-            destination,
-            user,
-            initial_payload: Vec::new(),
-            reply: Reply::None,
-        },
-    ))
+    let request = Request {
+        level,
+        destination,
+        user,
+        initial_payload: Vec::new(),
+        attributes: Default::default(),
+        reply: Reply::None,
+    };
+    Ok(if authenticated.header.command == Command::Udp {
+        AcceptedSession::Datagram(Box::new(DatagramStream(session)), request)
+    } else {
+        AcceptedSession::Stream(Box::new(session), request)
+    })
 }
 
 /// Send a fresh AEAD TCP request, returning before the response arrives.
@@ -137,13 +167,78 @@ pub async fn connect(
 
 /// As `connect`, with explicit supported cipher and framing options.
 pub async fn connect_with_options(
-    mut stream: BoxStream,
+    stream: BoxStream,
     account: &Account,
     target: &Destination,
     security: Security,
     options: u8,
 ) -> Result<BoxStream> {
-    ensure!(target.port != 0, "VMess destination port must be nonzero");
+    Ok(Box::new(
+        connect_command(
+            stream,
+            account,
+            Some(target),
+            security,
+            options,
+            Command::Tcp,
+        )
+        .await?,
+    ))
+}
+
+pub async fn connect_datagram(
+    stream: BoxStream,
+    account: &Account,
+    target: &Destination,
+    security: Security,
+) -> Result<DatagramStream> {
+    Ok(DatagramStream(
+        connect_command(
+            stream,
+            account,
+            Some(target),
+            security,
+            encoding::OPTION_CHUNK_STREAM
+                | encoding::OPTION_CHUNK_MASKING
+                | encoding::OPTION_GLOBAL_PADDING,
+            Command::Udp,
+        )
+        .await?,
+    ))
+}
+
+pub async fn connect_mux(
+    stream: BoxStream,
+    account: &Account,
+    security: Security,
+) -> Result<BoxStream> {
+    Ok(Box::new(
+        connect_command(
+            stream,
+            account,
+            None,
+            security,
+            encoding::OPTION_CHUNK_STREAM
+                | encoding::OPTION_CHUNK_MASKING
+                | encoding::OPTION_GLOBAL_PADDING,
+            Command::Mux,
+        )
+        .await?,
+    ))
+}
+
+async fn connect_command(
+    mut stream: BoxStream,
+    account: &Account,
+    target: Option<&Destination>,
+    security: Security,
+    options: u8,
+    command: Command,
+) -> Result<VmessStream> {
+    ensure!(
+        target.is_none_or(|target| target.port != 0),
+        "VMess destination port must be nonzero"
+    );
     let mut random = [0; 49];
     rand::rngs::OsRng
         .try_fill_bytes(&mut random)
@@ -154,8 +249,8 @@ pub async fn connect_with_options(
         response_auth: random[32],
         options,
         security,
-        command: Command::Tcp,
-        destination: Some(target.clone()),
+        command,
+        destination: target.cloned(),
         padding: random[34..34 + usize::from(random[33] & 15)].to_vec(),
     };
     // Validate both local construction and the receiving address rules before I/O.
@@ -166,7 +261,37 @@ pub async fn connect_with_options(
         .await
         .context("write VMess request header")?;
     stream.flush().await.context("flush VMess request header")?;
-    Ok(Box::new(VmessStream::client(stream, &header)?))
+    VmessStream::client(stream, &header)
+}
+
+/// Packet reads preserve each authenticated body frame and retain partial wire
+/// state across cancellation. Packet writes preserve Go's actual-padding and
+/// oversized-packet drop behavior. Stream writes chunk conservatively.
+pub struct DatagramStream(VmessStream);
+
+impl DatagramStream {
+    pub async fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        poll_fn(|cx| self.0.poll_frame(cx)).await
+    }
+
+    pub async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        let frame = self
+            .0
+            .encoder
+            .encode_packet(packet)
+            .map_err(|error| self.0.invalid(error))?;
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        self.0.flush().await?;
+        self.0.write_wire = frame;
+        self.0.output_started = true;
+        self.0.flush().await
+    }
+
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.0.shutdown().await
+    }
 }
 
 struct ResponseState {
@@ -351,16 +476,9 @@ impl VmessStream {
     }
 }
 
-impl AsyncRead for VmessStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if output.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
+impl VmessStream {
+    fn poll_frame(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<Vec<u8>>>> {
+        let this = self;
         if let Some(error) = this.stored_error() {
             return Poll::Ready(Err(error));
         }
@@ -375,20 +493,8 @@ impl AsyncRead for VmessStream {
             return Poll::Ready(Err(error));
         }
         for _ in 0..32 {
-            if this.plain_offset < this.read_plain.len() {
-                let count = output
-                    .remaining()
-                    .min(this.read_plain.len() - this.plain_offset);
-                output.put_slice(&this.read_plain[this.plain_offset..this.plain_offset + count]);
-                this.plain_offset += count;
-                if this.plain_offset == this.read_plain.len() {
-                    this.read_plain.clear();
-                    this.plain_offset = 0;
-                }
-                return Poll::Ready(Ok(()));
-            }
             if this.read_eof {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(None));
             }
             let header_needed = match this.response_progress() {
                 Ok(value) => value,
@@ -398,13 +504,12 @@ impl AsyncRead for VmessStream {
                 match this.decoder.decode_frame(&this.read_wire) {
                     Ok(Some((BodyFrame::Data(plaintext), consumed))) => {
                         this.read_wire.drain(..consumed);
-                        this.read_plain = plaintext;
-                        continue;
+                        return Poll::Ready(Ok(Some(plaintext)));
                     }
                     Ok(Some((BodyFrame::End, consumed))) => {
                         this.read_wire.drain(..consumed);
                         this.read_eof = true;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(None));
                     }
                     Ok(None) => (),
                     Err(error) => return Poll::Ready(Err(this.invalid(error))),
@@ -429,7 +534,7 @@ impl AsyncRead for VmessStream {
                         && !this.require_termination
                     {
                         this.read_eof = true;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(None));
                     }
                     return Poll::Ready(Err(this.fail(io::Error::new(io::ErrorKind::UnexpectedEof, "VMess transport closed before a complete authenticated frame or termination"))));
                 }
@@ -438,6 +543,43 @@ impl AsyncRead for VmessStream {
         }
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+impl AsyncRead for VmessStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(error) = this.stored_error() {
+            return Poll::Ready(Err(error));
+        }
+        if this.plain_offset == this.read_plain.len() {
+            match this.poll_frame(cx) {
+                Poll::Ready(Ok(Some(packet))) => {
+                    this.read_plain = packet;
+                    this.plain_offset = 0;
+                }
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let count = output
+            .remaining()
+            .min(this.read_plain.len() - this.plain_offset);
+        output.put_slice(&this.read_plain[this.plain_offset..this.plain_offset + count]);
+        this.plain_offset += count;
+        if this.plain_offset == this.read_plain.len() {
+            this.read_plain.clear();
+            this.plain_offset = 0;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -540,6 +682,78 @@ mod tests {
         Arc::new(Mutex::new(
             ServerAuthenticator::new(vec![account()], 64).unwrap(),
         ))
+    }
+
+    #[tokio::test]
+    async fn datagram_sessions_preserve_frames_skip_empty_and_accept8111_packets() {
+        for security in [Security::Aes128Gcm, Security::Chacha20Poly1305] {
+            let (client, server) = duplex(256);
+            let worker = tokio::spawn(async move {
+                let AcceptedSession::Datagram(mut packets, request) =
+                    accept_session(Box::new(OneByte::new(server)), &shared_auth())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("UDP must authenticate into a packet session")
+                };
+                assert_eq!(request.destination.port, 53);
+                for count in [1, 37, 7526, 8111] {
+                    let packet = packets.recv().await.unwrap().unwrap();
+                    assert_eq!(packet, vec![count as u8; count]);
+                    packets.send(&packet).await.unwrap();
+                }
+                assert!(packets.recv().await.unwrap().is_none());
+                packets.shutdown().await.unwrap();
+            });
+            let mut packets = connect_datagram(
+                Box::new(OneByte::new(client)),
+                &account(),
+                &Destination::new("udp.test", 53).unwrap(),
+                security,
+            )
+            .await
+            .unwrap();
+            packets.send(&[]).await.unwrap();
+            for count in [1, 37, 7526, 8111] {
+                let packet = vec![count as u8; count];
+                packets.send(&packet).await.unwrap();
+                assert_eq!(packets.recv().await.unwrap().unwrap(), packet);
+            }
+            packets.shutdown().await.unwrap();
+            assert!(packets.recv().await.unwrap().is_none());
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_datagram_read_preserves_partial_authenticated_frame() {
+        let header = header(Security::Aes128Gcm, encoding::OPTION_CHUNK_STREAM);
+        let response = ResponseHeader {
+            response_auth: header.response_auth,
+            options: 0,
+            command: None,
+        };
+        let mut encoder =
+            BodyEncoder::new(header.security, header.options, BodyKeys::response(&header)).unwrap();
+        let first = encoder.encode_frame(b"first packet").unwrap();
+        let second = encoder.encode_frame(b"second packet").unwrap();
+        let (client, mut server) = duplex(4096);
+        let mut packets =
+            DatagramStream(VmessStream::client(Box::new(OneByte::new(client)), &header).unwrap());
+        server
+            .write_all(&seal_response(&header, &response).unwrap())
+            .await
+            .unwrap();
+        server.write_all(&first[..first.len() / 2]).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(10), packets.recv())
+                .await
+                .is_err()
+        );
+        server.write_all(&first[first.len() / 2..]).await.unwrap();
+        server.write_all(&second).await.unwrap();
+        assert_eq!(packets.recv().await.unwrap().unwrap(), b"first packet");
+        assert_eq!(packets.recv().await.unwrap().unwrap(), b"second packet");
     }
 
     fn header(security: Security, options: u8) -> RequestHeader {

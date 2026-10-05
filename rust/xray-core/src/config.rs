@@ -115,6 +115,23 @@ pub struct InboundConfig {
     /// that module's contract doc for the wiring.
     #[serde(default)]
     pub sniffing: Option<SniffingConfig>,
+    /// Direct wire accounts bypass JSON-only password validation.
+    #[serde(skip)]
+    pub(crate) wire_shadowsocks_users: Option<Vec<crate::proto::xray::common::protocol::User>>,
+    #[serde(skip)]
+    pub(crate) wire_shadowsocks2022_multi:
+        Option<crate::proto::xray::proxy::shadowsocks_2022::MultiUserServerConfig>,
+    #[serde(skip)]
+    pub(crate) wire_shadowsocks2022_level: Option<i32>,
+    #[serde(skip)]
+    pub(crate) wire_shadowsocks2022_relay:
+        Option<crate::proto::xray::proxy::shadowsocks_2022::RelayServerConfig>,
+    /// ReceiverConfig domains bypass the source JSON absolute-path guard.
+    #[serde(skip)]
+    pub(crate) wire_unix_listen: bool,
+    /// Raw protobuf fallbacks carry final type/destination fields, unlike JSON Build.
+    #[serde(skip)]
+    pub(crate) wire_fallbacks: bool,
 }
 
 /// Go's `SniffingConfig` (infra/conf/xray.go): the `sniffing` object of an
@@ -122,14 +139,16 @@ pub struct InboundConfig {
 /// `destOverride`, `domainsExcluded`, `ipsExcluded`, `metadataOnly`,
 /// `routeOnly` — and unknown keys are rejected; every list accepts either a
 /// single string or an array, like Go's StringList. `destOverride` accepts
-/// "http", "tls"/"https"/"ssl" and "quic"; "fakedns"/"fakedns+others" fails
-/// explicitly (the fake DNS engine is not migrated).
+/// "http", "tls"/"https"/"ssl", "quic", "fakedns" and "fakedns+others".
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct SniffingConfig {
     pub enabled: bool,
     #[serde(deserialize_with = "string_list")]
     pub dest_override: Vec<String>,
+    /// Direct protobuf selectors already bypassed Go's JSON alias builder.
+    #[serde(skip)]
+    pub(crate) wire_dest_override: Option<Vec<String>>,
     #[serde(deserialize_with = "string_list")]
     pub domains_excluded: Vec<String>,
     #[serde(deserialize_with = "string_list")]
@@ -139,16 +158,22 @@ pub struct SniffingConfig {
 }
 
 impl SniffingConfig {
+    /// Literal selectors supplied by a decoded protobuf configuration.
+    #[doc(hidden)]
+    pub fn wire_destination_override(&self) -> Option<&[String]> {
+        self.wire_dest_override.as_deref()
+    }
+
     /// Go `SniffingConfig.Build` validation, at parse time: `destOverride`
-    /// must name a migrated sniffer (fakedns fails explicitly — it is not
-    /// migrated) and the exclusion lists must be legal domain/IP rules.
+    /// must name a supported sniffer and the exclusion lists must be legal rules.
     /// Runs even when sniffing is disabled, exactly like Go's Build.
     pub(crate) fn validate(&self) -> Result<()> {
-        for protocol in &self.dest_override {
-            match protocol.to_ascii_lowercase().as_str() {
-                "http" | "tls" | "https" | "ssl" | "quic" => {}
-                "fakedns" | "fakedns+others" => bail!("fakedns sniffing is not migrated yet"),
-                other => bail!("unknown sniffing protocol {other:?}"),
+        if self.wire_dest_override.is_none() {
+            for protocol in &self.dest_override {
+                match protocol.to_ascii_lowercase().as_str() {
+                    "http" | "tls" | "https" | "ssl" | "quic" | "fakedns" | "fakedns+others" => {}
+                    other => bail!("unknown sniffing protocol {other:?}"),
+                }
             }
         }
         if !self.domains_excluded.is_empty() || !self.ips_excluded.is_empty() {
@@ -195,6 +220,15 @@ pub struct OutboundConfig {
     pub stream_settings: StreamSettings,
     #[serde(default)]
     pub mux: Option<MuxSettings>,
+    /// Preserve direct-protobuf loopback sniffing outside its JSON settings.
+    #[serde(skip)]
+    pub(crate) wire_loopback_sniffing: Option<SniffingConfig>,
+    #[serde(skip)]
+    pub(crate) wire_shadowsocks_user: Option<crate::proto::xray::common::protocol::User>,
+    /// Only raw protobuf can omit SenderSettings. JSON Build always supplies it.
+    /// Its absence selects the source system UDP packet wrapper, without FinalMask.
+    #[serde(skip)]
+    pub(crate) wire_sender_settings_absent: bool,
 }
 
 /// Go's `VersionConfig` (`infra/conf/version.go`): the core version must
@@ -206,24 +240,23 @@ pub struct VersionConfig {
     pub max: String,
 }
 
-/// Go's `GeodataConfig` asset paths (`infra/conf/geodata.go`): per-asset
-/// paths overriding the environment locations. The cron/outbound download
-/// scheduler is not integrated and fails with a named error.
+/// Go's geodata reload/download application (`infra/conf/geodata.go`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GeodataConfig {
     pub cron: Option<String>,
     pub outbound: String,
     pub assets: Vec<GeodataAsset>,
+    /// Raw protobuf constructors bypass JSON asset/build validation in Go.
+    #[serde(skip)]
+    pub(crate) wire_config: Option<crate::proto::xray::app::geodata::Config>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GeodataAsset {
+    pub url: String,
     pub file: String,
-    pub tag: Option<String>,
-    /// One of `geoip`/`geosite` (Go's type inference by filename prefix).
-    pub kind: Option<String>,
 }
 
 /// Go's `MuxConfig` (infra/conf/xray.go): Mux.Cool multiplexing over the
@@ -309,6 +342,9 @@ impl MuxSettings {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct StreamSettings {
+    /// Direct protobuf HTTP headers with both messages absent are identity codecs.
+    #[serde(skip)]
+    pub(crate) wire_http_header_identity: bool,
     pub network: String,
     pub security: String,
     pub tls_settings: Option<Value>,
@@ -325,10 +361,54 @@ pub struct StreamSettings {
     #[serde(alias = "rawSettings")]
     pub tcp_settings: Option<Value>,
     pub xdrive_settings: Option<Value>,
+    pub sockopt: Option<Value>,
 }
 
 impl StreamSettings {
+    pub(crate) fn socket_options(
+        &self,
+    ) -> Result<Option<std::sync::Arc<crate::transport::sockopt::CompiledSockopt>>> {
+        use crate::transport::sockopt::{AddressPortStrategy, DomainStrategy, SockoptSettings};
+        let Some(value) = self.sockopt.as_ref().filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let settings = SockoptSettings::from_value(value).context("sockopt")?;
+        let compiled = settings.compile().context("sockopt")?;
+        ensure!(
+            !matches!(
+                self.network.as_str(),
+                "kcp" | "mkcp" | "hysteria" | "masque" | "xdrive"
+            ),
+            "sockopt for transport {:?} is not integrated",
+            self.network
+        );
+        ensure!(
+            compiled.domain_strategy == DomainStrategy::AsIs,
+            "sockopt.domainStrategy DNS dialing is not integrated"
+        );
+        ensure!(
+            compiled.address_port_strategy == AddressPortStrategy::None,
+            "sockopt.addressPortStrategy DNS dialing is not integrated"
+        );
+        ensure!(
+            settings
+                .happy_eyeballs
+                .is_none_or(|happy| happy == crate::transport::sockopt::HappyEyeballs::default()),
+            "sockopt.happyEyeballs racing is not integrated"
+        );
+        ensure!(
+            compiled.trusted_x_forwarded_for.is_empty(),
+            "sockopt.trustedXForwardedFor transport metadata is not integrated"
+        );
+        ensure!(
+            !compiled.penetrate,
+            "sockopt.penetrate download inheritance is not integrated"
+        );
+        Ok(Some(std::sync::Arc::new(compiled)))
+    }
+
     fn validate(&self) -> Result<()> {
+        self.socket_options()?;
         ensure!(
             matches!(
                 self.network.as_str(),
@@ -396,6 +476,12 @@ impl StreamSettings {
             parsed.validate().context("xdriveSettings")?;
         }
         if let Some(settings) = &self.tcp_settings {
+            ensure!(
+                settings
+                    .get("acceptProxyProtocol")
+                    .is_none_or(|value| value.is_boolean() || value.is_null()),
+                "tcpSettings.acceptProxyProtocol must be a boolean"
+            );
             ensure!(
                 matches!(self.network.as_str(), "" | "tcp" | "raw"),
                 "tcpSettings requires the plain TCP transport"
@@ -514,9 +600,11 @@ impl StreamSettings {
                     settings.alpn.iter().all(|protocol| protocol == "h2"),
                     "gRPC/MASQUE TLS requires h2-only ALPN"
                 );
-            } else if xhttp.is_some()
-                || matches!(self.network.as_str(), "ws" | "websocket" | "httpupgrade")
-            {
+            } else if xhttp.is_some() {
+                // XHTTP selects its HTTP version from the original ALPN list.
+                // Empty TLS ALPN uses the source default h2/http1 offer; retain
+                // that origin so the outbound selector chooses HTTP/2.
+            } else if matches!(self.network.as_str(), "ws" | "websocket" | "httpupgrade") {
                 if settings.alpn.is_empty() {
                     settings.alpn.push("http/1.1".into());
                 }
@@ -551,7 +639,21 @@ impl StreamSettings {
         } else {
             None
         };
+        let mut sockopt = self.socket_options()?;
+        if self
+            .tcp_settings
+            .as_ref()
+            .and_then(|settings| settings.get("acceptProxyProtocol"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let options = sockopt.get_or_insert(std::sync::Arc::new(
+                crate::transport::sockopt::SockoptSettings::default().compile()?,
+            ));
+            std::sync::Arc::make_mut(options).accept_proxy_protocol = true;
+        }
         Ok(crate::transport::InboundTransport {
+            sockopt,
             tls: tls
                 .as_ref()
                 .map(crate::transport::tls::TlsServer::new)
@@ -592,6 +694,7 @@ impl StreamSettings {
             None
         };
         Ok(crate::transport::OutboundTransport {
+            sockopt: self.socket_options()?,
             tls: tls
                 .as_ref()
                 .map(crate::transport::tls::TlsClient::new)
@@ -740,6 +843,7 @@ pub enum Inbound {
         destination: Destination,
         /// `network: "tcp,udp"` relays datagrams to the fixed destination.
         udp: bool,
+        level: u32,
     },
     Vless {
         accounts: Vec<crate::protocol::vless::Account>,
@@ -747,22 +851,36 @@ pub enum Inbound {
         /// `mlkem768x25519plus` wraps the whole VLESS session in the shared
         /// encrypted session (replay history must span connections).
         decryption: Option<std::sync::Arc<crate::protocol::vless_encryption::ServerDecryption>>,
+        fallbacks: Option<std::sync::Arc<crate::runtime::fallback::FallbackPlan>>,
     },
     Trojan {
         accounts: Vec<crate::protocol::trojan::Account>,
+        fallbacks: Option<std::sync::Arc<crate::runtime::fallback::FallbackPlan>>,
         /// Trojan's protocol has no network gate: command 3 (UDP over the
         /// Trojan connection) is always available.
         udp: bool,
     },
     Shadowsocks {
-        account: crate::protocol::shadowsocks_session::Account,
+        validator: std::sync::Arc<crate::protocol::shadowsocks_session::UserValidator>,
+        tcp: bool,
         /// `network: "tcp,udp"` opts into the legacy AEAD UDP relay.
         udp: bool,
     },
     Shadowsocks2022 {
         account: crate::protocol::shadowsocks2022::Account,
+        tcp: bool,
         /// `network: "tcp,udp"` opts into the 2022 UDP listener; the absent
         /// field means TCP only, exactly like Go's nil NetworkList.
+        udp: bool,
+    },
+    Shadowsocks2022Multi {
+        validator: std::sync::Arc<crate::protocol::shadowsocks2022::MultiUserValidator>,
+        tcp: bool,
+        udp: bool,
+    },
+    Shadowsocks2022Relay {
+        relay: std::sync::Arc<crate::protocol::shadowsocks2022::relay::RelayService>,
+        tcp: bool,
         udp: bool,
     },
     /// The DNS proxy inbound: a terminal handler answering DNS queries (and
@@ -773,6 +891,7 @@ pub enum Inbound {
     /// stream settings in the runtime.
     Hysteria {
         users: Vec<crate::protocol::hysteria_runtime::HysteriaUser>,
+        validator: std::sync::Arc<crate::protocol::hysteria_runtime::HysteriaUserValidator>,
     },
     /// The TUN device inbound: the compiled entry owns the device and
     /// netstack configuration; serve() runs it outside the listener loop.
@@ -786,6 +905,18 @@ pub enum Inbound {
     Wireguard {
         entry: crate::runtime::wireguard_inbound::WireguardInbound,
     },
+}
+
+impl Inbound {
+    pub(crate) fn tcp_enabled(&self) -> bool {
+        match self {
+            Self::Shadowsocks { tcp, .. }
+            | Self::Shadowsocks2022 { tcp, .. }
+            | Self::Shadowsocks2022Multi { tcp, .. } => *tcp,
+            Self::Shadowsocks2022Relay { tcp, .. } => *tcp,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -855,6 +986,8 @@ pub enum Outbound {
 }
 
 pub(crate) struct ValidatedConfig {
+    pub geodata_registry: std::sync::Arc<crate::geodata::GeoDataRegistry>,
+    pub geodata_reload: Option<crate::geodata::update::ReloadPlan>,
     pub observatory: Option<observatory::CompiledObservatory>,
     pub burst: Option<crate::features::observatory_burst::BurstSettings>,
     pub dns: Option<std::sync::Arc<crate::dns::app::DnsApp>>,
@@ -915,6 +1048,15 @@ impl std::fmt::Display for ListenAddress {
 }
 
 impl ListenAddress {
+    fn validate_json_path(&self) -> Result<()> {
+        if let Self::Path(path) = self {
+            ensure!(
+                path.starts_with('@') || std::path::Path::new(path).is_absolute(),
+                "unable to listen on domain address: {path}"
+            );
+        }
+        Ok(())
+    }
     /// The IP the socket listeners bind; a path listen fails by name.
     pub fn ip(&self) -> Result<IpAddr> {
         match self {
@@ -1033,6 +1175,13 @@ impl Config {
     }
 
     pub(crate) fn compile(&self) -> Result<ValidatedConfig> {
+        let geodata_registry = std::sync::Arc::new(crate::geodata::GeoDataRegistry::from_env()?);
+        let geodata_reload = self
+            .geodata
+            .as_ref()
+            .map(crate::geodata::update::compile)
+            .transpose()?
+            .flatten();
         if let Some(log) = &self.log {
             log.build().context("invalid log configuration")?;
         }
@@ -1110,7 +1259,11 @@ impl Config {
             .dns
             .as_ref()
             .map(|value| {
-                crate::dns::app::DnsApp::from_value_with_fake_dns(value, fake_dns_engine.clone())
+                crate::dns::app::DnsApp::from_value_with_registry_and_fake_dns(
+                    value,
+                    geodata_registry.clone(),
+                    fake_dns_engine.clone(),
+                )
             })
             .transpose()?
             .map(std::sync::Arc::new);
@@ -1175,6 +1328,7 @@ impl Config {
                     };
                     Outbound::Blackhole { response }
                 }
+                "shadowsocks" if raw.wire_shadowsocks_user.is_some() => proxies::shadowsocks_outbound_wire(&raw.settings,raw.wire_shadowsocks_user.as_ref().unwrap())?,
                 "socks" | "http" | "vless" | "trojan" | "shadowsocks" => proxies::outbound(&raw.protocol, &raw.settings)?,
                 "vmess" => vmess::outbound(&raw.settings)?,
                 "masque" => {
@@ -1199,10 +1353,13 @@ impl Config {
                     Outbound::Dns { settings }
                 }
                 "loopback" => {
-                    let settings = crate::protocol::loopback::LoopbackSettings::from_value(
+                    let mut settings = crate::protocol::loopback::LoopbackSettings::from_value(
                         &raw.settings,
                     )
                     .context("loopback outbound settings")?;
+                    if let Some(sniffing) = &raw.wire_loopback_sniffing {
+                        settings.sniffing = Some(sniffing.clone());
+                    }
                     Outbound::Loopback { settings }
                 }
                 "wireguard" => {
@@ -1288,6 +1445,9 @@ impl Config {
                 settings: empty_object(),
                 stream_settings: StreamSettings::default(),
                 mux: None,
+                wire_loopback_sniffing: None,
+                wire_shadowsocks_user: None,
+                wire_sender_settings_absent: false,
             });
         }
         // Reverse portal tags are routing outbounds exactly like Go's portal
@@ -1306,6 +1466,9 @@ impl Config {
                     settings: empty_object(),
                     stream_settings: StreamSettings::default(),
                     mux: None,
+                    wire_loopback_sniffing: None,
+                    wire_shadowsocks_user: None,
+                    wire_sender_settings_absent: false,
                 });
             }
         }
@@ -1337,26 +1500,16 @@ impl Config {
                 );
             }
         }
-        // Go's app/geodata: the download/swap scheduler is a separate app;
-        // paths are honored through the environment, and cron/outbound
-        // name the missing scheduler explicitly.
-        if let Some(geodata) = &self.geodata {
-            let scheduler_requested = geodata.cron.is_some()
-                || !geodata.outbound.is_empty()
-                || !geodata.assets.is_empty();
-            if scheduler_requested {
-                bail!(
-                    "the geodata download/swap scheduler is not integrated in this runtime build;                      provide assets through the geodata environment paths"
-                );
-            }
-        }
         // Go's app/metrics serves pprof over HTTP; the profiler is absent.
         if let Some(metrics) = &self.metrics {
             let _ = metrics;
             bail!("the metrics pprof endpoint is not integrated in this runtime build");
         }
-        let router = Router::compile(&self.routing, &routing_outbounds)?;
+        let router =
+            Router::compile_with_registry(&self.routing, &routing_outbounds, &geodata_registry)?;
         Ok(ValidatedConfig {
+            geodata_registry,
+            geodata_reload,
             observatory,
             burst,
             dns,
@@ -1388,24 +1541,11 @@ fn stream_tls_settings(stream: &StreamSettings) -> Result<crate::transport::tls:
     Ok(settings)
 }
 
-/// The quicParams congestion selection: reno compiles to Quinn's NewReno;
-/// the pinned BBR profiles and Brutal are named rejections (never a silent
-/// downgrade). The peer's advertised receive bandwidth arrives per
-/// connection at runtime, so the negotiation runs over the configured
-/// up/down pair.
+/// Preserve congestion policy until HTTP/3 authentication supplies peer RX.
 pub(crate) fn congestion_or_reject(
     quic: &crate::transport::finalmask::QuicParams,
 ) -> Result<crate::transport::hysteria::NativeCongestion> {
-    let mode = crate::transport::hysteria::CongestionMode::from_name(&quic.congestion)?;
-    let profile = crate::transport::hysteria::BbrProfile::from_name(&quic.bbr_profile)?;
-    crate::transport::hysteria::negotiate_congestion(
-        mode,
-        profile,
-        quic.brutal_up_bps,
-        quic.brutal_down_bps,
-        quic.brutal_disable_loss_compensation,
-    )
-    .supported_native_controller()
+    crate::transport::hysteria::NativeCongestion::from_quic_params(quic)
 }
 
 pub(crate) fn compile_inbound(
@@ -1414,12 +1554,19 @@ pub(crate) fn compile_inbound(
     if let Some(sniffing) = &raw.sniffing {
         sniffing.validate().context("inbound sniffing settings")?;
     }
-    // A path `listen` binds a unix domain socket: only the dokodemo
-    // forwarder may own one (Go's unix listener serves dokodemo).
+    // Go creates a Unix worker only when the proxy advertises Network_UNIX.
+    // SOCKS/mixed and Shadowsocks advertise no Unix worker.
     if let Some(path) = raw.listen.path() {
+        if !raw.wire_unix_listen {
+            raw.listen.validate_json_path()?;
+        }
         ensure!(
-            matches!(raw.protocol.as_str(), "dokodemo-door" | "tunnel"),
-            "the unix listen address {path:?} requires the dokodemo-door inbound"
+            matches!(
+                raw.protocol.as_str(),
+                "dokodemo-door" | "tunnel" | "http" | "vless" | "vmess" | "trojan"
+            ),
+            "the inbound protocol {:?} does not advertise a Unix socket worker for {path:?}",
+            raw.protocol
         );
     }
     let transport = raw.stream_settings.inbound_transport()?;
@@ -1507,9 +1654,32 @@ pub(crate) fn compile_inbound(
             Inbound::Dokodemo {
                 destination: Destination::new(&host, port)?,
                 udp,
+                level: settings.user_level,
             }
         }
-        "vless" | "trojan" | "shadowsocks" => proxies::inbound(&raw.protocol, &raw.settings)?,
+        "shadowsocks" if raw.wire_shadowsocks2022_relay.is_some() => {
+            proxies::shadowsocks2022_relay_wire(raw.wire_shadowsocks2022_relay.as_ref().unwrap())?
+        }
+        "shadowsocks" if raw.wire_shadowsocks2022_multi.is_some() => {
+            proxies::shadowsocks2022_multi_wire(raw.wire_shadowsocks2022_multi.as_ref().unwrap())?
+        }
+        "shadowsocks" if raw.wire_shadowsocks2022_level.is_some() => {
+            let mut inbound = proxies::inbound(&raw.protocol, &raw.settings)?;
+            if let Inbound::Shadowsocks2022 { account, .. } = &mut inbound {
+                *account = account
+                    .clone()
+                    .with_level(raw.wire_shadowsocks2022_level.unwrap() as u32);
+            }
+            inbound
+        }
+        "shadowsocks" if raw.wire_shadowsocks_users.is_some() => proxies::shadowsocks_inbound_wire(
+            &raw.settings,
+            raw.wire_shadowsocks_users.as_ref().unwrap(),
+        )?,
+        "vless" | "trojan" => {
+            proxies::inbound_with_origin(&raw.protocol, &raw.settings, raw.wire_fallbacks)?
+        }
+        "shadowsocks" => proxies::inbound(&raw.protocol, &raw.settings)?,
         "vmess" => vmess::inbound(&raw.settings)?,
         "hysteria" => {
             let settings = crate::protocol::hysteria_runtime::HysteriaInboundSettings::from_value(
@@ -1538,11 +1708,16 @@ pub(crate) fn compile_inbound(
             let server_tls = stream_tls_settings(&raw.stream_settings)?;
             let _ = server_tls.build_server_config()?;
             let quic = raw.stream_settings.quic_params()?;
-            // The transport auth secret or the proxy users must authenticate
-            // someone (Go's hub validator-or-auth check), and the masquerade
-            // plus congestion compile exactly as hub.Listen would.
+            // Go accepts a validator even when it starts without users; the
+            // API can add its first user after the listener has started.
+            let validator = std::sync::Arc::new(
+                crate::protocol::hysteria_runtime::HysteriaUserValidator::new(
+                    settings.effective_users(),
+                ),
+            );
             crate::transport::hysteria_endpoint::HysteriaServerOptions {
                 users: settings.effective_users().to_vec(),
+                validator: Some(validator.clone()),
                 auth: transport_settings.auth.clone(),
                 masquerade: transport_settings.masquerade.compile()?,
                 udp_idle_timeout: transport_settings.udp_idle_timeout(),
@@ -1554,6 +1729,7 @@ pub(crate) fn compile_inbound(
             .context("hysteria inbound settings")?;
             Inbound::Hysteria {
                 users: settings.effective_users().to_vec(),
+                validator,
             }
         }
         "tun" => {
@@ -1636,6 +1812,30 @@ pub fn strip_comments(input: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(windows)]
+    fn windows_json_listen_paths_require_full_drive_or_unc_root() {
+        for path in [
+            r"C:\xray.sock",
+            r"\\server\share\xray.sock",
+            "@source-abstract",
+        ] {
+            assert!(
+                super::ListenAddress::Path(path.into())
+                    .validate_json_path()
+                    .is_ok(),
+                "{path}"
+            );
+        }
+        for path in [r"C:relative.sock", r"\root-relative.sock", "relative.sock"] {
+            assert!(
+                super::ListenAddress::Path(path.into())
+                    .validate_json_path()
+                    .is_err(),
+                "{path}"
+            );
+        }
+    }
     use super::*;
     #[test]
     fn comments_do_not_corrupt_strings_or_line_numbers() {
@@ -1693,18 +1893,12 @@ mod tests {
             .unwrap()
             .validate()
             .unwrap();
-        // geodata's scheduler and the metrics app name their gaps explicitly.
+        // A geodata reload cron without downloads is native; profiling is absent.
         let config = Config::from_json(
             r#"{"geodata":{"cron":"0 0 * * *"},"outbounds":[{"protocol":"freedom"}]}"#,
         )
         .unwrap();
-        assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("geodata")
-        );
+        config.validate().unwrap();
         let config = Config::from_json(
             r#"{"metrics":{"tag":"metrics","listen":"127.0.0.1:0"},"outbounds":[{"protocol":"freedom"}]}"#,
         )
@@ -1750,9 +1944,7 @@ mod tests {
 
     #[test]
     fn root_apps_parse_and_reject_go_visibly() {
-        // The `dns` root key is accepted and compiled by the DNS app; an empty
-        // server list is rejected with the app's own error, not an unknown
-        // field error.
+        // An empty server list selects the system resolver, like Go.
         let config = Config::from_json(
             r#"{"dns":{"servers":["1.1.1.1"]},"outbounds":[{"protocol":"freedom"}]}"#,
         )
@@ -1761,7 +1953,7 @@ mod tests {
         let config =
             Config::from_json(r#"{"dns":{"servers":[]},"outbounds":[{"protocol":"freedom"}]}"#)
                 .unwrap();
-        assert!(config.validate().is_err());
+        assert!(config.validate().is_ok());
         // `reverse` is a recognized root key compiled by ReverseConfig.
         let config = Config::from_json(
             r#"{"reverse":{"portals":[{"tag":"portal","domain":"test.example"}]},"outbounds":[{"protocol":"freedom"}]}"#,

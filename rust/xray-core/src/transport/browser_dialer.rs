@@ -289,10 +289,6 @@ const EMPTY_OK_RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnect
 /// normalized `XRAY_BROWSER_DIALER` name, and a set-but-empty value disarms,
 /// exactly like Go's empty address.
 pub fn address() -> Option<String> {
-    #[cfg(test)]
-    if let Some(overridden) = test_address_override() {
-        return overridden;
-    }
     resolve_address(
         std::env::var(ENV_NAME).ok(),
         std::env::var(ENV_ALT_NAME).ok(),
@@ -313,6 +309,7 @@ fn normalize_env_name(name: &str) -> String {
     name.trim().to_ascii_uppercase().replace('.', "_")
 }
 
+#[derive(Default)]
 struct SharedState {
     address: Option<String>,
     server: Option<ServerHandle>,
@@ -327,37 +324,47 @@ struct ServerHandle {
     local: Option<std::net::SocketAddr>,
 }
 
-static STATE: Mutex<SharedState> = Mutex::new(SharedState {
-    address: None,
-    server: None,
-});
-/// Serializes `reload` swaps so address changes never interleave.
-static RELOAD_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(()));
-static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(0);
-/// Live browser connections: idle in the pool or owned by a relayed stream.
-static LIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+/// One production instance preserves Go's process-wide dialer. Explicit
+/// instances let lifecycle tests inject addresses without exposing their
+/// listeners and cancellation tokens to unrelated runtime tests.
+#[derive(Default)]
+struct Dialer {
+    state: Mutex<SharedState>,
+    /// Serializes `reload` swaps so address changes never interleave.
+    reload_lock: tokio::sync::Mutex<()>,
+    /// Idle and active browser connections owned by this dialer instance.
+    live_connections: Arc<AtomicUsize>,
+}
 
-fn lock_state() -> MutexGuard<'static, SharedState> {
-    STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+static DIALER: LazyLock<Arc<Dialer>> = LazyLock::new(|| Arc::new(Dialer::default()));
+static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(0);
+
+impl Dialer {
+    fn lock_state(&self) -> MutexGuard<'_, SharedState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn has_browser(&self) -> bool {
+        self.live_connections.load(Ordering::Relaxed) > 0
+    }
 }
 
 /// Counts one live browser connection from the WebSocket upgrade until the
 /// socket is closed, wherever it is owned.
-struct LiveToken;
+struct LiveToken(Arc<AtomicUsize>);
 
 impl LiveToken {
-    fn new() -> Arc<Self> {
-        LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
-        Arc::new(LiveToken)
+    fn new(live_connections: Arc<AtomicUsize>) -> Arc<Self> {
+        live_connections.fetch_add(1, Ordering::Relaxed);
+        Arc::new(LiveToken(live_connections))
     }
 }
 
 impl Drop for LiveToken {
     fn drop(&mut self) {
-        LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -376,12 +383,14 @@ struct IdlePool {
 /// Connected browsers waiting for tasks (Go's `conns` channel).
 struct ConnectionPool {
     idle: Mutex<IdlePool>,
+    live_connections: Arc<AtomicUsize>,
 }
 
 impl ConnectionPool {
-    fn new() -> Arc<Self> {
+    fn new(live_connections: Arc<AtomicUsize>) -> Arc<Self> {
         Arc::new(Self {
             idle: Mutex::new(IdlePool::default()),
+            live_connections,
         })
     }
 
@@ -440,10 +449,17 @@ impl ConnectionPool {
 /// `ListenAndServe` in a goroutine and ignores bind errors, the bind is
 /// performed inline so failures surface to the caller.
 pub async fn reload(cancel: CancellationToken) -> anyhow::Result<()> {
-    let address = address();
-    let _serialized = RELOAD_LOCK.lock().await;
+    reload_for(DIALER.clone(), address(), cancel).await
+}
+
+async fn reload_for(
+    dialer: Arc<Dialer>,
+    address: Option<String>,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
+    let _serialized = dialer.reload_lock.lock().await;
     let previous = {
-        let mut state = lock_state();
+        let mut state = dialer.lock_state();
         // Go: if addr == currentAddr && (addr == "" || server != nil) return.
         let unchanged = state.address.as_deref() == address.as_deref()
             && (address.is_none() || state.server.is_some());
@@ -470,7 +486,7 @@ pub async fn reload(cancel: CancellationToken) -> anyhow::Result<()> {
         .with_context(|| format!("browser dialer: cannot bind {address}"))?;
     let local = listener.local_addr().ok();
     tracing::debug!(address = %address, ?local, "browser dialer: listening");
-    let pool = ConnectionPool::new();
+    let pool = ConnectionPool::new(dialer.live_connections.clone());
     let id = NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed) + 1;
     let task = tokio::spawn(accept_loop(
         listener,
@@ -479,8 +495,9 @@ pub async fn reload(cancel: CancellationToken) -> anyhow::Result<()> {
         pool.clone(),
         cancel.clone(),
         id,
+        dialer.clone(),
     ));
-    lock_state().server = Some(ServerHandle {
+    dialer.lock_state().server = Some(ServerHandle {
         id,
         address,
         cancel,
@@ -496,7 +513,7 @@ pub async fn reload(cancel: CancellationToken) -> anyhow::Result<()> {
 /// an armed dialer with no browser yet reports false, so callers fall back
 /// to their normal dial path instead of blocking like Go's `<-conns`.
 pub fn has_browser() -> bool {
-    LIVE_CONNECTIONS.load(Ordering::Relaxed) > 0
+    DIALER.has_browser()
 }
 
 /// Dial one target through a connected browser (Go's `DialWS`): sends the
@@ -505,8 +522,12 @@ pub fn has_browser() -> bool {
 /// browser reports an error. Go blocks on an empty `conns` channel instead;
 /// the fail-fast behavior is this port's contract.
 pub async fn dial(url: &str) -> anyhow::Result<crate::transport::BoxStream> {
+    dial_for(&DIALER, url).await
+}
+
+async fn dial_for(dialer: &Dialer, url: &str) -> anyhow::Result<crate::transport::BoxStream> {
     let (pool, cancel) = {
-        let state = lock_state();
+        let state = dialer.lock_state();
         let Some(server) = state.server.as_ref() else {
             return Err(anyhow::anyhow!("browser dialer: no browser connected"));
         };
@@ -583,6 +604,7 @@ async fn accept_loop(
     pool: Arc<ConnectionPool>,
     cancel: CancellationToken,
     id: u64,
+    dialer: Arc<Dialer>,
 ) {
     loop {
         let stream = tokio::select! {
@@ -608,7 +630,7 @@ async fn accept_loop(
     // Go's Reload closes the queued connections when swapping servers; the
     // accept loop owns the same shutdown for its own cancellation.
     pool.close_all();
-    let mut state = lock_state();
+    let mut state = dialer.lock_state();
     if state.server.as_ref().is_some_and(|server| server.id == id) {
         state.server = None;
     }
@@ -696,7 +718,7 @@ async fn handle_connection(
     let connection = IdleConnection {
         stream,
         prefix: tail,
-        guard: LiveToken::new(),
+        guard: LiveToken::new(pool.live_connections.clone()),
     };
     if !pool.push(connection) {
         tracing::warn!("browser dialer: idle connection queue is full");
@@ -1519,34 +1541,18 @@ impl AsyncWrite for BrowserStream {
 }
 
 #[cfg(test)]
-static TEST_ADDRESS_OVERRIDE: Mutex<Option<Option<String>>> = Mutex::new(None);
-
-#[cfg(test)]
-fn test_address_override() -> Option<Option<String>> {
-    TEST_ADDRESS_OVERRIDE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
-
-/// `None` restores the real environment lookup; `Some(None)` disarms;
-/// `Some(Some(address))` arms at the address. The workspace forbids the
-/// `unsafe std::env::set_var`, so in-crate tests steer the flag this way.
-#[cfg(test)]
-fn set_test_address(address: Option<Option<String>>) {
-    *TEST_ADDRESS_OVERRIDE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = address;
+fn test_local_addr(dialer: &Dialer) -> Option<std::net::SocketAddr> {
+    dialer
+        .lock_state()
+        .server
+        .as_ref()
+        .and_then(|server| server.local)
 }
 
 #[cfg(test)]
-fn test_local_addr() -> Option<std::net::SocketAddr> {
-    lock_state().server.as_ref().and_then(|server| server.local)
-}
-
-#[cfg(test)]
-fn test_idle_connections() -> usize {
-    lock_state()
+fn test_idle_connections(dialer: &Dialer) -> usize {
+    dialer
+        .lock_state()
         .server
         .as_ref()
         .map_or(0, |server| server.pool.idle_len())
@@ -1858,15 +1864,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn isolated_lifecycle_survives_runtime_reload_and_cancellation() {
+        if address().is_some() {
+            // Avoid starting an ambient production listener in this test.
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let dialer = Arc::new(Dialer::default());
+            let owner = CancellationToken::new();
+            reload_for(dialer.clone(), Some("127.0.0.1:0".into()), owner.clone())
+                .await
+                .unwrap();
+            let local = test_local_addr(&dialer).unwrap();
+            let response = fetch_page(local.port()).await.unwrap();
+            let token = page_token(&response).unwrap();
+            let tcp = TcpStream::connect(local).await.unwrap();
+            let browser = websocket::client(
+                Box::new(tcp),
+                &local.to_string(),
+                None,
+                websocket::Config {
+                    path: format!("/websocket?token={token}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            wait_until(|| test_idle_connections(&dialer) == 1).await;
+            assert!(dialer.has_browser());
+            assert!(
+                !has_browser(),
+                "isolated browser connections must not affect the production instance"
+            );
+            // Server::start uses this public reload entry point. Independent
+            // startup/shutdown tokens must never become the isolated listener's
+            // owner, close its queued browser, or replace its CSRF token.
+            let runtime_reloads = tokio::spawn(async {
+                for _ in 0..16 {
+                    let runtime = CancellationToken::new();
+                    reload(runtime.clone()).await.unwrap();
+                    runtime.cancel();
+                    tokio::task::yield_now().await;
+                }
+            });
+            for _ in 0..16 {
+                assert_eq!(test_local_addr(&dialer), Some(local));
+                assert_eq!(
+                    page_token(&fetch_page(local.port()).await.unwrap()),
+                    Some(token.clone())
+                );
+                assert_eq!(test_idle_connections(&dialer), 1);
+                tokio::task::yield_now().await;
+            }
+            runtime_reloads.await.unwrap();
+            owner.cancel();
+            wait_refused(local.port()).await;
+            wait_until(|| !dialer.has_browser()).await;
+            drop(browser);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn browser_dialer_lifecycle_matches_go_reload_semantics() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            set_test_address(Some(Some("127.0.0.1:0".to_owned())));
-            reload(CancellationToken::new()).await.unwrap();
-            let first = test_local_addr().expect("dialer bound");
-            assert!(!has_browser());
-            assert_eq!(test_idle_connections(), 0);
+            let dialer = Arc::new(Dialer::default());
+            let mut address = Some("127.0.0.1:0".to_owned());
+            reload_for(dialer.clone(), address.clone(), CancellationToken::new()).await.unwrap();
+            let first = test_local_addr(&dialer).expect("dialer bound");
+            assert!(!dialer.has_browser());
+            assert_eq!(test_idle_connections(&dialer), 0);
             // Armed but no browser: the named rejection.
-            let error = dial("ws://example.test/x")
+            let error = dial_for(&dialer, "ws://example.test/x")
                 .await
                 .err()
                 .expect("dial must fail without a browser");
@@ -1903,7 +1973,7 @@ mod tests {
                 .unwrap();
             assert!(wrong.starts_with(b"HTTP/1.1 200 OK\r\n"));
             assert!(!wrong.starts_with(b"HTTP/1.1 101"));
-            assert!(!has_browser());
+            assert!(!dialer.has_browser());
 
             // A local TCP echo as the dial target.
             let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1920,50 +1990,50 @@ mod tests {
 
             let browser_cancel = CancellationToken::new();
             let browser = tokio::spawn(fake_browser(first.port(), browser_cancel.clone()));
-            wait_until(|| test_idle_connections() >= 1).await;
-            assert!(has_browser());
+            wait_until(|| test_idle_connections(&dialer) >= 1).await;
+            assert!(dialer.has_browser());
 
             // Dial through the browser into the echo: bytes flow both ways.
-            let mut stream = dial(&url).await.expect("dial through the browser");
+            let mut stream = dial_for(&dialer, &url).await.expect("dial through the browser");
             roundtrip(&mut stream, b"ping").await;
             roundtrip(&mut stream, b"browser-dialer-relay").await;
             stream.shutdown().await.unwrap();
             drop(stream);
 
             // The page reconnects after each task, so a second dial works.
-            wait_until(|| test_idle_connections() >= 1).await;
-            let mut second = dial(&url).await.expect("second dial after reconnect");
+            wait_until(|| test_idle_connections(&dialer) >= 1).await;
+            let mut second = dial_for(&dialer, &url).await.expect("second dial after reconnect");
             roundtrip(&mut second, b"second").await;
             second.shutdown().await.unwrap();
             drop(second);
 
             // Reload with the same address is a no-op (same bound port).
-            reload(CancellationToken::new()).await.unwrap();
-            assert_eq!(test_local_addr(), Some(first));
-            assert!(has_browser());
+            reload_for(dialer.clone(), address.clone(), CancellationToken::new()).await.unwrap();
+            assert_eq!(test_local_addr(&dialer), Some(first));
+            assert!(dialer.has_browser());
 
             // An address change closes the old server and mints a new token;
             // rebinding the very same port proves the old listener closed.
-            set_test_address(Some(Some(format!("127.0.0.1:{}", first.port()))));
-            reload(CancellationToken::new()).await.unwrap();
+            address = Some(format!("127.0.0.1:{}", first.port()));
+            reload_for(dialer.clone(), address.clone(), CancellationToken::new()).await.unwrap();
             assert_eq!(
-                test_local_addr().map(|address| address.port()),
+                test_local_addr(&dialer).map(|address| address.port()),
                 Some(first.port())
             );
             let fresh = fetch_page(first.port()).await.expect("page after restart");
             let fresh_token = page_token(&fresh).expect("fresh csrf token");
             assert_ne!(fresh_token, token);
-            wait_until(|| test_idle_connections() >= 1).await;
-            let mut third = dial(&url).await.expect("dial after restart");
+            wait_until(|| test_idle_connections(&dialer) >= 1).await;
+            let mut third = dial_for(&dialer, &url).await.expect("dial after restart");
             roundtrip(&mut third, b"third").await;
             third.shutdown().await.unwrap();
             drop(third);
 
             // Disarm: the server closes and dials are rejected again.
-            set_test_address(Some(None));
-            reload(CancellationToken::new()).await.unwrap();
-            wait_until(|| !has_browser()).await;
-            let error = dial(&url)
+            address = None;
+            reload_for(dialer.clone(), address.clone(), CancellationToken::new()).await.unwrap();
+            wait_until(|| !dialer.has_browser()).await;
+            let error = dial_for(&dialer, &url)
                 .await
                 .err()
                 .expect("dial must fail when disarmed");
@@ -1973,29 +2043,27 @@ mod tests {
                 .is_err());
 
             // Re-arm works, and cancelling the token shuts down cleanly.
-            set_test_address(Some(Some("127.0.0.1:0".to_owned())));
+            address = Some("127.0.0.1:0".to_owned());
             let again = CancellationToken::new();
-            reload(again.clone()).await.unwrap();
-            let second_addr = test_local_addr().expect("re-armed dialer bound");
+            reload_for(dialer.clone(), address.clone(), again.clone()).await.unwrap();
+            let second_addr = test_local_addr(&dialer).expect("re-armed dialer bound");
             assert!(fetch_page(second_addr.port()).await.is_some());
             again.cancel();
             wait_refused(second_addr.port()).await;
 
             // After the token shutdown the server is gone, so a same-address
             // reload restarts it (Go: server == nil means proceed).
-            reload(CancellationToken::new()).await.unwrap();
-            assert!(test_local_addr().is_some());
+            reload_for(dialer.clone(), address.clone(), CancellationToken::new()).await.unwrap();
+            assert!(test_local_addr(&dialer).is_some());
 
-            // Cleanup: disarm fully and clear the override.
-            set_test_address(Some(None));
-            reload(CancellationToken::new()).await.unwrap();
+            // Cleanup: disarm this isolated instance fully.
+            reload_for(dialer.clone(), None, CancellationToken::new()).await.unwrap();
             browser_cancel.cancel();
             if let Ok(result) = tokio::time::timeout(Duration::from_secs(1), browser).await {
                 result.expect("fake browser task panicked");
             }
             echo_task.abort();
-            set_test_address(None);
-            wait_until(|| !has_browser()).await;
+            wait_until(|| !dialer.has_browser()).await;
         })
         .await
         .unwrap();

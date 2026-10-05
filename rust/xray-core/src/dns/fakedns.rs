@@ -41,6 +41,7 @@ pub struct FakeDnsPoolSettings {
 /// The `"fakeDns"` root object: one pool element or a `pools` array (Go's
 /// untagged `FakeDNSConfig`).
 #[derive(Clone, Debug, serde::Serialize)]
+#[serde(transparent)]
 pub struct FakeDnsSettings {
     pub pools: Vec<FakeDnsPoolSettings>,
 }

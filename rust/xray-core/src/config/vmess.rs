@@ -20,7 +20,6 @@ struct User {
 }
 impl User {
     fn compile(&self) -> Result<Account> {
-        ensure!(self.level == 0, "VMess policy levels are not migrated yet");
         ensure!(
             self.alter_id == 0,
             "legacy VMess alterId authentication is not supported"
@@ -29,11 +28,12 @@ impl User {
             self.experiments.is_empty(),
             "VMess experiments are not migrated yet"
         );
-        Account::from_user_id(&self.id, self.email.clone())
+        Ok(Account::from_user_id(&self.id, self.email.clone())?.with_level(self.level))
     }
     fn security(&self) -> Result<Security> {
         match self.security.to_ascii_lowercase().as_str() {
-            "" | "auto" | "aes-128-gcm" => Ok(Security::Aes128Gcm),
+            "" | "auto" => Ok(crate::protocol::vmess::default_security()),
+            "aes-128-gcm" => Ok(Security::Aes128Gcm),
             "chacha20-poly1305" => Ok(Security::Chacha20Poly1305),
             _ => anyhow::bail!("unsupported VMess security {:?}", self.security),
         }

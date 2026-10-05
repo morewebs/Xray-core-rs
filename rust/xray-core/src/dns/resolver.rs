@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -35,6 +35,11 @@ pub struct Upstream {
 #[derive(Clone)]
 pub enum ServerLink {
     Classic(Upstream),
+    /// Domain endpoint identity retained for application routing.
+    Domain {
+        destination: crate::address::Destination,
+        transport: Transport,
+    },
     /// DNS-over-HTTPS / DNS-over-TLS; the client restores the caller's
     /// original query ID so the shared validation applies unchanged.
     Encrypted(std::sync::Arc<super::encrypted::EncryptedClient>),
@@ -47,6 +52,14 @@ impl std::fmt::Debug for ServerLink {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Classic(upstream) => formatter.debug_tuple("Classic").field(upstream).finish(),
+            Self::Domain {
+                destination,
+                transport,
+            } => formatter
+                .debug_tuple("Domain")
+                .field(destination)
+                .field(transport)
+                .finish(),
             Self::Encrypted(client) => formatter
                 .debug_tuple("Encrypted")
                 .field(&client.endpoint().host())
@@ -185,6 +198,7 @@ pub struct LookupResult {
 
 struct Inner {
     config: ResolverConfig,
+    application: OnceLock<super::app_network::NetworkBinding>,
     cache: Mutex<Cache>,
     flights: Mutex<HashMap<CacheKey, Weak<AsyncMutex<()>>>>,
 }
@@ -203,12 +217,17 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Resolver {
+    pub(crate) fn bind_application(&self, binding: super::app_network::NetworkBinding) {
+        let _ = self.inner.application.set(binding);
+    }
+
     pub fn new(mut config: ResolverConfig) -> Result<Self> {
         if config.timeout.is_zero() {
             return Err(DnsError::InvalidConfig("query timeout is zero"));
         }
         if config.servers.iter().any(|server| match server {
             ServerLink::Classic(upstream) => upstream.address.port() == 0,
+            ServerLink::Domain { destination, .. } => destination.port == 0,
             ServerLink::Encrypted(client) => client.endpoint().port() == 0,
             ServerLink::FakeDns(_) => false,
         }) {
@@ -234,6 +253,7 @@ impl Resolver {
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
+                application: OnceLock::new(),
                 cache: Mutex::new(Cache::default()),
                 flights: Mutex::new(HashMap::new()),
             }),
@@ -418,8 +438,20 @@ impl Resolver {
             // Independent ephemeral sockets plus a random transaction ID defend
             // each UDP exchange; connected sockets restrict the response source.
             let id = rand::random::<u16>();
-            let bytes = wire::encode_query(id, &question, self.inner.config.client_ip)?;
-            let result = timeout(self.inner.config.timeout, async {
+            let bytes = match server {
+                ServerLink::Encrypted(client) => client
+                    .generated_query(id, &question)
+                    .map_err(|error| DnsError::Unsupported(error.to_string()))?,
+                _ => wire::encode_query(id, &question, self.inner.config.client_ip)?,
+            };
+            let cancel = self
+                .inner
+                .application
+                .get()
+                .and_then(|binding| binding.slot.get())
+                .map(|network| network.cancellation())
+                .unwrap_or_default();
+            let operation = async {
                 match server {
                     ServerLink::FakeDns(engine) => {
                         // The fake engine leases pool addresses for the
@@ -447,21 +479,117 @@ impl Resolver {
                         }
                     }
                     ServerLink::Classic(upstream) => {
-                        exchange(
-                            *upstream,
+                        if let Some(binding) = self.inner.application.get() {
+                            let target = crate::address::Destination {
+                                address: crate::address::Address::Ip(upstream.address.ip()),
+                                port: upstream.address.port(),
+                            };
+                            application_exchange(
+                                binding,
+                                &target,
+                                upstream.transport,
+                                &bytes,
+                                id,
+                                &question,
+                            )
+                            .await
+                        } else {
+                            exchange(
+                                *upstream,
+                                &bytes,
+                                id,
+                                &question,
+                                self.inner.config.tcp_fallback,
+                            )
+                            .await
+                        }
+                    }
+                    ServerLink::Domain {
+                        destination,
+                        transport,
+                    } => {
+                        let default_binding = super::app_network::NetworkBinding {
+                            slot: Arc::new(OnceLock::new()),
+                            tag: String::new(),
+                            local: true,
+                        };
+                        let binding = self.inner.application.get().unwrap_or(&default_binding);
+                        application_exchange(
+                            binding,
+                            destination,
+                            *transport,
                             &bytes,
                             id,
                             &question,
-                            self.inner.config.tcp_fallback,
                         )
                         .await
                     }
                     ServerLink::Encrypted(client) => {
                         // The encrypted client runs its own budget internally;
                         // it restores the caller's ID so validation is shared.
-                        client
-                            .exchange(&bytes, &tokio_util::sync::CancellationToken::new())
-                            .await
+                        client.attach_runtime_cancellation(cancel.clone());
+                        let response = if let Some(binding) = self.inner.application.get() {
+                            if client.endpoint().mode() == super::encrypted::DialMode::Routed
+                                && client.dial_target().bootstrap.is_empty()
+                                && key
+                                    .name
+                                    .trim_end_matches('.')
+                                    .eq_ignore_ascii_case(client.endpoint().host())
+                            {
+                                return Err(DnsError::Unsupported("encrypted DNS resolver cannot resolve itself; configure hosts or an IP endpoint".into()));
+                            }
+                            client
+                                .exchange_with_factory(&bytes, &cancel, |target| async move {
+                                    let network =
+                                        if target.mode == super::encrypted::DialMode::Routed {
+                                            binding.network()
+                                        } else {
+                                            None
+                                        };
+                                    if let Some(network) = network {
+                                        let destinations = if target.bootstrap.is_empty() {
+                                            vec![crate::address::Destination::new(
+                                                &target.host,
+                                                target.port,
+                                            )?]
+                                        } else {
+                                            target
+                                                .bootstrap
+                                                .iter()
+                                                .map(|target| crate::address::Destination {
+                                                    address: crate::address::Address::Ip(
+                                                        target.ip(),
+                                                    ),
+                                                    port: target.port(),
+                                                })
+                                                .collect()
+                                        };
+                                        let mut last_error = None;
+                                        for destination in destinations {
+                                            match network
+                                                .connect_tcp(&binding.tag, &destination, if client.endpoint().protocol() == super::encrypted::EncryptedProtocol::Https { "https" } else { "tls" })
+                                                .await
+                                            {
+                                                Ok(stream) => return Ok(stream),
+                                                Err(error) => last_error = Some(error),
+                                            }
+                                        }
+                                        Err(last_error.expect("at least one DNS endpoint").into())
+                                    } else if target.bootstrap.is_empty() {
+                                        // Explicit local mode uses the OS resolver, matching DialSystem.
+                                        let stream =
+                                            TcpStream::connect((target.host.as_str(), target.port))
+                                                .await?;
+                                        Ok(Box::new(stream) as crate::transport::BoxStream)
+                                    } else {
+                                        super::encrypted::connect_bootstrap(target).await
+                                    }
+                                })
+                                .await
+                        } else {
+                            client.exchange(&bytes, &cancel).await
+                        };
+                        response
                             .map_err(|error| DnsError::Unsupported(error.to_string()))
                             .and_then(|reply| {
                                 let message = wire::decode(&reply)?;
@@ -470,8 +598,12 @@ impl Resolver {
                             })
                     }
                 }
-            })
-            .await;
+            };
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok(Err(DnsError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "DNS runtime stopped")))),
+                result = timeout(self.inner.config.timeout, operation) => result,
+            };
             match result {
                 Ok(Ok(message)) => {
                     let answer = answer_from_message(&message, &question)?;
@@ -526,6 +658,73 @@ pub(super) fn validate_response(message: &Message, id: u16, question: &Question)
         return Err(DnsError::MismatchedResponse);
     }
     Ok(())
+}
+
+async fn application_exchange(
+    binding: &super::app_network::NetworkBinding,
+    target: &crate::address::Destination,
+    transport: Transport,
+    bytes: &[u8],
+    id: u16,
+    question: &Question,
+) -> Result<Message> {
+    let response = match transport {
+        Transport::Tcp => {
+            let mut stream: crate::transport::BoxStream = if let Some(network) = binding.network() {
+                network.connect_tcp(&binding.tag, target, "dns").await?
+            } else {
+                Box::new(
+                    TcpStream::connect((target.address.to_string().as_str(), target.port)).await?,
+                )
+            };
+            write_tcp_message(&mut stream, bytes).await?;
+            read_tcp_message(&mut stream)
+                .await?
+                .ok_or(DnsError::Malformed("EOF before DNS response"))?
+        }
+        Transport::Udp => {
+            if let Some(network) = binding.network() {
+                network.exchange_udp(&binding.tag, target, bytes).await?
+            } else {
+                let host = target.address.to_string();
+                let endpoint = tokio::net::lookup_host((host.as_str(), target.port))
+                    .await?
+                    .next()
+                    .ok_or(DnsError::EmptyResponse)?;
+                let socket = UdpSocket::bind(if endpoint.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                })
+                .await?;
+                socket.connect(endpoint).await?;
+                if socket.send(bytes).await? != bytes.len() {
+                    return Err(DnsError::Malformed("short UDP send"));
+                }
+                let mut buffer = vec![0; MAX_MESSAGE_SIZE];
+                loop {
+                    let size = socket.recv(&mut buffer).await?;
+                    if size < 2 || u16::from_be_bytes([buffer[0], buffer[1]]) != id {
+                        continue;
+                    }
+                    let message = wire::decode_question_section(&buffer[..size])?;
+                    if validate_response(&message, id, question).is_err() {
+                        continue;
+                    }
+                    buffer.truncate(size);
+                    break buffer;
+                }
+            }
+        }
+    };
+    let message = wire::decode_question_section(&response)?;
+    validate_response(&message, id, question)?;
+    if message.header.is_truncated() {
+        return Err(DnsError::Truncated);
+    }
+    let message = wire::decode(&response)?;
+    validate_response(&message, id, question)?;
+    Ok(message)
 }
 
 async fn exchange(

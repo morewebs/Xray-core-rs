@@ -1,16 +1,22 @@
-//! Single-account Shadowsocks 2022 TCP and UDP, pinned to sing-shadowsocks v0.2.7.
+//! Shadowsocks 2022 TCP and UDP, pinned to sing-shadowsocks v0.2.7.
 //!
-//! Supports 2022-blake3-aes-128-gcm and 2022-blake3-aes-256-gcm. Extended
-//! identity headers, relay/multi-user key chains, and ChaCha2022 are not
-//! supported here. Account clones share replay state. The caller supplies
+//! Supports single-key AES128, AES256, and ChaCha20-Poly1305 methods,
+//! AES multi-user admission and outbound extended identity key chains.
+//! Immutable AES relay inbounds remove one EIH and forward opaque records.
+//! Account clones share
+//! replay state. The caller supplies
 //! handshake deadlines and socket-level close/drain policy.
 
 mod codec;
+pub mod relay;
 mod stream;
 pub mod udp;
+mod users;
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::Engine;
+#[cfg(test)]
+use base64::engine::general_purpose::STANDARD;
 use rand::{Rng, RngCore};
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,6 +35,7 @@ use crate::{
     transport::BoxStream,
 };
 pub use stream::Shadowsocks2022Stream;
+pub use users::MultiUserValidator;
 
 pub const MAX_PAYLOAD_LENGTH: usize = u16::MAX as usize;
 pub const MAX_PADDING_LENGTH: usize = 900;
@@ -37,6 +44,25 @@ pub const TIMESTAMP_TOLERANCE_SECONDS: u64 = 30;
 // seconds because the timestamp is truncated to seconds. Keep salts that long.
 const REPLAY_LIFETIME: Duration = Duration::from_secs(61);
 const REPLAY_CAPACITY: usize = 65_536;
+
+/// Go StdEncoding ignores CR/LF and accepts unused nonzero padding bits.
+pub(crate) fn decode_psk(password: &str) -> Result<Zeroizing<Vec<u8>>> {
+    const GO_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    let encoded = Zeroizing::new(
+        password
+            .bytes()
+            .filter(|byte| !matches!(*byte, b'\r' | b'\n'))
+            .collect::<Vec<_>>(),
+    );
+    Ok(Zeroizing::new(
+        GO_BASE64
+            .decode(encoded.as_slice())
+            .context("invalid Shadowsocks2022 base64 PSK")?,
+    ))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CipherKind {
@@ -106,6 +132,8 @@ pub struct Account {
     kind: CipherKind,
     key: Arc<Zeroizing<Vec<u8>>>,
     email: String,
+    level: u32,
+    identity_keys: Arc<Vec<Zeroizing<Vec<u8>>>>,
     received: Arc<Mutex<ReplayCache>>,
     generated: Arc<Mutex<ReplayCache>>,
 }
@@ -118,23 +146,25 @@ impl fmt::Debug for Account {
     }
 }
 impl Account {
+    pub fn new_client(kind: CipherKind, password: &str, email: String) -> Result<Self> {
+        let mut keys = password
+            .split(':')
+            .map(|part| Self::new(kind, part, email.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            keys.len() == 1 || kind != CipherKind::ChaCha20Poly1305,
+            "Shadowsocks2022 ChaCha does not support identity key chains"
+        );
+        let mut account = keys.pop().context("missing Shadowsocks2022 PSK")?;
+        account.identity_keys = Arc::new(keys.into_iter().map(|key| (*key.key).clone()).collect());
+        Ok(account)
+    }
     pub fn new(kind: CipherKind, password: &str, email: String) -> Result<Self> {
         ensure!(
             !password.contains(':'),
-            "Shadowsocks2022 EIH/multi-user relay key chains are unsupported"
+            "Shadowsocks2022 single inbound requires one base64 PSK"
         );
-        // Go's base64.StdEncoding ignores CR/LF inside encoded key strings.
-        let encoded = Zeroizing::new(
-            password
-                .bytes()
-                .filter(|byte| !matches!(*byte, b'\r' | b'\n'))
-                .collect::<Vec<_>>(),
-        );
-        let key = Zeroizing::new(
-            STANDARD
-                .decode(encoded.as_slice())
-                .context("invalid Shadowsocks2022 base64 PSK")?,
-        );
+        let key = decode_psk(password)?;
         Self::from_key(kind, &key, email)
     }
     /// Like the pinned Go constructor, longer decoded keys use SHA256 truncated
@@ -153,6 +183,8 @@ impl Account {
             kind,
             key: Arc::new(Zeroizing::new(key)),
             email,
+            level: 0,
+            identity_keys: Arc::default(),
             received: Arc::default(),
             generated: Arc::default(),
         })
@@ -162,6 +194,13 @@ impl Account {
     }
     pub fn email(&self) -> &str {
         &self.email
+    }
+    pub fn with_level(mut self, level: u32) -> Self {
+        self.level = level;
+        self
+    }
+    pub fn level(&self) -> u32 {
+        self.level
     }
     fn admit_received(&self, salt: &[u8]) -> Result<()> {
         self.received
@@ -200,11 +239,42 @@ pub async fn accept(mut stream: BoxStream, account: &Account) -> Result<(BoxStre
         count == prefix.len(),
         "short Shadowsocks2022 initial fixed header"
     );
+    accept_header(stream, account, &prefix).await
+}
+
+pub async fn accept_multi(
+    mut stream: BoxStream,
+    users: &MultiUserValidator,
+) -> Result<(BoxStream, Request)> {
+    let salt_length = users.root.kind.key_len();
+    let mut prefix = vec![0; salt_length + 16 + codec::REQUEST_FIXED_LENGTH + codec::TAG_LENGTH];
+    let count = stream
+        .read(&mut prefix)
+        .await
+        .context("read Shadowsocks2022 multi-user prefix")?;
+    ensure!(
+        count == prefix.len(),
+        "short Shadowsocks2022 initial multi-user fixed header"
+    );
+    let salt = &prefix[..salt_length];
+    let mut identity: [u8; 16] = prefix[salt_length..salt_length + 16].try_into().unwrap();
+    codec::identity_crypt(&users.root.key, salt, &mut identity, false)?;
+    let account = users.select(&identity)?;
+    prefix.drain(salt_length..salt_length + 16);
+    accept_header(stream, &account, &prefix).await
+}
+
+async fn accept_header(
+    mut stream: BoxStream,
+    account: &Account,
+    prefix: &[u8],
+) -> Result<(BoxStream, Request)> {
+    let salt_length = account.kind.key_len();
     let salt = prefix[..salt_length].to_vec();
     let mut cipher = codec::Cipher::new(account, &salt)?;
     let fixed = cipher
         .open(&prefix[salt_length..])
-        .context("authenticate single-account Shadowsocks2022 header (EIH unsupported)")?;
+        .context("authenticate Shadowsocks2022 fixed header")?;
     let length = codec::parse_request_fixed(&fixed, unix_time()?)?;
     let mut variable = vec![0; length + codec::TAG_LENGTH];
     stream
@@ -215,10 +285,11 @@ pub async fn accept(mut stream: BoxStream, account: &Account) -> Result<(BoxStre
     let (destination, initial) = codec::parse_request_variable(&variable).await?;
     account.admit_received(&salt)?; // Unauthenticated salts cannot poison the cache.
     let request = Request {
-        level: 0,
+        level: account.level,
         destination,
         user: account.email.clone(),
         initial_payload: Vec::new(),
+        attributes: Default::default(),
         reply: Reply::None,
     };
     let stream = Shadowsocks2022Stream::server(stream, account.clone(), salt, cipher, initial);
@@ -238,8 +309,21 @@ pub async fn connect(
     rand::rngs::OsRng
         .try_fill_bytes(&mut padding)
         .context("generate Shadowsocks2022 padding")?;
-    let (wire, cipher) =
+    let (mut wire, cipher) =
         codec::request(account, &salt, target, &padding, &[], unix_time()?).await?;
+    if !account.identity_keys.is_empty() {
+        let mut identities = Vec::with_capacity(account.identity_keys.len() * 16);
+        for (index, key) in account.identity_keys.iter().enumerate() {
+            let next = account
+                .identity_keys
+                .get(index + 1)
+                .map_or(account.key.as_slice(), |key| key.as_slice());
+            let mut identity = crate::protocol::ss2022_udp::identity_hash(next);
+            codec::identity_crypt(key, &salt, &mut identity, true)?;
+            identities.extend_from_slice(&identity);
+        }
+        wire.splice(salt.len()..salt.len(), identities);
+    }
     stream
         .write_all(&wire)
         .await

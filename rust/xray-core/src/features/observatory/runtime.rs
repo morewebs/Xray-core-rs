@@ -36,9 +36,10 @@ pub trait RoutedProbeDialer: Send + Sync + 'static {
 }
 
 struct RoutedOutbounds {
-    /// Snapshot of the immutable root dispatcher registry. Empty tags are not
+    /// Standalone registry snapshot. Empty tags are not
     /// registered in Go's taggedHandler map and therefore cannot be selected.
     tags: Vec<String>,
+    registry: Option<Arc<dyn crate::router::OutboundRegistry>>,
     dialer: Arc<dyn RoutedProbeDialer>,
 }
 
@@ -50,7 +51,17 @@ impl RoutedOutbounds {
             !tags.windows(2).any(|pair| pair[0] == pair[1]),
             "duplicate observatory outbound tag"
         );
-        Ok(Self { tags, dialer })
+        Ok(Self {
+            tags,
+            dialer,
+            registry: None,
+        })
+    }
+
+    fn tags(&self) -> Vec<String> {
+        self.registry
+            .as_ref()
+            .map_or_else(|| self.tags.clone(), |registry| registry.candidates())
     }
 }
 
@@ -60,7 +71,8 @@ impl OutboundSelector for RoutedOutbounds {
         // app/proxyman/outbound/outbound.go: literal HasPrefix, unique tags,
         // sorted result. Empty prefix selects every registered nonempty tag.
         Ok(crate::router::balancer::select_outbounds(
-            &self.tags, selectors,
+            &self.tags(),
+            selectors,
         ))
     }
 }
@@ -69,9 +81,7 @@ impl OutboundSelector for RoutedOutbounds {
 impl ProbeConnector for RoutedOutbounds {
     async fn connect(&self, outbound_tag: &str, target: &ProbeTarget) -> Result<BoxStream> {
         ensure!(
-            self.tags
-                .binary_search_by(|tag| tag.as_str().cmp(outbound_tag))
-                .is_ok(),
+            self.tags().iter().any(|tag| tag == outbound_tag),
             "unknown observatory outbound tag {outbound_tag:?}"
         );
         let destination = Destination::new(&target.host, target.port)
@@ -85,8 +95,8 @@ impl ProbeConnector for RoutedOutbounds {
 
 /// A real provider and an owned scheduler future; construction starts no task.
 /// Root owns polling, cancellation and joining through its existing JoinSet.
-/// An immutable tag registry matches the current immutable Dispatcher. Rebuild
-/// this value alongside a replacement dispatcher when outbound config changes.
+/// A running server supplies its shared registry so additions and removals
+/// affect subsequent probe selections.
 pub struct ObservatoryRuntime {
     observer: Observer,
     outbounds: Arc<RoutedOutbounds>,
@@ -100,6 +110,26 @@ impl ObservatoryRuntime {
         dialer: Arc<dyn RoutedProbeDialer>,
     ) -> Result<Self> {
         let outbounds = Arc::new(RoutedOutbounds::new(outbound_tags, dialer)?);
+        Self::from_outbounds(compiled, outbounds)
+    }
+
+    pub fn new_with_registry(
+        compiled: CompiledObservatory,
+        registry: Arc<dyn crate::router::OutboundRegistry>,
+        dialer: Arc<dyn RoutedProbeDialer>,
+    ) -> Result<Self> {
+        let outbounds = Arc::new(RoutedOutbounds {
+            tags: Vec::new(),
+            registry: Some(registry),
+            dialer,
+        });
+        Self::from_outbounds(compiled, outbounds)
+    }
+
+    fn from_outbounds(
+        compiled: CompiledObservatory,
+        outbounds: Arc<RoutedOutbounds>,
+    ) -> Result<Self> {
         let selectors = compiled.probe.subject_selector.clone();
         let observer = Observer::new(compiled.probe, outbounds.clone())?;
         Ok(Self {

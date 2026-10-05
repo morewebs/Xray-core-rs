@@ -63,7 +63,13 @@ use super::{Reply, Request};
 use crate::address::{Address, Destination};
 
 const VERSION: u8 = 0;
-const TCP_COMMAND: u8 = 1;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Command {
+    Tcp = 1,
+    Udp = 2,
+    Mux = 3,
+}
 
 /// `vless.XRV` (`proxy/vless/vless.go`): the Vision flow, the only request
 /// flow Go's inbound accepts beyond the empty flow.
@@ -89,6 +95,9 @@ pub struct Account {
 /// matched account's UUID (the Vision codec's per-user seed, like Go's
 /// `proxy.NewTrafficState(userSentID)`).
 pub struct Accepted {
+    pub command: Command,
+    /// Vision accounts restrict every Mux session to UDP, even without flow addon.
+    pub mux_udp_only: bool,
     pub request: Request,
     /// The validated request flow: empty for plaintext accounts, otherwise
     /// exactly `xtls-rprx-vision`.
@@ -113,6 +122,30 @@ pub async fn read_request<R: AsyncRead + Unpin>(
     reader: &mut R,
     accounts: &[Account],
 ) -> Result<Accepted> {
+    read_request_with_lookup(reader, |id| {
+        accounts
+            .iter()
+            .rev()
+            .find(|account| bool::from(authentication_id(account.id).ct_eq(&authentication_id(id))))
+            .cloned()
+    })
+    .await
+}
+
+/// Go's validator ignores UUID bytes six and seven (ProcessUUID). Preserve
+/// the original account UUID for Vision; normalize only the lookup key.
+pub(crate) fn authentication_id(mut id: [u8; 16]) -> [u8; 16] {
+    id[6] = 0;
+    id[7] = 0;
+    id
+}
+
+/// Resolve the user after reading its credential so live API mutations also
+/// affect a connection that was accepted before it sent its request header.
+pub(crate) async fn read_request_with_lookup<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut lookup: impl FnMut([u8; 16]) -> Option<Account>,
+) -> Result<Accepted> {
     let version = reader.read_u8().await.context("read VLESS version")?;
     ensure!(version == VERSION, "unsupported VLESS version {version}");
 
@@ -121,26 +154,29 @@ pub async fn read_request<R: AsyncRead + Unpin>(
         .read_exact(&mut id)
         .await
         .context("read VLESS UUID")?;
-    let mut authenticated = None;
-    for account in accounts {
-        if bool::from(account.id.ct_eq(&id)) {
-            authenticated = Some(account);
-        }
-    }
-    let account = authenticated.context("invalid VLESS user")?;
+    let account = lookup(id).context("invalid VLESS user")?;
 
     let addons = read_addons(reader)
         .await
         .context("decode VLESS request addons")?;
-    let command = reader.read_u8().await.context("read VLESS command")?;
-    ensure!(
-        command == TCP_COMMAND,
-        "unsupported VLESS command {command}; only TCP is implemented"
-    );
-    let destination = read_destination(reader)
-        .await
-        .context("read VLESS destination")?;
+    let command = match reader.read_u8().await.context("read VLESS command")? {
+        1 => Command::Tcp,
+        2 => Command::Udp,
+        3 => Command::Mux,
+        command => bail!("unsupported VLESS command {command}"),
+    };
+    let destination = if command == Command::Mux {
+        Destination {
+            address: Address::Domain(crate::mux::MUX_DOMAIN.to_owned()),
+            port: 0,
+        }
+    } else {
+        read_destination(reader)
+            .await
+            .context("read VLESS destination")?
+    };
 
+    let mut initial_payload = Vec::new();
     // Flow validation mirrors the switch over `requestAddons.Flow` in
     // `proxy/vless/inbound/inbound.go` Process, which runs after the full
     // header decode. Only the TCP command reaches this point, so Go's
@@ -149,7 +185,19 @@ pub async fn read_request<R: AsyncRead + Unpin>(
         "" => {
             // Go rejects the empty client flow only for accounts whose flow
             // is exactly XRV; the `-udp443` spelling does not match it.
-            if account.flow == XRV_FLOW {
+            let mux_and_not_xudp = if account.flow == XRV_FLOW && command == Command::Mux {
+                // common/xudp uses session0. Go's inbound tests the first7
+                // buffered body bytes before permitting a flow-empty carrier.
+                initial_payload.resize(7, 0);
+                reader
+                    .read_exact(&mut initial_payload)
+                    .await
+                    .context("read VLESS implicit XUDP prefix")?;
+                !(initial_payload[2] == 0 && initial_payload[3] == 0 && initial_payload[6] == 2)
+            } else {
+                command == Command::Mux
+            };
+            if account.flow == XRV_FLOW && (command == Command::Tcp || mux_and_not_xudp) {
                 bail!(
                     "account {} is rejected since the client flow is empty. \
                      Note that the pure TLS proxy has certain TLS in TLS characters.",
@@ -158,6 +206,7 @@ pub async fn read_request<R: AsyncRead + Unpin>(
             }
         }
         XRV_FLOW => {
+            ensure!(command != Command::Udp, "{XRV_FLOW} doesn't support UDP");
             ensure!(
                 account.flow == addons.flow,
                 "account {} is not able to use the flow {}",
@@ -171,11 +220,14 @@ pub async fn read_request<R: AsyncRead + Unpin>(
     }
 
     Ok(Accepted {
+        command,
+        mux_udp_only: command == Command::Mux && account.flow == XRV_FLOW,
         request: Request {
             destination,
             user: account.email.clone(),
             level: account.level,
-            initial_payload: Vec::new(),
+            initial_payload,
+            attributes: Default::default(),
             reply: Reply::Vless,
         },
         flow: addons.flow,
@@ -189,6 +241,43 @@ pub async fn write_request<W: AsyncWrite + Unpin>(
     writer: &mut W,
     account: &Account,
     destination: &Destination,
+) -> Result<()> {
+    write_command(writer, account, destination, Command::Tcp).await
+}
+
+pub async fn write_udp_request<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    account: &Account,
+    destination: &Destination,
+) -> Result<()> {
+    ensure!(
+        account.flow.is_empty(),
+        "VLESS Vision UDP requires XUDP framing"
+    );
+    write_command(writer, account, destination, Command::Udp).await
+}
+
+pub async fn write_mux_request<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    account: &Account,
+) -> Result<()> {
+    write_command(
+        writer,
+        account,
+        &Destination {
+            address: Address::Domain(crate::mux::MUX_DOMAIN.to_owned()),
+            port: 0,
+        },
+        Command::Mux,
+    )
+    .await
+}
+
+async fn write_command<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    account: &Account,
+    destination: &Destination,
+    command: Command,
 ) -> Result<()> {
     // Encode before touching the socket so invalid addresses send no partial
     // authentication header. The largest valid base header is 278 bytes; a
@@ -223,7 +312,13 @@ pub async fn write_request<W: AsyncWrite + Unpin>(
     header.extend_from_slice(&account.id);
     header.push(addons.len() as u8);
     header.extend_from_slice(&addons);
-    header.push(TCP_COMMAND);
+    header.push(command as u8);
+    if command == Command::Mux {
+        return writer
+            .write_all(&header)
+            .await
+            .context("write VLESS mux request");
+    }
     header.extend_from_slice(&destination.port.to_be_bytes());
     match &destination.address {
         Address::Ip(IpAddr::V4(ip)) => {
@@ -646,6 +741,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn udp_and_mux_commands_preserve_body_and_source_flow_rules() {
+        let target = Destination::new("udp.example", 53).unwrap();
+        let mut wire = Vec::new();
+        write_udp_request(&mut wire, &account(), &target)
+            .await
+            .unwrap();
+        wire.extend_from_slice(b"\x00\x03udp");
+        let mut input = wire.as_slice();
+        let mut server_account = account();
+        server_account.flow = XRV_FLOW.to_owned();
+        let accepted = read_request(&mut input, &[server_account]).await.unwrap();
+        assert_eq!(accepted.command, Command::Udp);
+        assert_eq!(accepted.request.destination, target);
+        assert_eq!(input, b"\x00\x03udp");
+        let mut wire = Vec::new();
+        write_mux_request(&mut wire, &account()).await.unwrap();
+        assert_eq!(wire.len(), 19, "Mux carries no port or address");
+        wire.extend_from_slice(b"body");
+        let mut input = wire.as_slice();
+        let accepted = read_request(&mut input, &[account()]).await.unwrap();
+        assert_eq!(accepted.command, Command::Mux);
+        assert_eq!(
+            accepted.request.destination.address,
+            Address::Domain(crate::mux::MUX_DOMAIN.to_owned())
+        );
+        assert_eq!(accepted.request.destination.port, 0);
+        assert_eq!(input, b"body");
+        let mut vision = account();
+        vision.flow = XRV_FLOW.to_owned();
+        let mut wire = Vec::new();
+        assert!(
+            write_udp_request(&mut wire, &vision, &target)
+                .await
+                .is_err()
+        );
+        assert!(wire.is_empty());
+    }
+
     // Fixed version, UUID, no addons, TCP command and port 443, as emitted by
     // Go EncodeRequestHeader; address suffixes use VLESS's family bytes 1/2/3.
     fn request_fixture(address: &[u8]) -> Vec<u8> {
@@ -917,8 +1051,7 @@ mod tests {
             (0, 1, "version"),
             (1, 1, "invalid VLESS user"),
             (17, 1, "addons"),
-            (18, 2, "command 2"),
-            (18, 3, "command 3"),
+            (18, 0, "command 0"),
             (18, 4, "command 4"),
             (18, 255, "command 255"),
             (21, 4, "address family"),

@@ -1,15 +1,19 @@
 //! Native DNS wire codec, classic UDP/TCP resolver, cache, and query service.
 //!
 //! The module mirrors the address-query behavior in `app/dns` and `proxy/dns`.
-//! It does not implement encrypted DNS, FakeDNS, geodata server selection, or
-//! Xray's dispatcher integration. See `rust/notes/DNS.md` for integration limits.
+//! It includes encrypted DNS, FakeDNS, geodata server selection, system DNS,
+//! and policy-group parallel queries. Runtime dispatch integration is applied
+//! through the application layer.
 
 pub mod app;
+pub mod app_network;
 mod cache;
 pub mod fakedns;
+mod http2;
 pub mod network;
 mod resolver;
 mod service;
+pub(crate) mod system;
 pub mod wire;
 
 pub use cache::CacheConfig;

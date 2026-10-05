@@ -23,9 +23,25 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
-  # The Go reference implementation has been removed from the tree; the
-  # interop evidence lives in the git history (check out any commit before
-  # the removal and build target/reference-xray from ./main) and in
-  # notes/PARITY_AUDIT.md. Without a reference executable the interop
-  # targets self-skip and provide no interoperability proof, so no job
-  # runs them here.
+  interop:
+    name: Pinned Go / Rust interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The test peers live in a pinned commit preceding Go removal.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.0'
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check interoperability evidence gates
+        run: python -B -m unittest discover -s rust/interop -p 'test_*.py' -v
+      - name: Build all five historical peers and execute every interoperability target
+        run: python -B rust/interop/run.py

@@ -560,6 +560,45 @@ impl BodyEncoder {
     pub fn encode_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         self.encode_frame_with_rng(plaintext, &mut rand::rngs::OsRng)
     }
+    /// Go's packet writer chooses actual padding and silently drops frames
+    /// exceeding 8192 bytes. Padding SHAKE advances before a drop; length and
+    /// nonce state do not.
+    pub fn encode_packet(&mut self, plaintext: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.encode_packet_with_rng(plaintext, &mut rand::rngs::OsRng)
+    }
+    pub fn encode_packet_with_rng<R: RngCore + rand::CryptoRng>(
+        &mut self,
+        plaintext: &[u8],
+        rng: &mut R,
+    ) -> Result<Option<Vec<u8>>> {
+        if plaintext.is_empty() {
+            return Ok(None);
+        }
+        self.state.ensure_active()?;
+        let mut next = self.state.clone();
+        let padding_length = next.padding_length();
+        let overhead = TAG_LENGTH + next.length_width() + padding_length;
+        if plaintext.len() > MAX_WRITE_FRAME - overhead {
+            self.state = next;
+            return Ok(None);
+        }
+        let ciphertext = seal(
+            next.security,
+            &next.keys.body_key,
+            &chunk_nonce(&next.keys.body_iv, next.counter as u16),
+            plaintext,
+        )?;
+        let mut output = next.encode_length(ciphertext.len() + padding_length)?;
+        output.extend_from_slice(&ciphertext);
+        let padding_offset = output.len();
+        output.resize(padding_offset + padding_length, 0);
+        rng.try_fill_bytes(&mut output[padding_offset..])
+            .context("VMess padding randomness failed")?;
+        next.counter += 1;
+        self.state = next;
+        Ok(Some(output))
+    }
+
     /// Split one stream write according to the Go writer's 8192-byte buffers.
     /// An empty write is a no-op; call `encode_frame(&[])` explicitly for EOF.
     pub fn encode_stream(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
@@ -968,6 +1007,62 @@ mod tests {
                 state.next_shake(),
                 u16::from_be_bytes(pair.try_into().unwrap())
             );
+        }
+    }
+
+    #[test]
+    fn packet_actual_padding_boundary_and_source_drop_state() {
+        let options = OPTION_CHUNK_MASKING | OPTION_GLOBAL_PADDING;
+        for security in [Security::Aes128Gcm, Security::Chacha20Poly1305] {
+            let keys = BodyKeys::request(&header());
+            // Independently fixed SHAKE prefix fc91→17 padding,8e43 length
+            // mask. A packet8157 bytes fills8192 exactly despite stream max8110.
+            let mut encoder = BodyEncoder::new(security, options, keys.clone()).unwrap();
+            let payload = vec![1; 8157];
+            let wire = encoder
+                .encode_packet_with_rng(&payload, &mut FixedPadding)
+                .unwrap()
+                .unwrap();
+            assert_eq!(wire.len(), 8192);
+            let mut decoder = BodyDecoder::new(security, options, keys.clone()).unwrap();
+            assert_eq!(
+                decoder.decode_frame(&wire).unwrap(),
+                Some((BodyFrame::Data(payload), wire.len()))
+            );
+
+            let mut encoder = BodyEncoder::new(security, options, keys).unwrap();
+            assert!(
+                encoder
+                    .encode_packet_with_rng(&[], &mut FixedPadding)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(encoder.state.counter, 0);
+            assert!(
+                encoder
+                    .encode_packet_with_rng(&vec![2; 8158], &mut FixedPadding)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                encoder.state.counter, 0,
+                "drop must not consume an AEAD nonce"
+            );
+            // Drop consumed fc91 padding only. Next packet padding8e43%64=3,
+            // length mask ecc4;19-byte fixture+16-byte tag+3 padding=38→ece2.
+            let wire = encoder
+                .encode_packet_with_rng(b"VMess frame fixture", &mut FixedPadding)
+                .unwrap()
+                .unwrap();
+            assert_eq!(&wire[..2], &hex("ece2"));
+            assert_eq!(&wire[wire.len() - 3..], &[0x5a; 3]);
+            if security == Security::Aes128Gcm {
+                assert_eq!(
+                    &wire[2..wire.len() - 3],
+                    &hex("9d3ecdca9a91d60c2d796ea34c08deabb6e547c32f30ab50ab60e70e101e3bd0e16d2d")
+                );
+            }
+            assert_eq!(encoder.state.counter, 1);
         }
     }
 

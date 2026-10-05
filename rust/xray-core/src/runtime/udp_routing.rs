@@ -1,6 +1,6 @@
 //! Per-datagram SOCKS UDP routing and final freedom admission.
 //!
-//! Router matching uses the original destination and network="udp". Freedom
+//! Router matching uses the inbound sniffing route target and network="udp". Freedom
 //! redirects are applied afterwards. DNS is an explicit dependency: a configured
 //! resolver must be injected, and its errors never fall back to system DNS.
 //! Every returned address is checked once and the chosen numeric endpoint is
@@ -25,6 +25,24 @@ pub type ResolveFuture = Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + 
 /// should return a bounded address list and must preserve configured DNS policy.
 pub trait UdpResolver: Send + Sync {
     fn resolve(&self, host: String) -> ResolveFuture;
+
+    /// Freedom strategy lookups preserve the requested family before fallback.
+    fn resolve_options(&self, host: String, options: crate::dns::QueryOptions) -> ResolveFuture {
+        let lookup = self.resolve(host);
+        Box::pin(async move {
+            Ok(lookup
+                .await?
+                .into_iter()
+                .filter(|ip| (ip.is_ipv4() && options.ipv4) || (ip.is_ipv6() && options.ipv6))
+                .collect())
+        })
+    }
+
+    /// Routing queries exclude fake DNS pool answers. Non-FakeDNS resolvers
+    /// share the same lookup by default.
+    fn resolve_routing(&self, host: String) -> ResolveFuture {
+        self.resolve(host)
+    }
 }
 
 impl<F, Fut> UdpResolver for F
@@ -58,13 +76,16 @@ enum Capability {
     Direct {
         redirect: Option<Destination>,
         final_rules: FinalRules,
+        strategy: crate::protocol::freedom::DomainStrategy,
     },
     /// A mux-enabled outbound: UDP packets ride an XUDP (or plain mux)
     /// session of its carrier pool, exactly like Go's xudp/mux ClientManager.
     Tunnel {
         pool: std::sync::Arc<super::mux_runtime::MuxPool>,
         udp443: crate::config::Udp443Policy,
+        native: Option<Arc<super::native_udp::NativeUdpPool>>,
     },
+    Native(Arc<super::native_udp::NativeUdpPool>),
     Drop,
     Unsupported,
 }
@@ -75,6 +96,7 @@ pub struct RouteOutbound {
     tag: String,
     capability: Capability,
     counters: TrafficCounters,
+    packet_metadata: bool,
 }
 
 impl RouteOutbound {
@@ -102,10 +124,11 @@ impl RouteOutbound {
             Outbound::Freedom {
                 redirect,
                 final_rules,
-                ..
+                strategy,
             } if bare => Capability::Direct {
                 redirect: redirect.clone(),
                 final_rules: final_rules.clone(),
+                strategy: *strategy,
             },
             Outbound::Blackhole { .. } => Capability::Drop,
             // A mux-enabled outbound tunnels UDP through its carrier pool
@@ -115,6 +138,7 @@ impl RouteOutbound {
                 Capability::Tunnel {
                     pool: pool.clone(),
                     udp443,
+                    native: None,
                 }
             }
             _ => Capability::Unsupported,
@@ -123,24 +147,113 @@ impl RouteOutbound {
             tag: tag.into(),
             capability,
             counters: TrafficCounters::default(),
+            packet_metadata: false,
         }
+    }
+
+    /// SenderConfig presence initializes FinalMask even without mask entries.
+    /// Only the absent raw-wire branch exposes system PacketConn metadata.
+    pub(super) fn with_sender_absence(mut self, absent: bool) -> Self {
+        self.packet_metadata = absent;
+        self
+    }
+
+    pub(super) fn with_native(mut self, pool: Arc<super::native_udp::NativeUdpPool>) -> Self {
+        match &mut self.capability {
+            Capability::Unsupported => self.capability = Capability::Native(pool),
+            Capability::Tunnel { native, .. } => *native = Some(pool),
+            _ => {}
+        }
+        self
     }
 }
 
+enum PacketRoute<'a> {
+    Mux(&'a Arc<super::mux_runtime::MuxPool>),
+    Native(&'a Arc<super::native_udp::NativeUdpPool>),
+}
+
+impl PacketRoute<'_> {
+    async fn open(
+        &self,
+        route: usize,
+        target: &Destination,
+        context: &DispatchContext,
+        inbound_protocol: &str,
+    ) -> io::Result<Arc<super::mux_runtime::XudpLease>> {
+        match self {
+            Self::Mux(pool) => {
+                pool.open_xudp_context(route, target, context, inbound_protocol)
+                    .await
+            }
+            Self::Native(pool) => pool.open_context(target, context, inbound_protocol).await,
+        }
+        .map_err(io::Error::other)
+    }
+}
+
+type AssociationKey = (std::net::SocketAddr, Arc<str>, Arc<str>);
+type AssociationLeases =
+    std::collections::HashMap<AssociationKey, Arc<super::mux_runtime::XudpLease>>;
+
 struct Inner {
     router: Arc<RouterHandle>,
-    outbounds: Vec<RouteOutbound>,
+    outbounds: std::sync::RwLock<Vec<Option<Arc<RouteOutbound>>>>,
     inbound_protocol: Arc<str>,
     resolver: Arc<dyn UdpResolver>,
-    /// Open XUDP leases keyed by (route, source peer, target): one session
-    /// per association endpoint, so replies keep session affinity (Go's
-    /// dispatcher keys its UDP NAT the same way).
-    xudp: tokio::sync::Mutex<
-        std::collections::HashMap<
-            (usize, std::net::SocketAddr, Destination),
-            std::sync::Arc<super::mux_runtime::XudpLease>,
-        >,
-    >,
+    /// The first proxy link is retained by source peer, inbound tag and user.
+    xudp: tokio::sync::Mutex<AssociationLeases>,
+}
+
+impl Inner {
+    async fn packet_lease(
+        &self,
+        selected: usize,
+        context: &DispatchContext,
+        internal: bool,
+        inbound_protocol: &str,
+        pool: PacketRoute<'_>,
+    ) -> io::Result<DispatchAction> {
+        if internal {
+            return Ok(DispatchAction::Xudp {
+                lease: pool
+                    .open(selected, &context.destination, context, inbound_protocol)
+                    .await?,
+            });
+        }
+        let key = (
+            context.source,
+            context.inbound_tag.clone(),
+            context.user.clone(),
+        );
+        {
+            let mut leases = self.xudp.lock().await;
+            leases.retain(|_, lease| !lease.is_closed());
+            if let Some(lease) = leases.get(&key) {
+                return Ok(DispatchAction::Xudp {
+                    lease: lease.clone(),
+                });
+            }
+            if leases.len() >= 4096 {
+                return Err(io::Error::other("UDP association capacity exhausted"));
+            }
+        }
+        // Do not serialize other peers behind a slow proxy handshake.
+        let opened = pool
+            .open(selected, &context.destination, context, inbound_protocol)
+            .await?;
+        let mut leases = self.xudp.lock().await;
+        if let Some(existing) = leases.get(&key).filter(|lease| !lease.is_closed()) {
+            return Ok(DispatchAction::Xudp {
+                lease: existing.clone(),
+            });
+        }
+        if leases.len() >= 4096 {
+            return Err(io::Error::other("UDP association capacity exhausted"));
+        }
+        leases.insert(key, opened.clone());
+        Ok(DispatchAction::Xudp { lease: opened })
+    }
 }
 
 #[derive(Clone)]
@@ -164,7 +277,12 @@ impl RoutingDispatcher {
         Ok(Self {
             inner: Arc::new(Inner {
                 router,
-                outbounds,
+                outbounds: std::sync::RwLock::new(
+                    outbounds
+                        .into_iter()
+                        .map(|route| Some(Arc::new(route)))
+                        .collect(),
+                ),
                 inbound_protocol: inbound_protocol.into(),
                 resolver,
                 xudp: Default::default(),
@@ -179,26 +297,146 @@ impl RoutingDispatcher {
         let outbounds = self
             .inner
             .outbounds
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .cloned()
-            .map(|mut outbound| {
-                outbound.counters = stats.outbound_counters(&outbound.tag, policy);
-                outbound
+            .map(|outbound| {
+                outbound.as_ref().map(|outbound| {
+                    let mut outbound = outbound.as_ref().clone();
+                    outbound.counters = stats.outbound_counters(&outbound.tag, policy);
+                    Arc::new(outbound)
+                })
             })
             .collect();
         self.inner = Arc::new(Inner {
             router: Arc::clone(&self.inner.router),
-            outbounds,
+            outbounds: std::sync::RwLock::new(outbounds),
             inbound_protocol: Arc::clone(&self.inner.inbound_protocol),
             resolver: Arc::clone(&self.inner.resolver),
             xudp: Default::default(),
         });
         self
     }
+
+    /// Drop registration ownership only. Existing admitted leases own their
+    /// immutable dial identity and retain packet actors independently.
+    pub(super) fn retire(&self, index: usize) {
+        let mut routes = self
+            .inner
+            .outbounds
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(slot) = routes.get_mut(index) {
+            *slot = None;
+        }
+    }
+
+    pub(super) fn publish(
+        &self,
+        index: usize,
+        mut route: RouteOutbound,
+        stats: Option<&StatsManager>,
+        policy: SystemStatsPolicy,
+    ) {
+        if let Some(stats) = stats {
+            route.counters = stats.outbound_counters(&route.tag, policy);
+        }
+        let mut routes = self
+            .inner
+            .outbounds
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        routes.resize_with(index + 1, || None);
+        routes[index] = Some(Arc::new(route));
+    }
 }
 
 impl UdpDispatcher for RoutingDispatcher {
+    fn dispatch_link(
+        &self,
+        context: DispatchContext,
+        _payload: &[u8],
+        inbound_protocol: &'static str,
+    ) -> DispatchFuture {
+        let destination = context.destination.clone();
+        self.dispatch_route(context, destination, None, false, inbound_protocol, true)
+    }
+    fn dispatch_sniffed_link(
+        &self,
+        context: DispatchContext,
+        route_destination: Destination,
+        protocol: Option<&'static str>,
+        inbound_protocol: &'static str,
+    ) -> DispatchFuture {
+        self.dispatch_route(
+            context,
+            route_destination,
+            protocol,
+            false,
+            inbound_protocol,
+            true,
+        )
+    }
+    fn dispatch_source(
+        &self,
+        context: DispatchContext,
+        _payload: &[u8],
+        inbound_protocol: &'static str,
+    ) -> DispatchFuture {
+        let destination = context.destination.clone();
+        self.dispatch_route(context, destination, None, false, inbound_protocol, false)
+    }
+    fn dispatch_sniffed_source(
+        &self,
+        context: DispatchContext,
+        route_destination: Destination,
+        protocol: Option<&'static str>,
+        inbound_protocol: &'static str,
+    ) -> DispatchFuture {
+        self.dispatch_route(
+            context,
+            route_destination,
+            protocol,
+            false,
+            inbound_protocol,
+            false,
+        )
+    }
+
+    fn dispatch_internal(
+        &self,
+        context: DispatchContext,
+        _payload: &[u8],
+        protocol: Option<&'static str>,
+        skip_dns: bool,
+    ) -> DispatchFuture {
+        let destination = context.destination.clone();
+        self.dispatch_route(context, destination, protocol, skip_dns, "dns", false)
+    }
     fn dispatch(&self, context: DispatchContext) -> DispatchFuture {
+        let destination = context.destination.clone();
+        self.dispatch_sniffed(context, destination, None)
+    }
+    fn dispatch_sniffed(
+        &self,
+        context: DispatchContext,
+        route_destination: Destination,
+        protocol: Option<&'static str>,
+    ) -> DispatchFuture {
+        self.dispatch_route(context, route_destination, protocol, false, "", false)
+    }
+}
+
+impl RoutingDispatcher {
+    fn dispatch_route(
+        &self,
+        context: DispatchContext,
+        route_destination: Destination,
+        protocol: Option<&'static str>,
+        skip_dns: bool,
+        inbound_protocol: &'static str,
+        owned: bool,
+    ) -> DispatchFuture {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             if context.network != "udp" || !super::udp::valid_destination(&context.destination) {
@@ -207,20 +445,64 @@ impl UdpDispatcher for RoutingDispatcher {
                     "invalid UDP dispatch context",
                 ));
             }
-            let selected = inner.router.select(&RouteContext {
-                destination: &context.destination,
-                source: context.source,
-                inbound_tag: &context.inbound_tag,
-                user: &context.user,
-                network: "udp",
-            });
-            let outbound = inner.outbounds.get(selected).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "UDP router/outbound order mismatch",
-                )
-            })?;
-            let (redirect, final_rules) = match &outbound.capability {
+            if !skip_dns && !owned {
+                let mut leases = inner.xudp.lock().await;
+                leases.retain(|_, lease| !lease.is_closed());
+                let key = (
+                    context.source,
+                    context.inbound_tag.clone(),
+                    context.user.clone(),
+                );
+                if let Some(lease) = leases.get(&key) {
+                    // transport/internet/udp keeps one active inbound ray;
+                    // Keep packets do not reselect a route or a proxy target.
+                    return Ok(DispatchAction::Xudp {
+                        lease: lease.clone(),
+                    });
+                }
+            }
+            let event = context
+                .session
+                .as_ref()
+                .map(|session| {
+                    session.event(
+                        &context.destination,
+                        &route_destination,
+                        &context.destination,
+                        "udp",
+                    )
+                })
+                .unwrap_or_default();
+            let selected = crate::router::webhook::with_session(
+                event,
+                inner.router.select_with_route_resolver(
+                    &RouteContext {
+                        destination: &route_destination,
+                        source: context.source,
+                        inbound_tag: &context.inbound_tag,
+                        user: &context.user,
+                        network: "udp",
+                    },
+                    protocol,
+                    skip_dns,
+                    |host| inner.resolver.resolve_routing(host),
+                ),
+            )
+            .await
+            .0;
+            let outbound = inner
+                .outbounds
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(selected)
+                .and_then(Clone::clone)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "UDP router/outbound order mismatch",
+                    )
+                })?;
+            let (redirect, final_rules, strategy) = match &outbound.capability {
                 Capability::Drop => return Ok(DispatchAction::Drop),
                 Capability::Unsupported => {
                     return Err(io::Error::new(
@@ -228,7 +510,22 @@ impl UdpDispatcher for RoutingDispatcher {
                         format!("outbound {:?} does not support native UDP", outbound.tag),
                     ));
                 }
-                Capability::Tunnel { pool, udp443 } => {
+                Capability::Native(pool) => {
+                    return inner
+                        .packet_lease(
+                            selected,
+                            &context,
+                            skip_dns || owned,
+                            inbound_protocol,
+                            PacketRoute::Native(pool),
+                        )
+                        .await;
+                }
+                Capability::Tunnel {
+                    pool,
+                    udp443,
+                    native,
+                } => {
                     // Go's UDP/443 gate runs before either mux manager.
                     if context.destination.port == 443 {
                         match udp443 {
@@ -236,9 +533,20 @@ impl UdpDispatcher for RoutingDispatcher {
                                 return Err(io::Error::other("XUDP rejected UDP/443 traffic"));
                             }
                             crate::config::Udp443Policy::Skip => {
-                                return Err(io::Error::other(
-                                    "xudpProxyUDP443=skip requires native outbound UDP,                                      which is not integrated in this runtime build",
-                                ));
+                                let pool = native.as_ref().ok_or_else(|| {
+                                    io::Error::other(
+                                        "selected outbound has no native UDP/443 adapter",
+                                    )
+                                })?;
+                                return inner
+                                    .packet_lease(
+                                        selected,
+                                        &context,
+                                        skip_dns || owned,
+                                        inbound_protocol,
+                                        PacketRoute::Native(pool),
+                                    )
+                                    .await;
                             }
                             crate::config::Udp443Policy::Allow => {}
                         }
@@ -246,26 +554,21 @@ impl UdpDispatcher for RoutingDispatcher {
                     // One lease per (route, source peer, target); the caller
                     // sends every packet through it with per-packet targets,
                     // and a dead session is replaced on the next dispatch.
-                    let key = (selected, context.source, context.destination.clone());
-                    let mut leases = inner.xudp.lock().await;
-                    if let Some(lease) = leases.get(&key)
-                        && !lease.is_closed()
-                    {
-                        return Ok(DispatchAction::Xudp {
-                            lease: lease.clone(),
-                        });
-                    }
-                    let lease = pool
-                        .open_xudp(selected, &context.destination)
-                        .await
-                        .map_err(io::Error::other)?;
-                    leases.insert(key, lease.clone());
-                    return Ok(DispatchAction::Xudp { lease });
+                    return inner
+                        .packet_lease(
+                            selected,
+                            &context,
+                            skip_dns || owned,
+                            inbound_protocol,
+                            PacketRoute::Mux(pool),
+                        )
+                        .await;
                 }
                 Capability::Direct {
                     redirect,
                     final_rules,
-                } => (redirect.clone(), final_rules.clone()),
+                    strategy,
+                } => (redirect.clone(), final_rules.clone(), *strategy),
             };
             let destination = redirect.as_ref().unwrap_or(&context.destination);
             if !super::udp::valid_destination(destination) {
@@ -276,6 +579,10 @@ impl UdpDispatcher for RoutingDispatcher {
             }
             let addresses = match &destination.address {
                 Address::Ip(address) => vec![*address],
+                Address::Domain(host) if outbound.packet_metadata => {
+                    super::udp_packet_direct::resolve(host, strategy, inner.resolver.as_ref())
+                        .await?
+                }
                 Address::Domain(host) => inner.resolver.resolve(host.clone()).await?,
             };
             if addresses.is_empty() || addresses.len() > 4096 {
@@ -297,12 +604,42 @@ impl UdpDispatcher for RoutingDispatcher {
                 // Source freedom admission rejects a domain if any answer is
                 // blocked. Do not skip blocked answers to find a permitted one.
                 if final_rules
-                    .block_delay(&inner.inbound_protocol, "udp", address, destination.port)
+                    .block_delay(
+                        if inbound_protocol.is_empty() {
+                            &inner.inbound_protocol
+                        } else {
+                            inbound_protocol
+                        },
+                        "udp",
+                        address,
+                        destination.port,
+                    )
                     .is_some()
                 {
                     return Ok(DispatchAction::Drop);
                 }
                 target.get_or_insert(endpoint);
+            }
+            if outbound.packet_metadata {
+                let origin = if inbound_protocol.is_empty() {
+                    inner.inbound_protocol.clone()
+                } else {
+                    Arc::from(inbound_protocol)
+                };
+                let settings = super::udp_packet_direct::Settings {
+                    initial: context.destination.clone(),
+                    dial: destination.clone(),
+                    endpoint: target.expect("nonempty address list checked above"),
+                    redirect,
+                    final_rules,
+                    strategy,
+                    resolver: inner.resolver.clone(),
+                    origin,
+                    counters: outbound.counters.clone(),
+                };
+                return super::udp_packet_direct::open(selected, settings)
+                    .await
+                    .map(|lease| DispatchAction::Xudp { lease });
             }
             Ok(DispatchAction::TrackedDirect {
                 target: target.expect("nonempty address list checked above"),
@@ -327,6 +664,7 @@ mod tests {
 
     fn context(host: &str) -> DispatchContext {
         DispatchContext {
+            session: None,
             destination: Destination::new(host, 53).unwrap(),
             source: "192.0.2.10:4567".parse().unwrap(),
             inbound_tag: Arc::from("dns-in"),
@@ -390,6 +728,58 @@ mod tests {
             DispatchAction::TrackedDirect { target, route, .. } => (target, route),
             other => panic!("expected admitted endpoint, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn udp_ip_on_demand_routes_with_real_dns_before_final_redirect() {
+        struct SplitResolver(std::sync::atomic::AtomicUsize);
+        impl UdpResolver for SplitResolver {
+            fn resolve(&self, _: String) -> ResolveFuture {
+                panic!("numeric freedom redirect must not perform destination lookup")
+            }
+            fn resolve_routing(&self, host: String) -> ResolveFuture {
+                assert_eq!(host, "original.test");
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(vec!["192.0.2.7".parse().unwrap()]) })
+            }
+        }
+        let resolver = Arc::new(SplitResolver(std::sync::atomic::AtomicUsize::new(0)));
+        let dispatch = dispatcher(
+            serde_json::json!({"domainStrategy":"IPOnDemand","rules":[{
+                "ip":["192.0.2.0/24"],"domain":["full:original.test"],
+                "network":"udp","outboundTag":"out-1"
+            }]}),
+            vec![
+                (
+                    Outbound::Blackhole { response: vec![] },
+                    StreamSettings::default(),
+                ),
+                (
+                    direct(
+                        serde_json::json!([]),
+                        Some(Destination::new("198.51.100.8", 5353).unwrap()),
+                    ),
+                    StreamSettings::default(),
+                ),
+            ],
+            resolver.clone(),
+        );
+        let (target, route) = endpoint(
+            dispatch
+                .dispatch(DispatchContext {
+                    session: None,
+                    destination: Destination::new("original.test", 53).unwrap(),
+                    source: "192.0.2.5:4567".parse().unwrap(),
+                    inbound_tag: "dns-in".into(),
+                    user: "alice".into(),
+                    network: "udp",
+                })
+                .await
+                .unwrap(),
+        );
+        assert_eq!(route, 1);
+        assert_eq!(target, "198.51.100.8:5353".parse().unwrap());
+        assert_eq!(resolver.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -652,5 +1042,50 @@ mod tests {
         };
         assert_eq!(counters.uplink.unwrap().value(), 0);
         assert_eq!(counters.downlink.unwrap().value(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_absent_sender_direct_origin_selects_packet_delegate() {
+        let raw = vec![
+            serde_json::from_value::<OutboundConfig>(
+                serde_json::json!({"tag":"direct","protocol":"freedom"}),
+            )
+            .unwrap(),
+        ];
+        let route = Arc::new(Router::compile(&RoutingConfig::default(), &raw).unwrap());
+        for absent in [false, true] {
+            let dispatcher = RoutingDispatcher::new(
+                Arc::new(RouterHandle::new(route.clone())),
+                vec![
+                    RouteOutbound::from_config(
+                        &direct(serde_json::json!([]), None),
+                        &StreamSettings::default(),
+                        "direct",
+                        None,
+                    )
+                    .with_sender_absence(absent),
+                ],
+                "socks",
+                no_dns(),
+            )
+            .unwrap();
+            let action = dispatcher
+                .dispatch_link(
+                    DispatchContext {
+                        session: None,
+                        destination: Destination::new("127.0.0.1", 5353).unwrap(),
+                        ..context("unused.test")
+                    },
+                    b"packet",
+                    "socks",
+                )
+                .await
+                .unwrap();
+            assert_eq!(matches!(action, DispatchAction::Xudp { .. }), absent);
+            assert_eq!(
+                matches!(action, DispatchAction::TrackedDirect { .. }),
+                !absent
+            );
+        }
     }
 }

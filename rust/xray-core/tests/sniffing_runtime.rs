@@ -11,6 +11,17 @@ mod sniffing;
 // The sniffing module lives inside the private `runtime` module tree, so the
 // test compiles the file directly; the few `crate::` paths it uses are
 // re-exported here from the real crate.
+mod router {
+    pub use xray_core::router::Attributes;
+}
+
+mod dns {
+    pub use xray_core::dns::fakedns;
+}
+mod udp {
+    pub use xray_core::runtime::udp::*;
+}
+
 mod address {
     pub use xray_core::address::{Address, Destination};
 }
@@ -18,7 +29,9 @@ mod config {
     pub use xray_core::config::SniffingConfig;
 }
 mod geodata {
-    pub use xray_core::geodata::{DomainMatcher, GeoDataStore, IpMatcher, domain};
+    pub use xray_core::geodata::{
+        DynamicDomainMatcher, DynamicIpMatcher, GeoDataRegistry, GeoDataStore, domain,
+    };
 }
 
 use std::time::Duration;
@@ -421,7 +434,8 @@ fn sniffing_request_compiles_dest_override_and_flags() {
     // Build validates destOverride regardless of enabled.
     assert!(
         compile_request(serde_json::json!({"enabled": false, "destOverride": ["fakedns"]}))
-            .is_err()
+            .unwrap()
+            .is_none()
     );
     assert!(
         compile_request(serde_json::json!({"enabled": false, "destOverride": ["http"]}))
@@ -434,11 +448,13 @@ fn sniffing_request_compiles_dest_override_and_flags() {
             .is_none()
     );
 
-    // fakedns and unknown protocols fail explicitly.
-    let error =
-        compile_request(serde_json::json!({"enabled": true, "destOverride": ["fakedns+others"]}))
-            .unwrap_err();
-    assert!(error.to_string().contains("fakedns"));
+    let request = compile_request(
+        serde_json::json!({"enabled": true, "destOverride": ["fakedns", "fakedns+others"]}),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(request.dest_override, ["fakedns", "fakedns"]);
+    // Unknown protocols still fail explicitly.
     assert!(
         compile_request(serde_json::json!({"enabled": true, "destOverride": ["smtp"]})).is_err()
     );
@@ -614,15 +630,29 @@ fn protocol_rules_are_conjunctive_with_other_conditions() {
 }
 
 #[test]
-fn unknown_rule_protocols_are_rejected_explicitly() {
-    for protocol in ["smtp", "http1", ""] {
+fn arbitrary_rule_protocols_match_case_sensitive_nonempty_prefixes() {
+    let destination = Destination::new("example.test", 443).unwrap();
+    for (protocols, observed, expected) in [
+        (vec!["https"], Some("https"), true),
+        (vec!["smtp"], Some("smtp-custom"), true),
+        (vec!["http1"], Some("http1.1"), true),
+        (vec!["http"], Some("https"), true),
+        (vec!["smtp"], Some("SMTP"), false),
+        (vec!["https"], Some("http"), false),
+        (vec![""], Some("https"), false),
+        (vec!["", "smtp"], Some("smtp"), true),
+        (vec!["https"], Some(""), false),
+        (vec!["https"], None, false),
+    ] {
         let config = routing_config(serde_json::json!([
-            {"protocol": [protocol], "outboundTag": "blocked"},
+            {"protocol": protocols, "outboundTag": "blocked"},
         ]));
-        let error = Router::compile(&config.routing, &config.outbounds)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("protocol"), "{protocol}: {error}");
+        let router = Router::compile(&config.routing, &config.outbounds).unwrap();
+        assert_eq!(
+            router.select_with_route_sniffed(&route_context(&destination), observed),
+            if expected { (1, true) } else { (0, false) },
+            "{protocols:?} against {observed:?}",
+        );
     }
 }
 
@@ -682,16 +712,14 @@ fn inbound_sniffing_rejects_unknown_keys_and_values() {
     let error = format!("{error:#}");
     assert!(error.contains("destOveride"), "{error}");
 
-    // fakedns fails explicitly, even when sniffing is disabled (Go's Build
-    // validates destOverride regardless of enabled).
+    // Both FakeDNS override names are valid even when sniffing is disabled.
     let config = Config::from_json(
         r#"{"inbounds": [{"port": 1080, "protocol": "http",
              "sniffing": {"enabled": false, "destOverride": ["fakedns+others"]}}],
              "outbounds": [{"protocol": "freedom"}]}"#,
     )
     .unwrap();
-    let error = format!("{:#}", config.validate().unwrap_err());
-    assert!(error.contains("fakedns"), "{error}");
+    config.validate().unwrap();
 
     // Unknown protocols and illegal exclusion rules fail validation.
     let config = Config::from_json(
@@ -709,4 +737,489 @@ fn inbound_sniffing_rejects_unknown_keys_and_values() {
     )
     .unwrap();
     assert!(config.validate().is_err());
+}
+
+fn fake_engine() -> dns::fakedns::FakeDnsEngine {
+    dns::fakedns::FakeDnsEngine::new(&dns::fakedns::FakeDnsSettings::defaults(true, false)).unwrap()
+}
+
+#[tokio::test]
+async fn fake_dns_metadata_recovers_without_reading_and_forces_target_override() {
+    let engine = fake_engine();
+    let ip = engine.fake_ip_for_domain("leased.example", true, false)[0];
+    let destination = Destination::new(&ip.to_string(), 443).unwrap();
+    let (mut writer, reader) = tokio::io::duplex(128);
+    let (mut stream, result) = tokio::time::timeout(
+        Duration::from_millis(20),
+        sniffing::sniff_with_metadata(
+            reader,
+            Network::Tcp,
+            true,
+            SniffLimits::default(),
+            &destination,
+            Some(&engine),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(stream.pending().is_empty());
+    let result = result.unwrap();
+    assert_eq!(result.result, sniffed("fakedns", "leased.example"));
+    let request = compile_request(serde_json::json!({"enabled":true,"destOverride":["fakedns+others"],"routeOnly":true,"metadataOnly":true})).unwrap().unwrap();
+    assert_eq!(
+        request.destination_override_with_metadata(&result, &destination, Some(&engine)),
+        Some(Override {
+            domain: "leased.example".into(),
+            route_only: false
+        })
+    );
+    writer.write_all(b"untouched").await.unwrap();
+    let mut replay = [0; 9];
+    stream.read_exact(&mut replay).await.unwrap();
+    assert_eq!(&replay, b"untouched");
+}
+
+#[tokio::test]
+async fn fake_dns_domain_wins_content_protocol_and_replay_survive() {
+    let engine = fake_engine();
+    let ip = engine.fake_ip_for_domain("leased.example", true, false)[0];
+    let destination = Destination::new(&ip.to_string(), 80).unwrap();
+    let payload = b"GET / HTTP/1.1\r\nHost: conflicting.example\r\n\r\n";
+    let (mut writer, reader) = tokio::io::duplex(256);
+    writer.write_all(payload).await.unwrap();
+    let (mut stream, result) = sniffing::sniff_with_metadata(
+        reader,
+        Network::Tcp,
+        false,
+        SniffLimits::default(),
+        &destination,
+        Some(&engine),
+    )
+    .await;
+    let result = result.unwrap();
+    assert_eq!(result.result, sniffed("http1", "leased.example"));
+    assert_eq!(result.domain_protocol, "fakedns");
+    let http = compile_request(serde_json::json!({"enabled":true,"destOverride":["http"]}))
+        .unwrap()
+        .unwrap();
+    assert!(
+        http.destination_override_with_metadata(&result, &destination, Some(&engine))
+            .is_none()
+    );
+    let fake = compile_request(
+        serde_json::json!({"enabled":true,"destOverride":["fakedns"],"routeOnly":true}),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !fake
+            .destination_override_with_metadata(&result, &destination, Some(&engine))
+            .unwrap()
+            .route_only
+    );
+    let mut replay = vec![0; payload.len()];
+    stream.read_exact(&mut replay).await.unwrap();
+    assert_eq!(replay, payload);
+}
+
+#[tokio::test]
+async fn fake_dns_metadata_survives_unknown_payload_and_cache_failure() {
+    let engine = fake_engine();
+    let ip = engine.fake_ip_for_domain("leased.example", true, false)[0];
+    let destination = Destination::new(&ip.to_string(), 80).unwrap();
+    for payload in [&b"unknown\xff"[..], &b"GET "[..], &b""[..]] {
+        let (mut writer, reader) = tokio::io::duplex(128);
+        writer.write_all(payload).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let (mut stream, result) = sniffing::sniff_with_metadata(
+            reader,
+            Network::Tcp,
+            false,
+            SniffLimits::default(),
+            &destination,
+            Some(&engine),
+        )
+        .await;
+        assert_eq!(result.unwrap().result, sniffed("fakedns", "leased.example"));
+        let mut replay = Vec::new();
+        stream.read_to_end(&mut replay).await.unwrap();
+        assert_eq!(replay, payload);
+    }
+}
+
+#[test]
+fn fake_dns_missed_lease_recovery_matches_pinned_go_json_aliases() {
+    let engine = fake_engine();
+    let destination = Destination::new("198.18.0.10", 443).unwrap();
+    let result = sniffing::DispatchSniffResult {
+        result: sniffed("tls", "content.example"),
+        domain_protocol: "tls",
+    };
+    for (protocol, expected) in [("fakedns", true), ("fakedns+others", true), ("tls", true)] {
+        let request = compile_request(
+            serde_json::json!({"enabled":true,"destOverride":[protocol],"routeOnly":true}),
+        )
+        .unwrap()
+        .unwrap();
+        let overridden =
+            request.destination_override_with_metadata(&result, &destination, Some(&engine));
+        assert_eq!(overridden.is_some(), expected, "{protocol}");
+        if let Some(overridden) = overridden {
+            assert!(!overridden.route_only);
+        }
+    }
+    // The same content and routeOnly keep a real numeric dial target.
+    let destination = Destination::new("192.0.2.10", 443).unwrap();
+    let request = compile_request(
+        serde_json::json!({"enabled":true,"destOverride":["tls"],"routeOnly":true}),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        request
+            .destination_override_with_metadata(&result, &destination, Some(&engine))
+            .unwrap()
+            .route_only
+    );
+}
+
+#[test]
+fn raw_protobuf_sniffing_preserves_literal_prefix_selectors_and_case() {
+    use prost::Message;
+    use xray_core::proto::xray::{app::proxyman::ReceiverConfig, common::serial::TypedMessage};
+    let raw = Config::from_json(
+        &serde_json::json!({
+            "inbounds":[{"protocol":"socks","port":12345,"settings":{},
+                "sniffing":{"enabled":true,"destOverride":["fakedns+others"]}}],
+            "outbounds":[{"protocol":"blackhole"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut wire = xray_core::config::protobuf_encode::to_core_config(&raw).unwrap();
+    let mut receiver: ReceiverConfig = wire.inbound[0]
+        .receiver_settings
+        .as_ref()
+        .unwrap()
+        .unpack()
+        .unwrap();
+    receiver
+        .sniffing_settings
+        .as_mut()
+        .unwrap()
+        .destination_override = vec!["fakedns+others".into(), "h".into(), "TLS".into()];
+    wire.inbound[0].receiver_settings = Some(TypedMessage::pack(&receiver));
+    let decoded = xray_core::config::protobuf::from_bytes(&wire.encode_to_vec()).unwrap();
+    decoded.validate().unwrap();
+    let request = SniffingRequest::compile(
+        decoded.inbounds[0].sniffing.as_ref(),
+        &xray_core::geodata::GeoDataStore::from_env().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(request.dest_override, ["fakedns+others", "h", "TLS"]);
+    let destination = Destination::new("198.18.0.10", 443).unwrap();
+    let engine = fake_engine();
+    let result = sniffing::DispatchSniffResult {
+        result: sniffed("tls", "content.example"),
+        domain_protocol: "tls",
+    };
+    assert!(
+        request
+            .destination_override_with_metadata(&result, &destination, Some(&engine))
+            .is_none()
+    );
+    assert!(request.should_override(&sniffed("http1", "content.example"), &destination));
+    // Runtime protobuf has no JSON lowercasing or https/ssl alias builder.
+    assert!(!request.should_override(&sniffed("tls", "content.example"), &destination));
+}
+
+#[test]
+fn fake_dns_exclusions_and_bittorrent_block_missed_lease_override() {
+    let engine = fake_engine();
+    let destination = Destination::new("198.18.0.10", 80).unwrap();
+    let result = sniffing::DispatchSniffResult {
+        result: sniffed("http1", "EXCLUDED.example"),
+        domain_protocol: "http1",
+    };
+    for exclusions in [
+        serde_json::json!({"domainsExcluded":["full:excluded.example"]}),
+        serde_json::json!({"ipsExcluded":["198.18.0.0/15"]}),
+    ] {
+        let mut config = serde_json::json!({"enabled":true,"destOverride":["fakedns"]});
+        for (key, value) in exclusions.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        let request = compile_request(config).unwrap().unwrap();
+        assert!(
+            request
+                .destination_override_with_metadata(&result, &destination, Some(&engine))
+                .is_none()
+        );
+    }
+    let request = compile_request(serde_json::json!({"enabled":true,"destOverride":["fakedns"]}))
+        .unwrap()
+        .unwrap();
+    let result = sniffing::DispatchSniffResult {
+        result: sniffed("bittorrent", "content.example"),
+        domain_protocol: "bittorrent",
+    };
+    assert!(
+        request
+            .destination_override_with_metadata(&result, &destination, Some(&engine))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn quic_sniff_replays_original_protected_bytes() {
+    let payload = decode_hex(QUIC_PKT);
+    let (mut writer, reader) = tokio::io::duplex(payload.len() * 2);
+    writer.write_all(&payload).await.unwrap();
+    let (mut stream, result) = sniff(reader, Network::Udp, false, SniffLimits::default()).await;
+    assert_eq!(result.unwrap().protocol, "quic");
+    let mut replay = vec![0; payload.len()];
+    stream.read_exact(&mut replay).await.unwrap();
+    assert_eq!(replay, payload);
+}
+
+#[tokio::test]
+async fn udp_fake_dns_registration_routes_metadata_and_preserves_payload() {
+    use std::sync::{Arc, Mutex};
+    use udp::{DispatchAction, DispatchContext, DispatchFuture, UdpDispatcher};
+    type CapturedDispatch = (Destination, Destination, Option<&'static str>);
+    struct Capture(Arc<Mutex<Vec<CapturedDispatch>>>);
+    impl UdpDispatcher for Capture {
+        fn dispatch(&self, _: DispatchContext) -> DispatchFuture {
+            panic!("sniffed routing seam must be used")
+        }
+        fn dispatch_sniffed(
+            &self,
+            context: DispatchContext,
+            route: Destination,
+            protocol: Option<&'static str>,
+        ) -> DispatchFuture {
+            self.0
+                .lock()
+                .unwrap()
+                .push((context.destination, route, protocol));
+            Box::pin(async { Ok(DispatchAction::Drop) })
+        }
+    }
+    let engine = Arc::new(fake_engine());
+    let ip = engine.fake_ip_for_domain("leased.example", true, false)[0];
+    let destination = Destination::new(&ip.to_string(), 443).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let dispatcher =
+        sniffing::UdpSniffingDispatcher::new(Arc::new(Capture(captured.clone())), Some(engine));
+    let context = || DispatchContext {
+        session: None,
+        destination: destination.clone(),
+        source: "127.0.0.1:1234".parse().unwrap(),
+        inbound_tag: "udp-in".into(),
+        user: "".into(),
+        network: "udp",
+    };
+    let payload = decode_hex(QUIC_PKT);
+    let before = payload.clone();
+    dispatcher
+        .dispatch_datagram(context(), &payload)
+        .await
+        .unwrap();
+    let request = compile_request(
+        serde_json::json!({"enabled":true,"destOverride":["fakedns"],"routeOnly":true}),
+    )
+    .unwrap()
+    .unwrap();
+    dispatcher.register("udp-in", Some(Arc::new(request)));
+    dispatcher
+        .dispatch_datagram(context(), &payload)
+        .await
+        .unwrap();
+    dispatcher.remove("udp-in");
+    dispatcher
+        .dispatch_datagram(context(), &payload)
+        .await
+        .unwrap();
+    assert_eq!(payload, before);
+    let captured = captured.lock().unwrap();
+    assert_eq!(
+        captured[0],
+        (destination.clone(), destination.clone(), None)
+    );
+    let recovered = Destination::new("leased.example", 443).unwrap();
+    assert_eq!(captured[1], (recovered.clone(), recovered, Some("quic")));
+    assert_eq!(captured[2], (destination.clone(), destination, None));
+}
+
+#[test]
+fn bittorrent_and_utp_match_pinned_go_detector_boundaries() {
+    let handshake = b"\x13BitTorrent protocol";
+    assert_matched(sniffing::sniff_bittorrent(handshake), "bittorrent", "");
+    assert!(matches!(
+        sniffing::sniff_bittorrent(&handshake[..19]),
+        Outcome::NoClue
+    ));
+    let mut wrong = handshake.to_vec();
+    wrong[0] = 18;
+    assert!(matches!(
+        sniffing::sniff_bittorrent(&wrong),
+        Outcome::Rejected
+    ));
+    let mut valid = vec![0; 20];
+    valid[0] = 0x41;
+    assert_matched(sniffing::sniff_utp(&valid), "bittorrent", "");
+    for (extension, bytes) in [
+        (1, vec![0, 4, 255, 0, 255, 0]),
+        (2, vec![0, 8, 1, 2, 3, 4, 5, 6, 7, 8]),
+    ] {
+        let mut packet = valid.clone();
+        packet[1] = extension;
+        packet.extend(bytes);
+        assert_matched(sniffing::sniff_utp(&packet), "bittorrent", "");
+    }
+    let mut invalid = Vec::new();
+    for first in [0x42, 0x01, 0x11, 0x21, 0x51] {
+        let mut packet = valid.clone();
+        packet[0] = first;
+        invalid.push(packet);
+    }
+    let mut packet = valid.clone();
+    packet[8] = 1;
+    invalid.push(packet);
+    let mut packet = valid.clone();
+    packet.push(b'x');
+    invalid.push(packet);
+    for (extension, bytes) in [
+        (1, vec![]),
+        (1, vec![0, 8, 255]),
+        (1, vec![0, 3, 255, 0, 255]),
+        (2, vec![0, 4, 1, 2, 3, 4]),
+        (3, vec![0, 8, 1, 2, 3, 4, 5, 6, 7, 8]),
+    ] {
+        let mut packet = valid.clone();
+        packet[1] = extension;
+        packet.extend(bytes);
+        invalid.push(packet);
+    }
+    invalid.push(vec![
+        0x41, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 2, b'c', b'o', 0, 0, 1, 0, 1,
+    ]);
+    for packet in invalid {
+        assert!(
+            matches!(sniffing::sniff_utp(&packet), Outcome::Rejected),
+            "{packet:?}"
+        );
+    }
+    assert!(matches!(sniffing::sniff_utp(&valid[..19]), Outcome::NoClue));
+    assert!(
+        matches!(Sniffers::new(Network::Tcp).sniff(&mut handshake.to_vec()),SniffFlow::Matched(result) if result.protocol=="bittorrent")
+    );
+    assert!(
+        matches!(Sniffers::new(Network::Udp).sniff(&mut valid),SniffFlow::Matched(result) if result.protocol=="bittorrent")
+    );
+}
+
+#[tokio::test]
+async fn http_attributes_survive_missing_host_and_keep_go_duplicate_semantics() {
+    let payload=b"GET /Route?x=1 HTTP/1.1\r\nX-Test: First\r\nX-Test: Last\r\nUser-Agent: CaseSensitive/1\r\n\r\n";
+    let (mut writer, reader) = tokio::io::duplex(512);
+    writer.write_all(payload).await.unwrap();
+    writer.shutdown().await.unwrap();
+    let (mut stream, result) = sniff(reader, Network::Tcp, false, SniffLimits::default()).await;
+    assert!(result.is_none());
+    assert_eq!(stream.attributes()["x-test"], "Last");
+    assert_eq!(stream.attributes()[":method"], "GET");
+    assert_eq!(stream.attributes()[":path"], "/Route?x=1");
+    assert_eq!(stream.attributes()["user-agent"], "CaseSensitive/1");
+    let config = routing_config(
+        serde_json::json!([{"attrs":{"X-TEST":"^Last$",":method":"^GET$",":path":"Route\\?x=1","USER-AGENT":"Sensitive"},"outboundTag":"blocked"}]),
+    );
+    let router = Router::compile(&config.routing, &config.outbounds).unwrap();
+    let destination = Destination::new("192.0.2.1", 80).unwrap();
+    let context = route_context(&destination);
+    assert_eq!(
+        router.select_with_route_attributes(&context, None, Some(stream.attributes())),
+        (1, true)
+    );
+    assert_eq!(
+        router.select_with_route_attributes(&context, None, None),
+        (0, false)
+    );
+    let mut replay = Vec::new();
+    stream.read_to_end(&mut replay).await.unwrap();
+    assert_eq!(replay, payload);
+}
+
+#[tokio::test]
+async fn http_attribute_parse_stops_at_invalid_host_and_request_line_requires_three_parts() {
+    for (payload, has_method, has_after) in [
+        (
+            &b"GET / HTTP/1.1\r\nX-Before: yes\r\nHost: bad:port\r\nX-After: yes\r\n\r\n"[..],
+            false,
+            false,
+        ),
+        (
+            &b"GET  / HTTP/1.1\r\nX-Before: yes\r\nX-After: yes\r\n\r\n"[..],
+            false,
+            true,
+        ),
+    ] {
+        let (mut writer, reader) = tokio::io::duplex(512);
+        writer.write_all(payload).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let (stream, result) = sniff(reader, Network::Tcp, false, SniffLimits::default()).await;
+        assert!(result.is_none());
+        assert_eq!(stream.attributes()["x-before"], "yes");
+        assert_eq!(stream.attributes().contains_key(":method"), has_method);
+        assert_eq!(stream.attributes().contains_key("x-after"), has_after);
+    }
+}
+
+#[tokio::test]
+async fn plain_http_seeds_original_decoded_attributes_before_rewrite() {
+    let payload=b"GET http://127.0.0.1/v1/a%20b?x=1 HTTP/1.1\r\nHost: ignored.example\r\nX-Test: First\r\nX-Test: Last\r\nConnection: X-Remove\r\nX-Remove: secret\r\nProxy-Authorization: ignored\r\n\r\n";
+    let (mut writer, mut reader) = tokio::io::duplex(1024);
+    writer.write_all(payload).await.unwrap();
+    let request = xray_core::protocol::http::handshake(&mut reader, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(request.attributes[":method"], "GET");
+    assert_eq!(request.attributes[":path"], "/v1/a b");
+    assert_eq!(request.attributes["x-test"], "First");
+    assert_eq!(request.attributes["user-agent"], "");
+    for key in ["host", "connection", "x-remove", "proxy-authorization"] {
+        assert!(!request.attributes.contains_key(key));
+    }
+    assert!(
+        request
+            .initial_payload
+            .starts_with(b"GET /v1/a%20b?x=1 HTTP/1.1\r\n")
+    );
+    let (writer, reader) = tokio::io::duplex(512);
+    drop(writer);
+    let stream = sniffing::SniffedStream::new(reader, request.initial_payload.clone());
+    let (stream, _) = sniff(stream, Network::Tcp, false, SniffLimits::default()).await;
+    assert_eq!(stream.attributes()[":path"], "/v1/a%20b?x=1"); // content differs: runtime preserves seeded PlainHTTP attrs.
+}
+
+#[tokio::test]
+async fn attrs_gate_lazy_routing_dns_and_survive_second_pass() {
+    let config:Config=serde_json::from_value(serde_json::json!({"outbounds":[{"tag":"default","protocol":"freedom"},{"tag":"matched","protocol":"blackhole"}],"routing":{"domainStrategy":"IPIfNonMatch","rules":[{"attrs":{"x":"^yes$"},"ip":["192.0.2.1/32"],"outboundTag":"matched"}]}})).unwrap();
+    let router = Router::compile(&config.routing, &config.outbounds).unwrap();
+    let destination = Destination::new("example.test", 80).unwrap();
+    let context = route_context(&destination);
+    let attrs = std::collections::HashMap::from([("X".into(), "yes".into())]);
+    let selected = router
+        .select_with_route_resolver_attributes(&context, None, Some(&attrs), false, |_| async {
+            Ok(vec!["192.0.2.1".parse().unwrap()])
+        })
+        .await;
+    assert_eq!(selected, (1, true));
+    let selected = router
+        .select_with_route_resolver_attributes(&context, None, None, false, |_| async {
+            panic!("nonmatching attrs must prevent IP lookup")
+        })
+        .await;
+    assert_eq!(selected, (0, false));
 }

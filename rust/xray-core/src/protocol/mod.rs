@@ -9,6 +9,7 @@ pub mod hysteria_runtime;
 pub mod loopback;
 pub mod masque;
 pub mod outbound;
+pub mod packet_stream;
 pub mod shadowsocks;
 pub mod shadowsocks2022;
 pub mod shadowsocks_session;
@@ -36,6 +37,7 @@ pub struct Request {
     pub destination: Destination,
     pub user: String,
     pub initial_payload: Vec<u8>,
+    pub attributes: crate::router::Attributes,
     pub reply: Reply,
 }
 

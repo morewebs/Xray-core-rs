@@ -7,53 +7,14 @@
 //! `app/dispatcher/default.go`) and the protocol sniffers of
 //! `common/protocol/{http,tls,quic}/sniff.go`.
 //!
-//! # Runtime contract (the wiring is owned by `runtime.rs`)
-//!
-//! * **Where**: after the inbound proxy handshake produced
-//!   `protocol::Request` and before routing (in `dispatch_common`, at the
-//!   `router.select_with_route` call). Compile each inbound's sniffing
-//!   settings once at startup:
-//!   `SniffingRequest::compile(raw.sniffing.as_ref(), &store)` — the raw
-//!   [`SniffingConfig`](crate::config::SniffingConfig) already rides the
-//!   compiled inbound tuple (`ValidatedConfig::inbounds` carries the whole
-//!   `InboundConfig`, whose `sniffing` field is the parsed object;
-//!   `config.rs` validates it eagerly so `xray run --test` fails on bad
-//!   sniffing objects). `compile` returns `None` when sniffing is absent or
-//!   disabled — skip sniffing entirely in that case.
-//! * **Bytes**: wrap the stream before routing:
-//!   `let (stream, result) = sniffing::sniff(stream, Network::Tcp,
-//!   request.metadata_only(), SniffLimits::default()).await`. The returned
-//!   [`SniffedStream`] REPLAYS every byte read during sniffing (Go's
-//!   `cachedReader`), so the relay loses nothing — hand the wrapper to the
-//!   relay in place of the original stream. For UDP, run the same call with
-//!   [`Network::Udp`] over the first datagram(s) of the session.
-//! * **destOverride**: with a result present, decide via
-//!   `request.destination_override(&result, &request.destination)`:
-//!   `Some(Override { domain, route_only })`. Without `routeOnly` the
-//!   destination address is replaced with the sniffed domain before routing
-//!   AND dialing (Go `ob.Target = destination`); with `routeOnly` the
-//!   ROUTER sees the sniffed domain while the outbound keeps the original
-//!   target (Go `ob.RouteTarget = destination`). The fakedns arms of Go's
-//!   `shouldOverride`/`Dispatch` are not ported (fakedns is rejected at
-//!   config parse), so `route_only` is always honored.
-//! * **Routing**: the sniffed protocol (`result.protocol` — `"http1"`,
-//!   `"tls"` or `"quic"`) reaches the router through
-//!   `Router::select_with_route_sniffed(&ctx, Some(result.protocol))`
-//!   (router.rs). Routing rules with a `protocol` condition match by Go's
-//!   `ProtocolMatcher` prefix semantics — a `"http"` rule matches a
-//!   sniffed `"http1"`. Passing `None` keeps the pre-sniffing behavior
-//!   (protocol rules never match), so the mux/reverse/UDP sites that do
-//!   not sniff stay unchanged.
-//! * **Unported, rejected explicitly**: `fakedns`/`fakedns+others` in
-//!   `destOverride` fails config validation; the bittorrent/UTP sniffers
-//!   and the HTTP header attribute collection (Go's `attrs` rule matching)
-//!   are not ported — `"bittorrent"` is accepted as a routing-rule protocol
-//!   but nothing sniffs it yet.
-//!
-//! Go's dispatcher constants are preserved: the payload peek is capped at
-//! 32767 bytes, the whole sniff waits at most 200 ms, and inconclusive
-//! payloads give up after 2 attempts (errSniffingTimeout ⇒ no result, the
-//! connection relays with its original destination).
+//! FakeDNS metadata recovers leased domains only when inbound sniffing is enabled.
+//! When content also matches, its protocol routes the connection while the
+//! recovered domain remains the override target. `routeOnly` is ignored for
+//! fake pool targets, as in Go. Both JSON `fakedns` and `fakedns+others` compile
+//! to the `fakedns` override, allowing content recovery for a missing lease.
+//! Exclusions apply before either override. Sniffed bytes are replayed unchanged.
+//! Content parsing uses Go's 32767 byte, 200 ms, two inconclusive-attempt limits.
+//! HTTP request-line and header attributes are retained for routing.
 
 use aes_gcm::{
     Aes128Gcm,
@@ -68,7 +29,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use crate::{
     address::{Address, Destination},
     config::SniffingConfig,
-    geodata::{DomainMatcher, GeoDataStore, IpMatcher, domain},
+    geodata::{DynamicDomainMatcher, DynamicIpMatcher, GeoDataRegistry, GeoDataStore, domain},
 };
 
 /// The sniffed network, selecting the sniffer set like Go's `net.Network`
@@ -112,12 +73,19 @@ const HTTP_METHODS: [&str; 7] = ["get", "post", "head", "put", "delete", "option
 /// Go `SniffHTTP` (Go's attribute collection for `attrs` routing rules is not
 /// ported — only the domain is sniffed).
 pub fn sniff_http(b: &[u8]) -> Outcome {
+    sniff_http_with_attributes(b, None)
+}
+
+fn sniff_http_with_attributes(
+    b: &[u8],
+    attributes: Option<&mut crate::router::Attributes>,
+) -> Outcome {
     // beginWithHTTPMethod: any prefix shorter than the current method is
     // ErrNoClue; a payload that matches no method at all is definitive.
     for method in HTTP_METHODS {
         if b.len() >= method.len() {
             if b[..method.len()].eq_ignore_ascii_case(method.as_bytes()) {
-                return sniff_http_headers(b);
+                return sniff_http_headers_with_attributes(b, attributes);
             }
         } else {
             return Outcome::NoClue;
@@ -129,6 +97,13 @@ pub fn sniff_http(b: &[u8]) -> Outcome {
 /// The header half of Go `SniffHTTP`: extract the Host header through
 /// `ParseHost` (the port is validated but never part of the sniffed domain).
 fn sniff_http_headers(b: &[u8]) -> Outcome {
+    sniff_http_headers_with_attributes(b, None)
+}
+
+fn sniff_http_headers_with_attributes(
+    b: &[u8],
+    mut attributes: Option<&mut crate::router::Attributes>,
+) -> Outcome {
     let mut host: Option<String> = None;
     // bytes.Split(b, '\n'): headers[0] is the request line.
     for header in b.split(|&byte| byte == b'\n').skip(1) {
@@ -141,6 +116,12 @@ fn sniff_http_headers(b: &[u8]) -> Outcome {
         };
         let (key, value) = (&header[..colon], &header[colon + 1..]);
         let key = String::from_utf8_lossy(key).to_ascii_lowercase();
+        if let Some(attributes) = attributes.as_mut() {
+            attributes.insert(
+                key.clone(),
+                String::from_utf8_lossy(value).trim().to_owned(),
+            );
+        }
         if key != "host" {
             continue;
         }
@@ -149,6 +130,21 @@ fn sniff_http_headers(b: &[u8]) -> Outcome {
         match parse_host(&raw_host) {
             Ok(domain) => host = Some(domain),
             Err(()) => return Outcome::Rejected,
+        }
+    }
+    if let Some(attributes) = attributes
+        && let Some(line) = b.split(|&byte| byte == b'\n').next()
+    {
+        let parts: Vec<_> = line.split(|&byte| byte == b' ').collect();
+        if parts.len() == 3 {
+            attributes.insert(
+                ":method".into(),
+                String::from_utf8_lossy(parts[0]).into_owned(),
+            );
+            attributes.insert(
+                ":path".into(),
+                String::from_utf8_lossy(parts[1]).into_owned(),
+            );
         }
     }
     match host {
@@ -705,26 +701,81 @@ pub fn sniff_quic(b: &mut [u8]) -> Outcome {
 // Dispatcher pipeline — Go app/dispatcher/sniffer.go + default.go
 // ---------------------------------------------------------------------------
 
+/// Go common/protocol/bittorrent.SniffBittorrent.
+pub fn sniff_bittorrent(payload: &[u8]) -> Outcome {
+    if payload.len() < 20 {
+        return Outcome::NoClue;
+    }
+    if payload[0] == 19 && &payload[1..20] == b"BitTorrent protocol" {
+        Outcome::Matched(SniffResult {
+            protocol: "bittorrent",
+            domain: String::new(),
+        })
+    } else {
+        Outcome::Rejected
+    }
+}
+
+/// Go's BEP 29 ST_SYN detector, including the complete extension chain and
+/// timestamp check that prevent DNS txid 0x4100 from being misclassified.
+pub fn sniff_utp(payload: &[u8]) -> Outcome {
+    if payload.len() < 20 {
+        return Outcome::NoClue;
+    }
+    if payload[0] != 0x41 || payload[8..12] != [0; 4] {
+        return Outcome::Rejected;
+    }
+    let mut extension = payload[1];
+    let mut offset = 20;
+    while extension != 0 {
+        if payload.len() < offset + 2 {
+            return Outcome::Rejected;
+        }
+        let length = usize::from(payload[offset + 1]);
+        match extension {
+            1 if length >= 4 && length % 4 == 0 => {}
+            2 if length == 8 => {}
+            _ => return Outcome::Rejected,
+        }
+        if payload.len() < offset + 2 + length {
+            return Outcome::Rejected;
+        }
+        extension = payload[offset];
+        offset += 2 + length;
+    }
+    if payload.len() != offset {
+        return Outcome::Rejected;
+    }
+    Outcome::Matched(SniffResult {
+        protocol: "bittorrent",
+        domain: String::new(),
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 enum SnifferKind {
     Http,
     Tls,
+    Bittorrent,
     Quic,
+    Utp,
 }
 
 /// Go's per-connection `Sniffer`: the still-eligible sniffer set. TCP runs
-/// http then tls; UDP runs quic (Go's bittorrent/UTP sniffers are unported).
+/// HTTP, TLS and BitTorrent on TCP; QUIC and uTP on UDP.
 #[derive(Debug)]
 pub struct Sniffers {
     active: Vec<SnifferKind>,
+    attributes: crate::router::Attributes,
 }
 
 impl Sniffers {
     pub fn new(network: Network) -> Self {
         Self {
+            attributes: Default::default(),
             active: match network {
-                Network::Tcp => vec![SnifferKind::Http, SnifferKind::Tls],
-                Network::Udp => vec![SnifferKind::Quic],
+                Network::Tcp => vec![SnifferKind::Http, SnifferKind::Tls, SnifferKind::Bittorrent],
+                Network::Udp => vec![SnifferKind::Quic, SnifferKind::Utp],
             },
         }
     }
@@ -735,9 +786,14 @@ impl Sniffers {
         let mut pending = Vec::with_capacity(active.len());
         for kind in active {
             let outcome = match kind {
-                SnifferKind::Http => sniff_http(payload),
+                SnifferKind::Http => {
+                    let attributes = self.attributes.is_empty().then_some(&mut self.attributes);
+                    sniff_http_with_attributes(payload, attributes)
+                }
                 SnifferKind::Tls => sniff_tls(payload),
+                SnifferKind::Bittorrent => sniff_bittorrent(payload),
                 SnifferKind::Quic => sniff_quic(payload),
+                SnifferKind::Utp => sniff_utp(payload),
             };
             match outcome {
                 Outcome::Matched(result) => return SniffFlow::Matched(result),
@@ -798,6 +854,7 @@ pub struct SniffedStream<S> {
     inner: S,
     replay: Vec<u8>,
     position: usize,
+    attributes: crate::router::Attributes,
 }
 
 impl<S> SniffedStream<S> {
@@ -806,11 +863,15 @@ impl<S> SniffedStream<S> {
             inner,
             replay,
             position: 0,
+            attributes: Default::default(),
         }
     }
     /// The sniffed bytes not yet replayed.
     pub fn pending(&self) -> &[u8] {
         &self.replay[self.position..]
+    }
+    pub fn attributes(&self) -> &crate::router::Attributes {
+        &self.attributes
     }
     pub fn into_inner(self) -> S {
         self.inner
@@ -864,7 +925,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SniffedStream<S> {
 /// [`Sniffers`] pipeline. Never consumes bytes for the relay — everything
 /// read is replayed by the returned [`SniffedStream`]. Returns `None` when
 /// sniffing fails (errSniffingTimeout, errUnknownContent, reader errors or
-/// `metadataOnly` with no metadata sniffer ported): the connection then
+/// content-only `metadataOnly`): the connection then
 /// relays with its original destination, exactly like Go.
 pub async fn sniff<S>(
     stream: S,
@@ -898,10 +959,15 @@ where
             // dispatcher gives up without a result.
             Ok(Err(_)) | Err(_) => break,
         };
+        if got == 0 {
+            break;
+        }
         filled += got;
         remaining = remaining.saturating_sub(started.elapsed());
         if got > 0 {
-            match pipeline.sniff(&mut payload[..filled]) {
+            // QUIC removes header protection in place. Sniff an independent
+            // view so the relay receives the exact original packet bytes.
+            match pipeline.sniff(&mut payload[..filled].to_vec()) {
                 SniffFlow::Matched(sniffed) => {
                     result = Some(sniffed);
                     break;
@@ -918,10 +984,211 @@ where
             break; // errSniffingTimeout
         }
     }
-    (
-        SniffedStream::new(stream, payload[..filled].to_vec()),
-        result,
-    )
+    let mut stream = SniffedStream::new(stream, payload[..filled].to_vec());
+    stream.attributes = pipeline.attributes;
+    (stream, result)
+}
+
+/// Content identifies the routed protocol, while FakeDNS metadata retains
+/// ownership of the recovered domain (Go's CompositeResult).
+#[derive(Clone, Debug)]
+pub struct DispatchSniffResult {
+    pub result: SniffResult,
+    pub domain_protocol: &'static str,
+}
+
+fn metadata(
+    destination: &Destination,
+    engine: Option<&crate::dns::fakedns::FakeDnsEngine>,
+) -> Option<SniffResult> {
+    let Address::Ip(ip) = destination.address else {
+        return None;
+    };
+    engine?.domain_from_ip(ip).map(|domain| SniffResult {
+        protocol: "fakedns",
+        domain,
+    })
+}
+
+fn combine(
+    metadata: Option<SniffResult>,
+    content: Option<SniffResult>,
+) -> Option<DispatchSniffResult> {
+    match (metadata, content) {
+        (Some(meta), Some(content)) => Some(DispatchSniffResult {
+            result: SniffResult {
+                protocol: content.protocol,
+                domain: meta.domain,
+            },
+            domain_protocol: meta.protocol,
+        }),
+        (Some(result), None) | (None, Some(result)) => Some(DispatchSniffResult {
+            domain_protocol: result.protocol,
+            result,
+        }),
+        (None, None) => None,
+    }
+}
+
+pub async fn sniff_with_metadata<S>(
+    stream: S,
+    network: Network,
+    metadata_only: bool,
+    limits: SniffLimits,
+    destination: &Destination,
+    engine: Option<&crate::dns::fakedns::FakeDnsEngine>,
+) -> (SniffedStream<S>, Option<DispatchSniffResult>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let meta = metadata(destination, engine);
+    let (stream, content) = sniff(stream, network, metadata_only, limits).await;
+    (stream, combine(meta, content))
+}
+
+fn sniff_datagram(
+    payload: &[u8],
+    request: &SniffingRequest,
+    destination: &Destination,
+    engine: Option<&crate::dns::fakedns::FakeDnsEngine>,
+) -> Option<DispatchSniffResult> {
+    let meta = metadata(destination, engine);
+    let content = if request.metadata_only {
+        None
+    } else {
+        match Sniffers::new(Network::Udp).sniff(&mut payload[..payload.len().min(32767)].to_vec()) {
+            SniffFlow::Matched(result) => Some(result),
+            _ => None,
+        }
+    };
+    combine(meta, content)
+}
+
+/// Mutable inbound registrations let HandlerService additions/removals share
+/// exactly the same UDP sniffing behavior as startup inbounds.
+pub(super) struct UdpSniffingDispatcher {
+    inner: std::sync::Arc<dyn super::udp::UdpDispatcher>,
+    engine: Option<std::sync::Arc<crate::dns::fakedns::FakeDnsEngine>>,
+    requests: std::sync::RwLock<std::collections::HashMap<String, std::sync::Arc<SniffingRequest>>>,
+}
+
+impl UdpSniffingDispatcher {
+    pub(super) fn new(
+        inner: std::sync::Arc<dyn super::udp::UdpDispatcher>,
+        engine: Option<std::sync::Arc<crate::dns::fakedns::FakeDnsEngine>>,
+    ) -> Self {
+        Self {
+            inner,
+            engine,
+            requests: Default::default(),
+        }
+    }
+    pub(super) fn register(&self, tag: &str, request: Option<std::sync::Arc<SniffingRequest>>) {
+        let mut requests = self.requests.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(request) = request {
+            requests.insert(tag.to_owned(), request);
+        } else {
+            requests.remove(tag);
+        }
+    }
+    pub(super) fn remove(&self, tag: &str) {
+        self.register(tag, None);
+    }
+}
+
+impl super::udp::UdpDispatcher for UdpSniffingDispatcher {
+    fn dispatch_internal(
+        &self,
+        context: super::udp::DispatchContext,
+        payload: &[u8],
+        protocol: Option<&'static str>,
+        skip_dns: bool,
+    ) -> super::udp::DispatchFuture {
+        self.inner
+            .dispatch_internal(context, payload, protocol, skip_dns)
+    }
+    fn dispatch(&self, context: super::udp::DispatchContext) -> super::udp::DispatchFuture {
+        self.dispatch_datagram(context, &[])
+    }
+    fn dispatch_datagram(
+        &self,
+        context: super::udp::DispatchContext,
+        payload: &[u8],
+    ) -> super::udp::DispatchFuture {
+        self.dispatch_source(context, payload, "")
+    }
+    fn dispatch_source(
+        &self,
+        context: super::udp::DispatchContext,
+        payload: &[u8],
+        inbound_protocol: &'static str,
+    ) -> super::udp::DispatchFuture {
+        self.dispatch_source_mode(context, payload, inbound_protocol, false)
+    }
+    fn dispatch_link(
+        &self,
+        context: super::udp::DispatchContext,
+        payload: &[u8],
+        inbound_protocol: &'static str,
+    ) -> super::udp::DispatchFuture {
+        self.dispatch_source_mode(context, payload, inbound_protocol, true)
+    }
+}
+
+impl UdpSniffingDispatcher {
+    fn dispatch_source_mode(
+        &self,
+        mut context: super::udp::DispatchContext,
+        payload: &[u8],
+        inbound_protocol: &'static str,
+        owned: bool,
+    ) -> super::udp::DispatchFuture {
+        let request = self
+            .requests
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(context.inbound_tag.as_ref())
+            .cloned();
+        if let Some(session) = &mut context.session {
+            if session.original_target.is_none() {
+                session.original_target = Some(context.destination.clone());
+            }
+        }
+        let mut route_destination = context.destination.clone();
+        let mut protocol = None;
+        if let Some(request) = request
+            && let Some(result) = sniff_datagram(
+                payload,
+                &request,
+                &context.destination,
+                self.engine.as_deref(),
+            )
+        {
+            protocol = Some(result.result.protocol);
+            if let Some(override_) = request.destination_override_with_metadata(
+                &result,
+                &context.destination,
+                self.engine.as_deref(),
+            ) && let Ok(address) = Address::parse(&override_.domain)
+            {
+                route_destination.address = address.clone();
+                if !override_.route_only {
+                    context.destination.address = address;
+                }
+            }
+        }
+        if owned {
+            self.inner
+                .dispatch_sniffed_link(context, route_destination, protocol, inbound_protocol)
+        } else {
+            self.inner.dispatch_sniffed_source(
+                context,
+                route_destination,
+                protocol,
+                inbound_protocol,
+            )
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -933,12 +1200,12 @@ where
 /// destination, the domain/IP exclusions, `routeOnly` and `metadataOnly`.
 #[derive(Debug)]
 pub struct SniffingRequest {
-    /// Normalized `destOverride`: "http" | "tls" | "quic".
-    pub dest_override: Vec<&'static str>,
+    /// Normalized `destOverride`, including the FakeDNS override protocols.
+    pub dest_override: Vec<String>,
     pub route_only: bool,
     pub metadata_only: bool,
-    pub exclude_domains: Option<DomainMatcher>,
-    pub exclude_ips: Option<IpMatcher>,
+    pub exclude_domains: Option<std::sync::Arc<DynamicDomainMatcher>>,
+    pub exclude_ips: Option<std::sync::Arc<DynamicIpMatcher>>,
 }
 
 /// The outcome of a successful override decision.
@@ -955,19 +1222,33 @@ impl SniffingRequest {
     /// `destOverride` and compile the domain/IP exclusions against the
     /// geodata store. `None` when sniffing is absent or disabled.
     pub fn compile(config: Option<&SniffingConfig>, store: &GeoDataStore) -> Result<Option<Self>> {
+        Self::compile_with_registry(config, &GeoDataRegistry::new(store.fresh()))
+    }
+
+    pub fn compile_with_registry(
+        config: Option<&SniffingConfig>,
+        store: &GeoDataRegistry,
+    ) -> Result<Option<Self>> {
         let Some(config) = config else {
             return Ok(None);
         };
-        let mut dest_override = Vec::new();
-        for protocol in &config.dest_override {
-            match protocol.to_ascii_lowercase().as_str() {
-                "http" => dest_override.push("http"),
-                "tls" | "https" | "ssl" => dest_override.push("tls"),
-                "quic" => dest_override.push("quic"),
-                "fakedns" | "fakedns+others" => bail!("fakedns sniffing is not migrated yet"),
-                other => bail!("unknown sniffing protocol {other:?}"),
+        let dest_override = if let Some(protocols) = config.wire_destination_override() {
+            protocols.to_vec()
+        } else {
+            let mut protocols = Vec::new();
+            for protocol in &config.dest_override {
+                let canonical = match protocol.to_ascii_lowercase().as_str() {
+                    "http" => "http",
+                    "tls" | "https" | "ssl" => "tls",
+                    "quic" => "quic",
+                    // infra/conf/xray.go canonicalizes both JSON spellings.
+                    "fakedns" | "fakedns+others" => "fakedns",
+                    other => bail!("unknown sniffing protocol {other:?}"),
+                };
+                protocols.push(canonical.to_owned());
             }
-        }
+            protocols
+        };
         if !config.enabled {
             return Ok(None);
         }
@@ -992,11 +1273,28 @@ impl SniffingRequest {
         }))
     }
 
-    /// Go `DefaultDispatcher.shouldOverride` (the fakedns arms are unported):
+    /// Go `DefaultDispatcher.shouldOverride` for a content-only result:
     /// the result's protocol must prefix-match a destOverride entry
     /// (bidirectionally, like Go), and neither the sniffed domain nor the
     /// original IP destination may be excluded.
     pub fn should_override(&self, result: &SniffResult, destination: &Destination) -> bool {
+        self.should_override_with_metadata(
+            &DispatchSniffResult {
+                result: result.clone(),
+                domain_protocol: result.protocol,
+            },
+            destination,
+            None,
+        )
+    }
+
+    fn should_override_with_metadata(
+        &self,
+        sniffed: &DispatchSniffResult,
+        destination: &Destination,
+        engine: Option<&crate::dns::fakedns::FakeDnsEngine>,
+    ) -> bool {
+        let result = &sniffed.result;
         if result.domain.is_empty() {
             return false;
         }
@@ -1011,7 +1309,12 @@ impl SniffingRequest {
             return false;
         }
         self.dest_override.iter().any(|protocol| {
-            result.protocol.starts_with(protocol) || protocol.starts_with(result.protocol)
+            let protocol = protocol.as_str();
+            sniffed.domain_protocol.starts_with(protocol)
+                || protocol.starts_with(sniffed.domain_protocol)
+                || (protocol == "fakedns"
+                    && sniffed.domain_protocol != "bittorrent"
+                    && in_fake_pool(destination, engine))
         })
     }
 
@@ -1023,12 +1326,91 @@ impl SniffingRequest {
         result: &SniffResult,
         destination: &Destination,
     ) -> Option<Override> {
-        if !self.should_override(result, destination) {
+        self.destination_override_with_metadata(
+            &DispatchSniffResult {
+                result: result.clone(),
+                domain_protocol: result.protocol,
+            },
+            destination,
+            None,
+        )
+    }
+
+    pub fn destination_override_with_metadata(
+        &self,
+        result: &DispatchSniffResult,
+        destination: &Destination,
+        engine: Option<&crate::dns::fakedns::FakeDnsEngine>,
+    ) -> Option<Override> {
+        if !self.should_override_with_metadata(result, destination, engine) {
             return None;
         }
         Some(Override {
-            domain: result.domain.clone(),
-            route_only: self.route_only,
+            domain: result.result.domain.clone(),
+            route_only: self.route_only
+                && result.domain_protocol != "fakedns"
+                && result.domain_protocol != "fakedns+others"
+                && !in_fake_pool(destination, engine),
         })
+    }
+}
+
+fn in_fake_pool(
+    destination: &Destination,
+    engine: Option<&crate::dns::fakedns::FakeDnsEngine>,
+) -> bool {
+    matches!(destination.address, Address::Ip(ip) if engine.is_some_and(|engine| engine.is_ip_in_pool(ip)))
+}
+
+#[cfg(test)]
+mod owned_udp_tests {
+    use super::super::udp::{DispatchAction, DispatchContext, DispatchFuture, UdpDispatcher};
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Probe(Arc<AtomicUsize>);
+    impl UdpDispatcher for Probe {
+        fn dispatch(&self, _: DispatchContext) -> DispatchFuture {
+            panic!("owned link used datagram cache hook");
+        }
+        fn dispatch_sniffed_link(
+            &self,
+            context: DispatchContext,
+            route: Destination,
+            protocol: Option<&'static str>,
+            inbound: &'static str,
+        ) -> DispatchFuture {
+            assert_eq!(context.destination, route);
+            assert_eq!(protocol, None);
+            assert_eq!(inbound, "shadowsocks-2022-multi");
+            assert_eq!(context.source, "127.0.0.1:33001".parse().unwrap());
+            assert_eq!(context.user.as_ref(), "admitted-user");
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async { Ok(DispatchAction::Drop) })
+        }
+    }
+    #[tokio::test]
+    async fn sniffing_wrapper_preserves_owned_link_and_authenticated_metadata() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatcher = UdpSniffingDispatcher::new(Arc::new(Probe(calls.clone())), None);
+        let context = DispatchContext {
+            session: None,
+            destination: Destination::new("original.parity.test", 40001).unwrap(),
+            source: "127.0.0.1:33001".parse().unwrap(),
+            inbound_tag: "udp-in".into(),
+            user: "admitted-user".into(),
+            network: "udp",
+        };
+        assert!(matches!(
+            dispatcher
+                .dispatch_link(context, b"packet", "shadowsocks-2022-multi")
+                .await
+                .unwrap(),
+            DispatchAction::Drop
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 }

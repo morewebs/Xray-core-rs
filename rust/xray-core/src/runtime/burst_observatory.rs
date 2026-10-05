@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
 
 use super::{Dispatcher, admission, establish};
+use crate::router::OutboundRegistry;
 use crate::{
     address::Destination,
     api::observatory::ObservationProvider,
@@ -29,21 +30,20 @@ impl ProbeConnector for BurstProbeConnector {
         let destination = Destination::new(&target.host, target.port)
             .with_context(|| format!("burst probe target {}", target.host))?;
         let index = dispatcher
-            .outbound_tags
-            .iter()
-            .position(|tag| tag == outbound_tag)
-            .context("unknown burst observatory outbound")?;
-        let outbound = dispatcher
             .outbounds
-            .get(index)
+            .lookup(outbound_tag)
+            .context("unknown burst observatory outbound")?;
+        let entry = dispatcher
+            .outbound_snapshot(index)
             .context("burst observatory outbound unavailable")?;
+        let outbound = entry
+            .protocol
+            .as_ref()
+            .context("burst observatory selected a portal")?;
         if matches!(outbound, Outbound::Api | Outbound::Blackhole { .. }) {
             bail!("selected outbound cannot carry burst observatory probes");
         }
-        let transport = dispatcher
-            .transports
-            .get(index)
-            .context("burst observatory outbound transport unavailable")?;
+        let transport = &entry.transport;
         let resolved = match admission::admit(
             outbound,
             "burst-observatory",
@@ -71,6 +71,7 @@ impl ProbeConnector for BurstProbeConnector {
             &destination,
             resolved.as_deref(),
             counters,
+            &entry.spec,
         )
         .await
         .map(|(stream, _)| stream)
@@ -78,7 +79,7 @@ impl ProbeConnector for BurstProbeConnector {
 }
 
 struct TagSelector {
-    tags: Vec<String>,
+    outbounds: Arc<super::outbound_registry::OutboundSet>,
 }
 
 #[tonic::async_trait]
@@ -87,7 +88,8 @@ impl OutboundSelector for TagSelector {
         // Go Manager.Select: one entry per tag that has any selector as a
         // prefix, in sorted order.
         let mut selected: Vec<String> = self
-            .tags
+            .outbounds
+            .candidates()
             .iter()
             .filter(|tag| {
                 selectors
@@ -117,7 +119,7 @@ pub(super) fn new(
     let enabled = !settings.subject_selector.is_empty();
     let observer = BurstObserver::new(settings, Arc::new(BurstProbeConnector(dispatcher.clone())))?;
     let selector = Arc::new(TagSelector {
-        tags: dispatcher.outbound_tags.clone(),
+        outbounds: dispatcher.outbounds.clone(),
     });
     Ok(Arc::new(BurstRuntime {
         observer,

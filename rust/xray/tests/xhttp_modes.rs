@@ -353,6 +353,20 @@ fn stream_settings(mode: &str, server: bool, certificates: Option<&Certificates>
 }
 
 fn run(direction: Direction, mode: &str, secure: bool) {
+    run_configured(direction, mode, secure, &json!({}));
+}
+
+fn run_configured(direction: Direction, mode: &str, secure: bool, extra: &Value) {
+    run_with_alpn(direction, mode, secure, extra, None);
+}
+
+fn run_with_alpn(
+    direction: Direction,
+    mode: &str,
+    secure: bool,
+    extra: &Value,
+    alpn: Option<&[&str]>,
+) {
     let Some(go) = env::var_os("XRAY_GO_BINARY") else {
         eprintln!(
             "SKIPPED XHTTP interoperability {direction:?} {mode} TLS={secure}: XRAY_GO_BINARY absent; no cross-language exchange ran"
@@ -383,7 +397,7 @@ fn run(direction: Direction, mode: &str, secure: bool) {
         } else {
             None
         };
-        let server_config = json!({
+        let mut server_config = json!({
             "log": {"access":"none", "loglevel":"debug"},
             "inbounds": [{"listen":"127.0.0.1", "port":server_address.port(), "protocol":"vless",
                 "settings":{"clients":[{"id":USER_ID}], "decryption":"none"},
@@ -394,12 +408,23 @@ fn run(direction: Direction, mode: &str, secure: bool) {
                 "action":"allow", "network":"tcp", "ip":["127.0.0.1/32"], "port":echo.address.port()
             }]}}]
         });
-        let client_config = json!({
+        let mut client_config = json!({
             "log": {"access":"none", "loglevel":"debug"},
             "inbounds": [{"listen":"127.0.0.1", "port":client_address.port(), "protocol":"socks", "settings":{"auth":"noauth", "udp":false}}],
             "outbounds": [{"protocol":"vless", "settings":{"vnext":[{"address":"127.0.0.1", "port":server_address.port(), "users":[{"id":USER_ID, "encryption":"none"}]}]},
                 "streamSettings":stream_settings(mode, false, certificates.as_ref())}]
         });
+        for stream in [
+            &mut server_config["inbounds"][0]["streamSettings"],
+            &mut client_config["outbounds"][0]["streamSettings"],
+        ] {
+            if let Some(alpn) = alpn {
+                stream["tlsSettings"]["alpn"] = json!(alpn);
+            }
+            for (key, value) in extra.as_object().expect("fixture settings object") {
+                stream["xhttpSettings"]["extra"][key] = value.clone();
+            }
+        }
         drop(server_port);
         fixture.spawn("server", server_binary, &server_config)?;
         fixture.wait_ready(server_address, deadline)?;
@@ -484,3 +509,58 @@ interop!(
     "stream-one",
     true
 );
+
+fn tokenish(direction: Direction) {
+    for (mode, placement, secure) in [
+        ("packet-up", "header", false),
+        ("stream-up", "cookie", false),
+        ("stream-one", "query", true),
+    ] {
+        run_configured(
+            direction,
+            mode,
+            secure,
+            &json!({
+                "xPaddingMethod":"tokenish", "xPaddingBytes":1000,
+                "xPaddingObfsMode":true, "xPaddingPlacement":placement,
+                "xPaddingKey":"pad", "xPaddingHeader":"X-Pad", "scMaxEachPostBytes":4096,
+            }),
+        );
+    }
+}
+
+#[test]
+fn rust_to_go_tokenish_padding() {
+    tokenish(Direction::RustToGo);
+}
+
+#[test]
+fn go_to_rust_tokenish_padding() {
+    tokenish(Direction::GoToRust);
+}
+
+fn h2_stream_one(direction: Direction) {
+    for alpn in [&["h2"][..], &["h2", "http/1.1"][..], &[][..]] {
+        run_with_alpn(
+            direction,
+            "stream-one",
+            true,
+            &json!({"xPaddingMethod":"tokenish", "xPaddingBytes":1000,
+                "xPaddingObfsMode":true, "xPaddingPlacement":"header",
+                "xPaddingKey":"pad", "xPaddingHeader":"X-Pad"}),
+            Some(alpn),
+        );
+    }
+}
+
+#[test]
+fn rust_to_go_stream_one_tls_h2_runtime() {
+    h2_stream_one(Direction::RustToGo);
+}
+#[test]
+fn go_to_rust_stream_one_tls_h2_runtime() {
+    h2_stream_one(Direction::GoToRust);
+}
+
+#[path = "xhttp_modes/h2c.rs"]
+mod h2c;

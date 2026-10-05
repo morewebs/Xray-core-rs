@@ -1,9 +1,9 @@
 //! CONTRACT (fixed by the integrator): the WireGuard outbound engine pool.
 //!
 //! OWNER: wiring batch agent A-WG. `connect` lazily builds one
-//! `wireguard_netstack::WgNet` per outbound settings value (cache by the
-//! compiled `DeviceConfig`), spawns its `run` pumps under the server
-//! cancellation, and dials the target through the netstack's TCP path,
+//! `wireguard_netstack::WgNet` per admitted outbound handler, spawns its
+//! `run` pumps while that handler or its streams own the engine, and
+//! dials the target through the netstack's TCP path,
 //! returning the dialed stream and the locally bound address the runtime's
 //! accounting expects. The transport is the real-socket `WgUdpTransport`;
 //! the userspace netstack and Noise engine are the batch components in
@@ -11,12 +11,12 @@
 //!
 //! Implementation notes (proxy/wireguard client.go is the reference):
 //!
-//! * One engine per distinct outbound settings value, keyed by a hash of the
-//!   raw settings (`settings_key`); two outbounds with identical settings
-//!   share one engine, and the engine is never rebuilt per dial. Dropping the
-//!   pool aborts every engine's pump task, which drops its `run` future and
-//!   stops the pumps (the component's documented lifecycle) when the
-//!   dispatcher is released at shutdown.
+//! * One engine per outbound handler, matching Go's `NewClient`: distinct
+//!   handlers with identical settings have separate devices and UDP sockets.
+//!   An admitted handler serializes its lazy construction and shares that
+//!   engine across its dials. The pool only tracks weak entries; the last
+//!   admitted handler or stream owner aborts the engine pumps.
+//!   A removed handler cannot invalidate an established tunnel stream.
 //! * Peer endpoint hostnames are resolved through the dispatcher's DNS app
 //!   (or the system resolver when no app is configured) before the engine is
 //!   built, filtered by the settings' `domainStrategy` and picked randomly
@@ -31,11 +31,7 @@
 
 #![allow(dead_code)] // the dispatcher's pool field is read by R-RUNTIME
 
-use std::{
-    collections::HashMap,
-    hash::{DefaultHasher, Hash, Hasher},
-    net::SocketAddr,
-};
+use std::net::SocketAddr;
 
 #[cfg(not(feature = "native-tun"))]
 use anyhow::bail;
@@ -48,18 +44,35 @@ use crate::transport::BoxStream;
 #[cfg(feature = "native-tun")]
 use anyhow::Context;
 
-pub(super) struct WireguardPool {
-    /// One lazily-built engine per outbound settings value, alive for as long
-    /// as the pool (and therefore the dispatcher) lives.
+#[derive(Default)]
+pub(super) struct EngineOwner {
     #[cfg(feature = "native-tun")]
-    engines: tokio::sync::Mutex<HashMap<u64, std::sync::Arc<wired::EngineEntry>>>,
+    engine: tokio::sync::Mutex<Option<std::sync::Arc<wired::EngineEntry>>>,
+}
+
+#[cfg(all(test, feature = "native-tun"))]
+impl EngineOwner {
+    async fn pump_handle(&self) -> tokio::task::AbortHandle {
+        self.engine.lock().await.as_ref().unwrap().pump_handle()
+    }
+
+    async fn transport_addr(&self) -> SocketAddr {
+        self.engine.lock().await.as_ref().unwrap().transport_addr()
+    }
+}
+
+pub(super) struct WireguardPool {
+    /// Weak tracking never retains removed handlers or abandoned pump tasks.
+    /// Only the handler's EngineOwner determines tunnel identity.
+    #[cfg(feature = "native-tun")]
+    engines: tokio::sync::Mutex<Vec<std::sync::Weak<wired::EngineEntry>>>,
 }
 
 impl WireguardPool {
     pub(super) fn new() -> Self {
         Self {
             #[cfg(feature = "native-tun")]
-            engines: tokio::sync::Mutex::new(HashMap::new()),
+            engines: tokio::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -69,10 +82,11 @@ impl WireguardPool {
         dispatcher: &Dispatcher,
         settings: &WireGuardConfig,
         target: &Destination,
+        owner: &EngineOwner,
     ) -> anyhow::Result<(BoxStream, SocketAddr)> {
         #[cfg(not(feature = "native-tun"))]
         {
-            let _ = (dispatcher, settings, target);
+            let _ = (dispatcher, settings, target, owner);
             bail!(
                 "the WireGuard outbound requires the native-tun build feature; \
                  rebuild with the default feature set"
@@ -81,36 +95,11 @@ impl WireguardPool {
         #[cfg(feature = "native-tun")]
         {
             let dns = dispatcher.dns.as_deref();
-            self.dial(dns, settings, target)
+            self.dial(dns, settings, target, owner)
                 .await
                 .with_context(|| format!("WireGuard outbound dial to {target}"))
         }
     }
-}
-
-/// Cache key over every settings field that feeds `WireGuardConfig::build`:
-/// two settings values build the same engine exactly when their keys match.
-/// `None` and `Some(empty)` address lists stay distinct because `build`
-/// treats them differently (defaults versus no interface address).
-fn settings_key(settings: &WireGuardConfig) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    settings.secret_key.hash(&mut hasher);
-    settings.no_kernel_tun.hash(&mut hasher);
-    settings.mtu.hash(&mut hasher);
-    settings.reserved.hash(&mut hasher);
-    settings.domain_strategy.hash(&mut hasher);
-    settings.remote_dns.hash(&mut hasher);
-    settings.address.hash(&mut hasher);
-    for peer in &settings.peers {
-        peer.public_key.hash(&mut hasher);
-        peer.pre_shared_key.hash(&mut hasher);
-        peer.endpoint.hash(&mut hasher);
-        peer.keep_alive.hash(&mut hasher);
-        peer.allowed_ips.hash(&mut hasher);
-        peer.level.hash(&mut hasher);
-        peer.email.hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 #[cfg(feature = "native-tun")]
@@ -137,7 +126,7 @@ mod wired {
     use crate::protocol::wireguard_netstack::{WgNet, WgUdpSocket};
     use crate::transport::BoxStream;
 
-    use super::{WireguardPool, settings_key};
+    use super::{EngineOwner, WireguardPool};
 
     /// Per-candidate tunnel TCP dial budget, matching the runtime's dial
     /// timeout (`establish` is additionally wrapped in the runtime's overall
@@ -164,6 +153,8 @@ mod wired {
         /// single UDP datagram stream, so concurrent queries would interleave.
         resolve_guard: AsyncMutex<()>,
         pumps: JoinHandle<()>,
+        #[cfg(test)]
+        transport_addr: SocketAddr,
     }
 
     impl Drop for EngineEntry {
@@ -176,6 +167,16 @@ mod wired {
     }
 
     impl EngineEntry {
+        #[cfg(test)]
+        pub(super) fn pump_handle(&self) -> tokio::task::AbortHandle {
+            self.pumps.abort_handle()
+        }
+
+        #[cfg(test)]
+        pub(super) fn transport_addr(&self) -> SocketAddr {
+            self.transport_addr
+        }
+
         /// The netstack TCP bind for a remote: the device's tunnel address of
         /// the remote's family (the address the peer must authorize), falling
         /// back to the unspecified address for empty interface configs.
@@ -207,8 +208,9 @@ mod wired {
             dns: Option<&crate::dns::app::DnsApp>,
             settings: &WireGuardConfig,
             target: &Destination,
+            owner: &EngineOwner,
         ) -> anyhow::Result<(BoxStream, SocketAddr)> {
-            let entry = self.engine(dns, settings).await?;
+            let entry = self.engine(dns, settings, owner).await?;
             let candidates: Vec<SocketAddr> = match &target.address {
                 Address::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
                 Address::Domain(name) => {
@@ -238,7 +240,13 @@ mod wired {
                 match attempt {
                     Ok(Ok(stream)) => {
                         let bound = stream.local_addr();
-                        return Ok((Box::new(stream), bound));
+                        return Ok((
+                            super::super::outbound_registry::retain_stream(
+                                Box::new(stream),
+                                entry.clone(),
+                            ),
+                            bound,
+                        ));
                     }
                     Ok(Err(error)) => {
                         last = Some(
@@ -256,17 +264,17 @@ mod wired {
             }))
         }
 
-        /// Lazily build (or fetch) the engine for one outbound settings value.
-        /// The map lock spans the build so concurrent first dials share one
-        /// engine per settings value instead of racing to spawn pumps.
+        /// Lazily build the engine for one admitted handler. The owner lock
+        /// spans endpoint resolution and construction, so concurrent first
+        /// dials share its device without blocking unrelated handlers.
         async fn engine(
             &self,
             dns: Option<&crate::dns::app::DnsApp>,
             settings: &WireGuardConfig,
+            owner: &EngineOwner,
         ) -> anyhow::Result<Arc<EngineEntry>> {
-            let key = settings_key(settings);
-            let mut engines = self.engines.lock().await;
-            if let Some(entry) = engines.get(&key) {
+            let mut admitted = owner.engine.lock().await;
+            if let Some(entry) = admitted.as_ref() {
                 return Ok(entry.clone());
             }
             let config = settings
@@ -276,6 +284,8 @@ mod wired {
             let bind = transport_bind(&config)?;
             let transport =
                 WgUdpSocket::bind(bind).context("bind the WireGuard UDP transport socket")?;
+            #[cfg(test)]
+            let transport_addr = transport.local_addr()?;
             let addresses = config.addresses.clone();
             let dns_servers = config.remote_dns.clone();
             let strategy = config.domain_strategy;
@@ -288,19 +298,29 @@ mod wired {
                 strategy,
                 resolve_guard: AsyncMutex::new(()),
                 pumps,
+                #[cfg(test)]
+                transport_addr,
             });
-            engines.insert(key, entry.clone());
+            let mut engines = self.engines.lock().await;
+            engines.retain(|entry| entry.strong_count() != 0);
+            engines.push(Arc::downgrade(&entry));
+            *admitted = Some(entry.clone());
             Ok(entry)
         }
 
         /// Number of live engines (the cache identity check).
         #[cfg(test)]
         pub(super) async fn engine_count(&self) -> usize {
-            self.engines.lock().await.len()
+            self.engines
+                .lock()
+                .await
+                .iter()
+                .filter(|entry| entry.strong_count() != 0)
+                .count()
         }
     }
 
-    /// Run the engine's pumps for as long as the entry (and the pool) lives.
+    /// Run the engine's pumps for as long as an admitted handler or stream owns it.
     fn spawn_pumps(net: Arc<WgNet<WgUdpSocket>>) -> JoinHandle<()> {
         tokio::spawn(async move {
             if let Err(error) = net.run().await {
@@ -512,7 +532,6 @@ mod wired {
 
 #[cfg(test)]
 mod tests {
-    use super::settings_key;
     use crate::protocol::wireguard::{WireGuardConfig, WireGuardPeerConfig};
 
     // Key fixtures from protocol/wireguard/tests.rs, which took them from
@@ -545,36 +564,6 @@ mod tests {
         }
     }
 
-    /// The engine cache key follows every settings field that `build` reads.
-    #[test]
-    fn settings_key_distinguishes_distinct_outbounds() {
-        let base = settings(
-            CLIENT_PRIVATE,
-            SERVER_PUBLIC,
-            "127.0.0.1:51820",
-            &["0.0.0.0/0"],
-        );
-        assert_eq!(settings_key(&base), settings_key(&base.clone()));
-        let mut other = base.clone();
-        other.secret_key = SERVER_PRIVATE.to_owned();
-        assert_ne!(settings_key(&base), settings_key(&other));
-        let mut other = base.clone();
-        other.peers[0].keep_alive = 25;
-        assert_ne!(settings_key(&base), settings_key(&other));
-        let mut other = base.clone();
-        other.peers[0].allowed_ips = Some(vec!["::/0".to_owned()]);
-        assert_ne!(settings_key(&base), settings_key(&other));
-        let mut other = base.clone();
-        other.mtu = 1280;
-        assert_ne!(settings_key(&base), settings_key(&other));
-        let mut other = base.clone();
-        other.remote_dns = vec!["1.1.1.1".to_owned()];
-        assert_ne!(settings_key(&base), settings_key(&other));
-        let mut other = base.clone();
-        other.address = Some(Vec::new());
-        assert_ne!(settings_key(&base), settings_key(&other));
-    }
-
     #[cfg(feature = "native-tun")]
     mod tunnel {
         use std::{
@@ -593,7 +582,7 @@ mod tests {
         use crate::protocol::wireguard::Role;
         use crate::protocol::wireguard_netstack::{NetTcpStream, WgNet, WgUdpSocket};
 
-        use super::super::WireguardPool;
+        use super::super::{EngineOwner, WireguardPool};
         use super::{CLIENT_PRIVATE, CLIENT_PUBLIC, SERVER_PRIVATE, SERVER_PUBLIC, settings};
 
         /// Aborts the spawned pump task on unwind or scope exit, so every
@@ -651,6 +640,7 @@ mod tests {
                 let bind = SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_002);
                 let mut listener = server.netstack().listen_tcp(bind).await?;
                 let pool = WireguardPool::new();
+                let owner = EngineOwner::default();
                 let client = settings(
                     CLIENT_PRIVATE,
                     SERVER_PUBLIC,
@@ -661,7 +651,7 @@ mod tests {
                     address: Address::Ip(tunnel_v4(10, 0, 0, 2)),
                     port: 40_002,
                 };
-                let (mut stream, bound) = pool.dial(None, &client, &target).await?;
+                let (mut stream, bound) = pool.dial(None, &client, &target, &owner).await?;
                 // The dial source is the device's tunnel address, like Go's
                 // netstack dial from the interface address.
                 assert_eq!(bound.ip(), tunnel_v4(10, 0, 0, 1));
@@ -703,6 +693,7 @@ mod tests {
                 let bind = SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_002);
                 let mut listener = server.netstack().listen_tcp(bind).await?;
                 let pool = WireguardPool::new();
+                let owner = EngineOwner::default();
                 let client = settings(
                     CLIENT_PRIVATE,
                     SERVER_PUBLIC,
@@ -714,7 +705,7 @@ mod tests {
                     port: 40_002,
                 };
                 for round in 0..2u8 {
-                    let (mut stream, bound) = pool.dial(None, &client, &target).await?;
+                    let (mut stream, bound) = pool.dial(None, &client, &target, &owner).await?;
                     assert_eq!(bound.ip(), tunnel_v4(10, 0, 0, 1));
                     let (conn, remote) = listener.accept().await?;
                     assert_eq!(remote.ip(), tunnel_v4(10, 0, 0, 1));
@@ -730,7 +721,7 @@ mod tests {
                         .expect("echo finished")
                         .expect("echo task alive");
                 }
-                // Two dials through identical settings stayed on one engine;
+                // Two dials through the same handler stayed on one engine;
                 // the second dial rode the first one's established session.
                 assert_eq!(pool.engine_count().await, 1);
                 anyhow::Ok(())
@@ -749,11 +740,190 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn retired_owner_preserves_stream_then_collects_engine_and_pumps() {
+            let (server, endpoint, mut runner) = echo_server().await.unwrap();
+            let work = async {
+                let target = Destination::from(SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_002));
+                let mut listener = server
+                    .netstack()
+                    .listen_tcp(SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_002))
+                    .await?;
+                let pool = WireguardPool::new();
+                let owner = EngineOwner::default();
+                let client = settings(
+                    CLIENT_PRIVATE,
+                    SERVER_PUBLIC,
+                    &endpoint.to_string(),
+                    &["0.0.0.0/0", "::/0"],
+                );
+                let (mut stream, _) = pool.dial(None, &client, &target, &owner).await?;
+                let (conn, _) = listener.accept().await?;
+                let echo = tokio::spawn(echo_once(conn));
+                let weak = {
+                    let entry = owner.engine.lock().await;
+                    Arc::downgrade(entry.as_ref().unwrap())
+                };
+                let pumps = owner.pump_handle().await;
+                drop(owner);
+                assert!(weak.upgrade().is_some());
+                stream.write_all(b"after removal").await?;
+                let mut reply = [0; 13];
+                stream.read_exact(&mut reply).await?;
+                assert_eq!(&reply, b"after removal");
+                stream.shutdown().await?;
+                timeout(Duration::from_secs(2), echo)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(stream);
+                timeout(Duration::from_secs(2), async {
+                    while weak.upgrade().is_some() || !pumps.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("last stream releases the engine and its UDP pumps");
+                assert_eq!(pool.engine_count().await, 0);
+                anyhow::Ok(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    result = &mut runner.0 => Err(anyhow::anyhow!("WireGuard server pumps ended early: {result:?}")),
+                    result = work => result,
+                }
+            }).await.expect("retirement regression deadline").unwrap();
+        }
+
+        #[tokio::test]
+        async fn retirement_same_settings_keep_distinct_handler_engines_and_udp_sockets() {
+            let (server, endpoint, mut runner) = echo_server().await.unwrap();
+            let work = async {
+                let target = Destination::from(SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_002));
+                let mut listener = server
+                    .netstack()
+                    .listen_tcp(SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_002))
+                    .await?;
+                let second_target =
+                    Destination::from(SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_003));
+                let mut second_listener = server
+                    .netstack()
+                    .listen_tcp(SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_003))
+                    .await?;
+                let pool = WireguardPool::new();
+                let owner = EngineOwner::default();
+                let client = settings(
+                    CLIENT_PRIVATE,
+                    SERVER_PUBLIC,
+                    &endpoint.to_string(),
+                    &["0.0.0.0/0", "::/0"],
+                );
+
+                // Simultaneous first dials must build one device for this
+                // handler, and both streams really cross its UDP tunnel. Two
+                // target listeners isolate this cache regression from the
+                // native server netstack's currently single-slot SYN backlog.
+                let (first, second) = tokio::join!(
+                    pool.dial(None, &client, &target, &owner),
+                    pool.dial(None, &client, &second_target, &owner),
+                );
+                let (first, _) = first?;
+                let (second, _) = second?;
+                assert_eq!(pool.engine_count().await, 1);
+                let old = {
+                    let entry = owner.engine.lock().await;
+                    Arc::downgrade(entry.as_ref().unwrap())
+                };
+                let old_transport = owner.transport_addr().await;
+                let mut echoes = tokio::task::JoinSet::new();
+                let (conn, _) = listener.accept().await?;
+                echoes.spawn(echo_once(conn));
+                let (conn, _) = second_listener.accept().await?;
+                echoes.spawn(echo_once(conn));
+                for (mut stream, payload) in
+                    [(first, b"first".as_slice()), (second, b"second".as_slice())]
+                {
+                    stream.write_all(payload).await?;
+                    let mut reply = vec![0; payload.len()];
+                    stream.read_exact(&mut reply).await?;
+                    assert_eq!(reply, payload);
+                    stream.shutdown().await?;
+                }
+                for _ in 0..2 {
+                    timeout(Duration::from_secs(2), echoes.join_next())
+                        .await?
+                        .unwrap()?;
+                }
+                let old_pumps = owner.pump_handle().await;
+
+                // NewClient on another handler allocates another device even
+                // with byte-identical settings. Use another target listener:
+                // the independent netstack starts its ephemeral ports over,
+                // and the first TCP tuple is still in the peer's TIME_WAIT.
+                let replacement_target =
+                    Destination::from(SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_004));
+                let mut replacement_listener = server
+                    .netstack()
+                    .listen_tcp(SocketAddr::new(tunnel_v4(10, 0, 0, 2), 40_004))
+                    .await?;
+                let replacement = EngineOwner::default();
+                let (mut stream, _) = pool
+                    .dial(None, &client, &replacement_target, &replacement)
+                    .await?;
+                let (conn, _) = replacement_listener.accept().await?;
+                echoes.spawn(echo_once(conn));
+                assert_ne!(old_transport, replacement.transport_addr().await);
+                let new = {
+                    let entry = replacement.engine.lock().await;
+                    Arc::downgrade(entry.as_ref().unwrap())
+                };
+                assert!(!std::sync::Weak::ptr_eq(&old, &new));
+                assert_eq!(pool.engine_count().await, 2);
+                let new_pumps = replacement.pump_handle().await;
+                drop(owner);
+                timeout(Duration::from_secs(2), async {
+                    while old.upgrade().is_some() || !old_pumps.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("retired handler releases its device independently");
+                assert_eq!(pool.engine_count().await, 1);
+                drop(replacement);
+                assert!(new.upgrade().is_some());
+                stream.write_all(b"replacement").await?;
+                let mut reply = [0; 11];
+                stream.read_exact(&mut reply).await?;
+                assert_eq!(&reply, b"replacement");
+                stream.shutdown().await?;
+                timeout(Duration::from_secs(2), echoes.join_next())
+                    .await?
+                    .unwrap()?;
+                drop(stream);
+                timeout(Duration::from_secs(2), async {
+                    while new.upgrade().is_some() || !new_pumps.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("last admitted stream releases its own handler device");
+                assert_eq!(pool.engine_count().await, 0);
+                anyhow::Ok(())
+            };
+            timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    result = &mut runner.0 => Err(anyhow::anyhow!("WireGuard server pumps ended early: {result:?}")),
+                    result = work => result,
+                }
+            }).await.expect("distinct handler tunnel regression deadline").unwrap();
+        }
+
+        #[tokio::test]
         async fn pool_rejects_unresolvable_domain_targets_explicitly() {
             let (server, endpoint, mut runner) = echo_server().await.unwrap();
             let _ = server;
             let work = async {
                 let pool = WireguardPool::new();
+                let owner = EngineOwner::default();
                 let mut client = settings(
                     CLIENT_PRIVATE,
                     SERVER_PUBLIC,
@@ -771,7 +941,7 @@ mod tests {
                 };
                 // `BoxStream` carries no `Debug`, so match instead of
                 // `expect_err`.
-                let error = match pool.dial(None, &client, &target).await {
+                let error = match pool.dial(None, &client, &target, &owner).await {
                     Ok(_) => panic!("domain dial must fail"),
                     Err(error) => error,
                 };

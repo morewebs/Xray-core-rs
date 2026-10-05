@@ -2,8 +2,8 @@
 //!
 //! Ordering and overrides follow `main/run.go` and `infra/conf/xray.go`. Local
 //! JSON/JSONC, YAML, TOML and single-file protobuf inputs are supported. Binary
-//! protobuf input stays bytes until native decoding. Remote HTTP/Unix-socket
-//! inputs fail explicitly here.
+//! protobuf input stays bytes until native decoding. Remote HTTP and HTTP-over-
+//! Unix sources use the same native decoders and the source30-second budget.
 //!
 //! YAML inputs follow Go's YAML 1.1 plain-scalar semantics: Go's
 //! `serial.DecodeYAMLConfig` (infra/conf/serial/loader.go) converts YAML
@@ -30,6 +30,7 @@
 
 mod remote;
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     io::Read,
@@ -65,9 +66,81 @@ impl Default for LoadOptions {
 /// Load raw configuration values. The merged root `env` section is consumed
 /// like Go's `Config.Build` consumes it (after `EnvConfig.Override` merging);
 /// deserializing a runtime `Config` from the result belongs to the caller.
+#[cfg(test)]
 pub fn load(options: &LoadOptions) -> Result<Value> {
     let environment = LoadEnvironment::current();
     load_with(options, &environment, &mut std::io::stdin().lock())
+}
+
+/// Runtime loading preserves protobuf origin without exposing internal metadata
+/// as JSON keys. Text inputs retain their original merged JSON representation.
+pub enum LoadedConfig {
+    Text {
+        value: Value,
+        environment: BTreeMap<String, String>,
+    },
+    Protobuf(Box<xray_core::config::Config>),
+}
+
+impl LoadedConfig {
+    pub fn into_value(self) -> Result<Value> {
+        match self {
+            Self::Text { value, .. } => Ok(value),
+            Self::Protobuf(config) => serde_json::to_value(config).context(
+                "cannot project protobuf configuration into the native configuration model",
+            ),
+        }
+    }
+
+    pub fn into_config(self) -> Result<xray_core::config::Config> {
+        match self {
+            Self::Text { value, .. } => {
+                serde_json::from_value(value).context("invalid or unsupported Xray configuration")
+            }
+            Self::Protobuf(config) => Ok(*config),
+        }
+    }
+
+    pub fn environment(&self) -> Option<&BTreeMap<String, String>> {
+        match self {
+            Self::Text { environment, .. } => Some(environment),
+            Self::Protobuf(_) => None,
+        }
+    }
+
+    pub fn child_payload(&self) -> Result<(u8, Vec<u8>)> {
+        match self {
+            Self::Text { value, .. } => Ok((0, serde_json::to_vec(value)?)),
+            Self::Protobuf(config) => {
+                Ok((1, xray_core::config::protobuf_encode::to_bytes(config)?))
+            }
+        }
+    }
+
+    pub fn from_child_payload(format: u8, bytes: &[u8]) -> Result<Self> {
+        match format {
+            0 => {
+                let value: Value = serde_json::from_slice(bytes)?;
+                ensure!(
+                    value.get("env").is_none(),
+                    "native bootstrap payload must already consume env"
+                );
+                Ok(Self::Text {
+                    value,
+                    environment: BTreeMap::new(),
+                })
+            }
+            1 => Ok(Self::Protobuf(Box::new(
+                xray_core::config::protobuf::from_bytes(bytes)?,
+            ))),
+            _ => bail!("unknown native bootstrap configuration format"),
+        }
+    }
+}
+
+pub fn load_runtime(options: &LoadOptions) -> Result<LoadedConfig> {
+    let environment = LoadEnvironment::current();
+    load_with_origin(options, &environment, &mut std::io::stdin().lock())
 }
 
 #[derive(Debug, Default)]
@@ -124,8 +197,8 @@ impl Format {
     fn for_source(path: &Path, requested: &str) -> Result<Self> {
         let source = path.to_string_lossy();
         if remote::is_remote_source(&source) {
-            // Remote sources infer from the URL's extension (Go's
-            // core.GetFormat on the URL path), JSON otherwise.
+            // core.GetFormat uses the final dot in the entire input string,
+            // including its query/fragment, and requires a known extension.
             return Self::by_name(requested)
                 .map_or_else(|| remote::infer_format(&source), Ok)
                 .with_context(|| format!("cannot infer configuration format for {source}"));
@@ -250,11 +323,20 @@ fn file_exists(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir())
 }
 
+#[cfg(test)]
 fn load_with(
     options: &LoadOptions,
     environment: &LoadEnvironment,
     stdin: &mut impl Read,
 ) -> Result<Value> {
+    load_with_origin(options, environment, stdin)?.into_value()
+}
+
+fn load_with_origin(
+    options: &LoadOptions,
+    environment: &LoadEnvironment,
+    stdin: &mut impl Read,
+) -> Result<LoadedConfig> {
     let paths = sources(options, environment)?;
     // Determine all decoders before opening/consuming any input, as Go does.
     let formats = paths
@@ -287,6 +369,11 @@ fn load_with(
             fs::read(path)
                 .with_context(|| format!("cannot read configuration {}", path.display()))?
         };
+        if format == Format::Protobuf {
+            let config = xray_core::config::protobuf::from_bytes(&input)
+                .with_context(|| format!("failed to decode configuration {}", path.display()))?;
+            return Ok(LoadedConfig::Protobuf(Box::new(config)));
+        }
         let document = decode_bytes(&input, format, environment.strict_json)
             .with_context(|| format!("failed to decode configuration {}", path.display()))?;
         if let Some(base) = &mut merged {
@@ -308,8 +395,24 @@ fn load_with(
     // rule), invalid ones stay for the downstream config parse to reject
     // like Go's map[string]string decode. The lookup reports each entry's
     // previous value with os.Getenv semantics.
+    let environment = merged
+        .get("env")
+        .and_then(Value::as_object)
+        .filter(|map| {
+            map.values()
+                .all(|value| value.is_string() || value.is_null())
+        })
+        .map(|map| {
+            map.iter()
+                .map(|(key, value)| (key.clone(), value.as_str().unwrap_or_default().to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
     apply_env(&mut merged, &|name| std::env::var(name).ok());
-    Ok(merged)
+    Ok(LoadedConfig::Text {
+        value: merged,
+        environment,
+    })
 }
 
 fn decode_bytes(input: &[u8], format: Format, strict_json: bool) -> Result<Value> {
@@ -1235,18 +1338,29 @@ mod tests {
     #[test]
     fn remote_sources_infer_their_format_from_the_url() {
         // Remote HTTP and Unix-socket sources are fetched, no longer rejected;
-        // their formats infer from the URL extension (JSON without one).
+        // their formats infer from the final extension of the whole argument.
         for (name, format) in [
             ("https://example.test/config.json", Format::Json),
             ("https://example.test/config.yaml", Format::Yaml),
-            ("http+unix:///tmp/api.sock/config", Format::Json),
-            ("@abstract:/config", Format::Json),
-            ("/tmp/api.sock:/config", Format::Json),
+            ("http+unix:///tmp/api.sock/config.json", Format::Json),
+            ("@abstract:/config.json", Format::Json),
+            ("/tmp/api.sock:/config.json", Format::Json),
         ] {
             assert_eq!(
                 Format::for_source(Path::new(name), "auto").unwrap(),
                 format,
                 "{name}"
+            );
+        }
+        for name in [
+            "https://example.test/api",
+            "https://example.test/config.json?x=1",
+            "@abstract:/config",
+        ] {
+            assert!(Format::for_source(Path::new(name), "auto").is_err());
+            assert_eq!(
+                Format::for_source(Path::new(name), "json").unwrap(),
+                Format::Json
             );
         }
         let files = Fixtures::new();
@@ -1311,6 +1425,49 @@ mod tests {
     }
 
     #[test]
+    fn protobuf_runtime_loading_keeps_literal_sniff_selectors_without_json_roundtrip() {
+        use prost::Message;
+        use xray_proto::xray::{self as p, common::serial::TypedMessage};
+        let mut wire =
+            p::core::Config::decode(include_bytes!("../../fixtures/protobuf/basic.pb").as_slice())
+                .unwrap();
+        let mut receiver: p::app::proxyman::ReceiverConfig = wire.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let literal = vec!["fakedns+others".to_owned(), "HTTP".to_owned()];
+        receiver.sniffing_settings = Some(p::app::proxyman::SniffingConfig {
+            destination_override: literal.clone(),
+            ..Default::default()
+        });
+        wire.inbound[0].receiver_settings = Some(TypedMessage::pack(&receiver));
+        let loaded = load_with_origin(
+            &LoadOptions {
+                configs: vec!["stdin:".into()],
+                format: "protobuf".into(),
+                ..Default::default()
+            },
+            &LoadEnvironment::default(),
+            &mut Cursor::new(wire.encode_to_vec()),
+        )
+        .unwrap();
+        let config = loaded.into_config().unwrap();
+        let encoded = xray_core::config::protobuf_encode::to_core_config(&config).unwrap();
+        let receiver: p::app::proxyman::ReceiverConfig = encoded.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        assert_eq!(
+            receiver.sniffing_settings.unwrap().destination_override,
+            literal
+        );
+    }
+
+    #[test]
     fn protobuf_multi_source_rejection_precedes_consumption_and_defaults_stay_textual() {
         for paths in [
             vec!["stdin:".into(), "second.pb".into()],
@@ -1361,5 +1518,54 @@ mod tests {
             error.contains("stdin:") && error.contains("protobuf"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn raw_sender_absence_survives_runtime_load_and_child_bootstrap_without_json_keys() {
+        use prost::Message;
+        use xray_core::proto::xray::core;
+        let config =
+            xray_core::config::Config::from_json(r#"{"outbounds":[{"protocol":"freedom"}]}"#)
+                .unwrap();
+        let original = xray_core::config::protobuf_encode::to_core_config(&config).unwrap();
+        for absent in [false, true] {
+            let mut wire = original.clone();
+            if absent {
+                wire.outbound[0].sender_settings = None;
+            }
+            let options = LoadOptions {
+                configs: vec!["stdin:".into()],
+                format: "protobuf".into(),
+                ..Default::default()
+            };
+            let loaded = load_with_origin(
+                &options,
+                &LoadEnvironment::default(),
+                &mut Cursor::new(wire.encode_to_vec()),
+            )
+            .unwrap();
+            let (format, payload) = loaded.child_payload().unwrap();
+            assert_eq!(format, 1);
+            assert_eq!(
+                core::Config::decode(payload.as_slice()).unwrap().outbound[0]
+                    .sender_settings
+                    .is_none(),
+                absent
+            );
+            let restored = LoadedConfig::from_child_payload(format, &payload)
+                .unwrap()
+                .into_config()
+                .unwrap();
+            let encoded = xray_core::config::protobuf_encode::to_core_config(&restored).unwrap();
+            assert_eq!(encoded.outbound[0].sender_settings.is_none(), absent);
+            let json = serde_json::to_value(restored).unwrap();
+            assert!(
+                json["outbounds"][0]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| !key.starts_with("wire") && !key.contains("Sender"))
+            );
+        }
     }
 }

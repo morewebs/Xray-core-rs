@@ -1,7 +1,7 @@
 //! Bounded SOCKS5 UDP associations. The caller owns routing and final admission.
 //!
-//! Every forwarded client packet goes through UdpDispatcher; only its checked numeric
-//! Direct endpoint may be contacted. There is no resolver, freedom fallback, or
+//! The first client packet selects its dispatched link. Only its checked numeric
+//! Direct endpoint may be contacted until the source link closes. There is no resolver, freedom fallback, or
 //! routing-policy shortcut here. Parent wiring must evaluate network="udp" and
 //! final rules against that exact resolved endpoint before returning Direct.
 //!
@@ -18,10 +18,9 @@
 //! transparent/bound-interface socket options, and cross-proxy UDP are out of scope.
 
 use std::{
-    collections::HashMap,
     future::Future,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
@@ -32,7 +31,7 @@ use tokio::{
     net::UdpSocket,
     sync::mpsc,
     task::JoinSet,
-    time::{MissedTickBehavior, interval, sleep, timeout},
+    time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -48,8 +47,48 @@ use crate::{
     },
 };
 
+/// Immutable admitted session identity carried through packet queues and
+/// actors. Task-local routing metadata cannot propagate across task boundaries.
+#[derive(Clone, Debug, Default)]
+pub struct SessionMetadata {
+    pub inbound_name: String,
+    pub level: Option<u32>,
+    /// TUN/WireGuard source sessions deliberately have no Local destination.
+    pub inbound_local: Option<SocketAddr>,
+    pub original_target: Option<Destination>,
+}
+impl SessionMetadata {
+    pub fn proxy(name: &str, level: u32, local: Option<SocketAddr>) -> Self {
+        Self {
+            inbound_name: name.into(),
+            level: Some(level),
+            inbound_local: local,
+            original_target: None,
+        }
+    }
+    pub(crate) fn event(
+        &self,
+        original: &Destination,
+        routed: &Destination,
+        target: &Destination,
+        network: &str,
+    ) -> crate::router::webhook::Event {
+        crate::router::webhook::Event {
+            level: self.level,
+            inbound_name: Some(self.inbound_name.clone()),
+            inbound_local: self.inbound_local.map(|address| address.to_string()),
+            original_target: Some(format!(
+                "{network}:{}",
+                self.original_target.as_ref().unwrap_or(original)
+            )),
+            route_target: (routed != target).then(|| format!("{network}:{routed}")),
+            ..Default::default()
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct DispatchContext {
+    pub session: Option<SessionMetadata>,
     pub destination: Destination,
     /// Actual pinned UDP source, including its UDP port, for RouteContext.
     pub source: SocketAddr,
@@ -82,7 +121,66 @@ pub enum DispatchAction {
 pub type DispatchFuture = Pin<Box<dyn Future<Output = io::Result<DispatchAction>> + Send>>;
 
 pub trait UdpDispatcher: Send + Sync {
+    /// Internal DNS requests retain their tag and protocol while suppressing
+    /// recursive DNS lookup by IP-based routing conditions.
+    fn dispatch_internal(
+        &self,
+        context: DispatchContext,
+        payload: &[u8],
+        _protocol: Option<&'static str>,
+        _skip_dns: bool,
+    ) -> DispatchFuture {
+        self.dispatch_datagram(context, payload)
+    }
+    /// An association owner requests a fresh link and retains its lease itself.
+    /// Distinct authenticated sessions may share the same source address.
+    fn dispatch_link(
+        &self,
+        context: DispatchContext,
+        payload: &[u8],
+        inbound_protocol: &'static str,
+    ) -> DispatchFuture {
+        self.dispatch_source(context, payload, inbound_protocol)
+    }
+    fn dispatch_sniffed_link(
+        &self,
+        context: DispatchContext,
+        route_destination: Destination,
+        protocol: Option<&'static str>,
+        inbound_protocol: &'static str,
+    ) -> DispatchFuture {
+        self.dispatch_sniffed_source(context, route_destination, protocol, inbound_protocol)
+    }
+    /// Preserve the actual inbound name separately from sniffed content.
+    fn dispatch_source(
+        &self,
+        context: DispatchContext,
+        payload: &[u8],
+        _inbound_protocol: &'static str,
+    ) -> DispatchFuture {
+        self.dispatch_datagram(context, payload)
+    }
+    fn dispatch_sniffed_source(
+        &self,
+        context: DispatchContext,
+        route_destination: Destination,
+        protocol: Option<&'static str>,
+        _inbound_protocol: &'static str,
+    ) -> DispatchFuture {
+        self.dispatch_sniffed(context, route_destination, protocol)
+    }
     fn dispatch(&self, context: DispatchContext) -> DispatchFuture;
+    fn dispatch_datagram(&self, context: DispatchContext, _payload: &[u8]) -> DispatchFuture {
+        self.dispatch(context)
+    }
+    fn dispatch_sniffed(
+        &self,
+        context: DispatchContext,
+        _route_destination: Destination,
+        _protocol: Option<&'static str>,
+    ) -> DispatchFuture {
+        self.dispatch(context)
+    }
 }
 
 impl<F, Fut> UdpDispatcher for F
@@ -166,6 +264,7 @@ pub struct Association {
     user: Arc<str>,
     limits: Limits,
     user_stats: UserSessionStats,
+    session: Option<SessionMetadata>,
 }
 
 impl Association {
@@ -192,11 +291,15 @@ impl Association {
                 ));
             }
         }
-        // Normalize before using the existing session helper so it cannot trust
-        // a third-party IP or discard the explicitly requested source port.
+        // Go ignores the requested port for a domain or unspecified address;
+        // its client sends the proxied destination in UDP ASSOCIATE.
+        let requested_port = match &request.requested_source.address {
+            Address::Ip(ip) if !ip.is_unspecified() => request.requested_source.port,
+            _ => 0,
+        };
         let requested_source = Destination {
             address: Address::Ip(peer_ip),
-            port: request.requested_source.port,
+            port: requested_port,
         };
         let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
         Ok(Self {
@@ -206,6 +309,7 @@ impl Association {
             user: request.user.into(),
             limits,
             user_stats: UserSessionStats::default(),
+            session: None,
         })
     }
 
@@ -219,6 +323,10 @@ impl Association {
         self
     }
 
+    pub fn with_session_metadata(mut self, metadata: SessionMetadata) -> Self {
+        self.session = Some(metadata);
+        self
+    }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
@@ -244,6 +352,7 @@ impl Association {
             user,
             limits,
             user_stats,
+            mut session,
         } = self;
         tokio::select! {
             biased;
@@ -254,25 +363,41 @@ impl Association {
             }) => result.map_err(|_| timed_out("UDP associate response timed out"))??,
         }
 
+        if let Some(metadata) = &mut session {
+            metadata.inbound_local = Some(bound);
+        }
+        let session_metadata = session;
         let mut session =
             Socks5UdpSession::new(peer, &requested_source, limits.idle_timeout, Instant::now());
-        let stop = CancellationToken::new();
-        let mut peers: HashMap<PeerKey, Peer> = HashMap::new();
-        let mut readers = JoinSet::new();
-        let mut pending: JoinSet<(io::Result<DispatchAction>, Vec<u8>, Destination)> =
-            JoinSet::new();
+        let stop = cancel.child_token();
+        let mut pending: JoinSet<(io::Result<bool>, usize)> = JoinSet::new();
         let mut sends: JoinSet<io::Result<SendReport>> = JoinSet::new();
-        let (responses_tx, mut responses) = mpsc::channel::<Response>(limits.response_queue);
-        let mut next_id = 0u64;
+        let (responses_tx, mut responses) =
+            mpsc::channel::<super::udp_affinity::Reply>(limits.response_queue);
+        let user_counters = user_stats.traffic.clone();
+        let reply: super::udp_affinity::ReplyHandler = Arc::new(move |reply| {
+            let sender = responses_tx.clone();
+            let traffic = user_counters.clone();
+            Box::pin(async move {
+                if !reply.is_current() {
+                    return;
+                }
+                traffic.add_downlink(reply.payload.len());
+                let _ = sender.send(reply).await;
+            })
+        });
+        let association = Arc::new(super::udp_affinity::Association::new(
+            dispatcher,
+            super::udp_affinity::cone_from_environment(),
+            &stop,
+            reply,
+            limits.peer_idle_timeout,
+            limits.operation_timeout,
+        ));
         let mut counters = Counters::default();
-        let mut xudp_pumps = tokio::task::JoinSet::new();
-        let mut xudp_leases: Vec<std::sync::Arc<super::mux_runtime::XudpLease>> = Vec::new();
-        // Large enough to detect and discard an oversized datagram without
-        // truncating it into a syntactically valid 8192-byte packet.
+        // Read the complete datagram before enforcing the source packet limit.
         let mut packet = vec![0; 65_536];
         let mut control_data = [0; 512];
-        let mut maintenance = interval(limits.peer_idle_timeout.min(Duration::from_secs(1)));
-        maintenance.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         let result = loop {
             let Some(remaining) = session.idle_remaining(Instant::now()) else {
@@ -289,124 +414,22 @@ impl Association {
                     Ok(_) => (), // TCP junk never refreshes UDP activity.
                     Err(error) => { session.close_tcp(); break Err(error); }
                 },
-                _ = maintenance.tick() => prune_peers(&mut peers, limits.peer_idle_timeout),
-                completed = readers.join_next(), if !readers.is_empty() => {
-                    if let Some(Ok((target, id))) = completed
-                        && peers.get(&target).is_some_and(|peer| peer.id == id) {
-                        peers.remove(&target);
-                    }
-                }
                 completed = sends.join_next(), if !sends.is_empty() => {
                     if let Some(completed) = completed { apply_send_report(&mut counters, completed); }
                 },
                 completed = pending.join_next(), if !pending.is_empty() => {
-                    let Some(Ok((action, payload, datagram_destination))) = completed else { counters.dispatch_errors += 1; continue; };
-                    let action = match action { Ok(action) => action, Err(_) => { counters.dispatch_errors += 1; continue; } };
-                    let (mut target, route, outbound_counters) = match action {
-                        DispatchAction::Drop => { counters.policy_drops += 1; continue; }
-                        DispatchAction::Direct(target) => (target, None, TrafficCounters::default()),
-                        DispatchAction::TrackedDirect { target, route, counters } => (target, Some(route), counters),
-                        DispatchAction::Xudp { lease } => {
-                            // One pump per lease; the packet flows through the
-                            // session with its per-packet target.
-                            let pump_lease = lease.clone();
-                            let lease_route = lease.route;
-                            if !xudp_leases.iter().any(|kept| std::sync::Arc::ptr_eq(kept, &pump_lease)) {
-                                xudp_leases.push(pump_lease.clone());
-                                let sender = responses_tx.clone();
-                                let stop = stop.clone();
-                                let user_counters = user_stats.traffic.clone();
-                                xudp_pumps.spawn(async move {
-                                    loop {
-                                        let Some((target, payload)) = pump_lease.recv().await else { return };
-                                        let size = payload.len();
-                                        user_counters.add_downlink(size);
-                                        let Some(endpoint) = endpoint_of(&target) else { continue };
-                                        let response = Response {
-                                            key: PeerKey {
-                                                target: endpoint,
-                                                route: Some(lease_route),
-                                            },
-                                            id: 0,
-                                            payload,
-                                            xudp: true,
-                                        };
-                                        tokio::select! { biased; _=stop.cancelled()=>return,
-                                            result=sender.send(response)=>if result.is_err(){return} }
-                                    }
-                                });
-                            }
-                            let duration = limits.operation_timeout;
-                            let stop = stop.clone();
-                            let send_target = crate::mux::Target::from_destination(
-                                crate::mux::Network::Udp,
-                                &datagram_destination,
-                            );
-                            if sends.len() >= limits.max_pending { counters.capacity_drops += 1; continue; }
-                            counters.uplink_bytes = counters.uplink_bytes.saturating_add(payload.len() as u64);
-                            sends.spawn(async move {
-                                tokio::select! {
-                                    biased;
-                                    _ = stop.cancelled() => Ok(SendReport::Cancelled),
-                                    result = timeout(duration, lease.send(send_target, &payload)) => {
-                                        result.map_err(|_| timed_out("XUDP uplink send timed out"))??;
-                                        Ok(SendReport::Uplink(payload.len()))
-                                    }
-                                }
-                            });
-                            continue;
-                        }
-                    };
-                    target.set_ip(canonical_ip(target.ip()));
-                    if !valid_endpoint(target) { counters.dispatch_errors += 1; continue; }
-                    let key = PeerKey { target, route };
-                    if sends.len() >= limits.max_pending { counters.capacity_drops += 1; continue; }
-                    prune_peers(&mut peers, limits.peer_idle_timeout);
-                    if !peers.contains_key(&key) {
-                        if peers.len() >= limits.max_peers || readers.len() >= limits.max_peers * 2 {
-                            counters.capacity_drops += 1; continue;
-                        }
-                        let upstream = match connected_socket(target) { Ok(socket) => Arc::new(socket), Err(_) => { counters.send_errors += 1; continue; } };
-                        next_id = next_id.wrapping_add(1);
-                        let id = next_id;
-                        let peer_stop = stop.child_token();
-                        let reader_socket = Arc::clone(&upstream);
-                        let reader_stop = peer_stop.clone();
-                        let sender = responses_tx.clone();
-                        let reader_counters = outbound_counters.clone();
-                        let user_counters = user_stats.traffic.clone();
-                        readers.spawn(async move {
-                            receive_responses(reader_socket, key, id, sender, reader_stop, reader_counters, user_counters).await;
-                            (key, id)
-                        });
-                        peers.insert(key, Peer { socket: upstream, id, last_activity: Instant::now(), stop: peer_stop });
+                    match completed {
+                        Some(Ok((Ok(true), size))) => apply_send_report(&mut counters, Ok(Ok(SendReport::Uplink(size)))),
+                        Some(Ok((Ok(false), _))) => counters.policy_drops += 1,
+                        _ => counters.dispatch_errors += 1,
                     }
-                    let entry = peers.get_mut(&key).expect("entry installed above");
-                    entry.last_activity = Instant::now();
-                    let upstream = Arc::clone(&entry.socket);
-                    let peer_stop = entry.stop.clone();
-                    let duration = limits.operation_timeout;
-                    sends.spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = peer_stop.cancelled() => Ok(SendReport::Cancelled),
-                            result = timeout(duration,upstream.send(&payload)) => {
-                                let sent = result.map_err(|_|timed_out("UDP uplink send timed out"))??;
-                                outbound_counters.add_uplink(sent);
-                                if sent != payload.len() { return Err(io::Error::new(io::ErrorKind::WriteZero,"partial UDP datagram send")); }
-                                Ok(SendReport::Uplink(sent))
-                            }
-                        }
-                    });
-                }
+                },
                 response = responses.recv() => {
                     let Some(response) = response else { continue; };
-                    if !response.xudp {
-                        let Some(entry) = peers.get_mut(&response.key).filter(|peer|peer.id==response.id) else { continue; };
-                        entry.last_activity = Instant::now();
-                    }
+                    if !response.is_current() { continue; }
                     if sends.len() >= limits.max_pending { counters.capacity_drops += 1; continue; }
-                    let encoded = match encode_socks5_packet(&Destination::from(response.key.target),&response.payload) {
+                    let destination = response.target.destination();
+                    let encoded = match encode_socks5_packet(&destination, &response.payload) {
                         Ok(packet) => packet, Err(_) => { counters.malformed_packets += 1; continue; }
                     };
                     let Some(remote) = session.response_target(Instant::now()) else { continue; };
@@ -418,9 +441,9 @@ impl Association {
                         tokio::select! {
                             biased;
                             _ = stop.cancelled() => Ok(SendReport::Cancelled),
-                            result = timeout(duration,socket.send_to(&encoded,remote)) => {
-                                let sent=result.map_err(|_|timed_out("UDP downlink send timed out"))??;
-                                if sent!=encoded.len(){return Err(io::Error::new(io::ErrorKind::WriteZero,"partial SOCKS UDP response"));}
+                            result = timeout(duration, socket.send_to(&encoded, remote)) => {
+                                let sent = result.map_err(|_| timed_out("UDP downlink send timed out"))??;
+                                if sent != encoded.len() {return Err(io::Error::new(io::ErrorKind::WriteZero,"partial SOCKS UDP response"));}
                                 Ok(SendReport::Downlink(payload_size))
                             }
                         }
@@ -443,29 +466,20 @@ impl Association {
                     user_stats.traffic.add_uplink(datagram.payload.len());
                     counters.accepted_packets+=1;
                     if pending.len()>=limits.max_pending {counters.capacity_drops+=1;continue;}
-                    let context=DispatchContext {destination:datagram.destination.clone(),source,inbound_tag:Arc::clone(&inbound_tag),user:Arc::clone(&user),network:"udp"};
-                    let dispatcher=Arc::clone(&dispatcher);
-                    let duration=limits.operation_timeout;
-                    let stop=stop.clone();
-                    pending.spawn(async move {
-                        let action=tokio::select! {
-                            biased;
-                            _=stop.cancelled()=>Err(io::Error::new(io::ErrorKind::Interrupted,"UDP association closed")),
-                            result=timeout(duration,dispatcher.dispatch(context))=>result.unwrap_or_else(|_|Err(timed_out("UDP dispatch timed out"))),
-                        };
-                        (action,datagram.payload,datagram.destination)
-                    });
+                    let context=DispatchContext { session: session_metadata.clone(), destination:datagram.destination.clone(),source,inbound_tag:Arc::clone(&inbound_tag),user:Arc::clone(&user),network:"udp"};
+                    let payload_size = datagram.payload.len();
+                    let target = crate::mux::Target::from_destination(crate::mux::Network::Udp, &context.destination);
+                    let forward = association.enqueue(context, target, datagram.payload, "socks");
+                    pending.spawn(async move { (forward.await, payload_size) });
                 }
             }
         };
         stop.cancel();
         session.close();
-        peers.clear();
         pending.abort_all();
-        readers.abort_all();
         sends.abort_all();
         while pending.join_next().await.is_some() {}
-        while readers.join_next().await.is_some() {}
+        drop(association);
         while let Some(completed) = sends.join_next().await {
             apply_send_report(&mut counters, completed);
         }
@@ -475,31 +489,6 @@ impl Association {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct PeerKey {
-    target: SocketAddr,
-    route: Option<usize>,
-}
-
-struct Peer {
-    socket: Arc<UdpSocket>,
-    id: u64,
-    last_activity: Instant,
-    stop: CancellationToken,
-}
-impl Drop for Peer {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
-struct Response {
-    key: PeerKey,
-    id: u64,
-    payload: Vec<u8>,
-    /// XUDP lease replies bypass the NAT-peer bookkeeping (the lease pump
-    /// owns their lifecycle) and encode with their reply target.
-    xudp: bool,
-}
 enum SendReport {
     Uplink(usize),
     Downlink(usize),
@@ -551,52 +540,8 @@ pub(super) fn valid_destination(destination: &Destination) -> bool {
     }
 }
 
-fn connected_socket(target: SocketAddr) -> io::Result<UdpSocket> {
-    let local = match target.ip() {
-        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-    };
-    // These numeric-address OS calls perform no DNS or admission of their own.
-    let socket = std::net::UdpSocket::bind(SocketAddr::new(local, 0))?;
-    socket.set_nonblocking(true)?;
-    socket.connect(target)?;
-    UdpSocket::from_std(socket)
-}
-
-fn prune_peers(peers: &mut HashMap<PeerKey, Peer>, idle: Duration) {
-    let now = Instant::now();
-    peers.retain(|_, peer| now.saturating_duration_since(peer.last_activity) < idle);
-}
-
-async fn receive_responses(
-    socket: Arc<UdpSocket>,
-    key: PeerKey,
-    id: u64,
-    sender: mpsc::Sender<Response>,
-    stop: CancellationToken,
-    counters: TrafficCounters,
-    user_counters: TrafficCounters,
-) {
-    let mut buffer = vec![0; 65_536];
-    loop {
-        let size = tokio::select! {biased; _=stop.cancelled()=>return,result=socket.recv(&mut buffer)=>match result{Ok(size)=>size,Err(_)=>return}};
-        counters.add_downlink(size);
-        if size > SOCKS5_MAX_PACKET_SIZE {
-            continue;
-        }
-        user_counters.add_downlink(size);
-        let response = Response {
-            key,
-            id,
-            payload: buffer[..size].to_vec(),
-            xudp: false,
-        };
-        tokio::select! {biased; _=stop.cancelled()=>return,result=sender.send(response)=>if result.is_err(){return}}
-    }
-}
-
-/// The reply endpoint of an XUDP packet target; domain-hosted reply sources
-/// have no SOCKS address form and are dropped.
+/// The numeric reply endpoint when a socket-address consumer requires one.
+/// Packet codecs retain domain-hosted reply sources separately.
 pub(super) fn endpoint_of(target: &crate::mux::Target) -> Option<SocketAddr> {
     match &target.host {
         crate::mux::Host::Ip(ip) => Some(SocketAddr::new(*ip, target.port)),
@@ -771,7 +716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_uses_checked_numeric_endpoint_and_dispatches_every_packet() {
+    async fn relay_retains_first_checked_link_and_original_reply_target() {
         let upstream = socket().await;
         let endpoint = upstream.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -791,11 +736,11 @@ mod tests {
             let (reply, source) = receive(&client).await;
             assert_eq!(source, harness.relay);
             let reply = decode_socks5_packet(&reply).unwrap();
-            assert_eq!(reply.destination, Destination::from(endpoint));
+            assert_eq!(reply.destination, requested);
             assert_eq!(reply.payload, b"real-response");
         }
         let contexts = seen.lock().unwrap().clone();
-        assert_eq!(contexts.len(), 2);
+        assert_eq!(contexts.len(), 1);
         for context in contexts {
             assert_eq!(context.destination, requested);
             assert_eq!(context.source, client.local_addr().unwrap());
@@ -842,7 +787,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wildcard_requested_port_is_enforced_and_third_party_ip_is_rejected() {
+    async fn concrete_requested_port_is_enforced_and_third_party_ip_is_rejected() {
         let upstream = socket().await;
         let endpoint = upstream.local_addr().unwrap();
         let client = socket().await;
@@ -850,7 +795,7 @@ mod tests {
         let dispatcher: Arc<dyn UdpDispatcher> =
             Arc::new(move |_| async move { Ok(DispatchAction::Direct(endpoint)) });
         let harness = start(
-            requested(client.local_addr().unwrap().port()),
+            Destination::from(client.local_addr().unwrap()),
             Limits::default(),
             dispatcher,
         )
@@ -884,6 +829,35 @@ mod tests {
         )
         .await;
         assert!(matches!(result,Err(error) if error.kind()==io::ErrorKind::PermissionDenied));
+    }
+
+    #[tokio::test]
+    async fn unspecified_and_domain_associate_requests_learn_udp_port_like_go() {
+        for source in [
+            requested(1),
+            Destination::new("udp-echo.parity.test", 1).unwrap(),
+        ] {
+            let upstream = socket().await;
+            let endpoint = upstream.local_addr().unwrap();
+            let client = socket().await;
+            let dispatcher: Arc<dyn UdpDispatcher> =
+                Arc::new(move |_| async move { Ok(DispatchAction::Direct(endpoint)) });
+            let harness = start(source, Limits::default(), dispatcher).await;
+            send(&client, harness.relay, &endpoint.into(), b"learned-source").await;
+            assert_eq!(receive(&upstream).await.0, b"learned-source");
+            let attacker = socket().await;
+            send(
+                &attacker,
+                harness.relay,
+                &endpoint.into(),
+                b"changed-source",
+            )
+            .await;
+            assert_quiet(&upstream).await;
+            let outcome = harness.finish().await;
+            assert_eq!(outcome.counters.accepted_packets, 1);
+            assert_eq!(outcome.counters.rejected_source, 1);
+        }
     }
 
     #[tokio::test]
@@ -982,7 +956,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blackhole_and_peer_capacity_do_not_fall_back_to_direct() {
+    async fn live_first_link_survives_target_and_routing_changes_without_new_socket() {
         let first = socket().await;
         let second = socket().await;
         let a = first.local_addr().unwrap();
@@ -1010,6 +984,7 @@ mod tests {
         send(&client, harness.relay, &Destination::from(a), b"first").await;
         let (_, remote) = receive(&first).await;
         send(&client, harness.relay, &Destination::from(b), b"capacity").await;
+        assert_eq!(receive(&first).await.0, b"capacity");
         assert_quiet(&second).await;
         send(
             &client,
@@ -1018,7 +993,7 @@ mod tests {
             b"blackhole",
         )
         .await;
-        assert_quiet(&first).await;
+        assert_eq!(receive(&first).await.0, b"blackhole");
         assert_quiet(&second).await;
         first.send_to(b"still-live", remote).await.unwrap();
         assert_eq!(
@@ -1028,8 +1003,8 @@ mod tests {
             b"still-live"
         );
         let outcome = harness.finish().await;
-        assert_eq!(outcome.counters.capacity_drops, 1);
-        assert_eq!(outcome.counters.policy_drops, 1);
+        assert_eq!(outcome.counters.capacity_drops, 0);
+        assert_eq!(outcome.counters.policy_drops, 0);
     }
 
     #[tokio::test]
@@ -1184,7 +1159,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_endpoint_routes_have_separate_sockets_and_real_io_counters() {
+    async fn changed_route_candidates_keep_first_link_socket_and_outbound_counters() {
         use crate::features::{
             StatsManager,
             policy::{SystemStatsPolicy, UserStatsPolicy},
@@ -1248,9 +1223,9 @@ mod tests {
         .await;
         let (body, second_peer) = receive(&upstream).await;
         assert_eq!(body, b"second");
-        assert_ne!(
+        assert_eq!(
             first_peer, second_peer,
-            "different routes must not share a socket"
+            "the first selected link must retain its socket"
         );
         upstream.send_to(b"first-answer", first_peer).await.unwrap();
         assert_eq!(
@@ -1269,10 +1244,10 @@ mod tests {
                 .payload,
             b"second-answer"
         );
-        assert_eq!(first.uplink.unwrap().value(), 3);
-        assert_eq!(second.uplink.unwrap().value(), 6);
-        assert_eq!(first.downlink.unwrap().value(), 12);
-        assert_eq!(second.downlink.unwrap().value(), 13);
+        assert_eq!(first.uplink.unwrap().value(), 9);
+        assert_eq!(second.uplink.unwrap().value(), 0);
+        assert_eq!(first.downlink.unwrap().value(), 25);
+        assert_eq!(second.downlink.unwrap().value(), 0);
         assert_eq!(user_traffic.uplink.unwrap().value(), 9);
         assert_eq!(user_traffic.downlink.unwrap().value(), 25);
         assert_eq!(online.count(), 1);
@@ -1391,5 +1366,106 @@ mod tests {
         assert_eq!(counters.uplink_bytes, 6);
         assert_eq!(counters.downlink_bytes, 8);
         assert_eq!(counters.send_errors, 1);
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use crate::router::{
+        RouteContext,
+        webhook::{Event, with_session},
+    };
+    #[tokio::test]
+    async fn owned_metadata_crosses_channel_and_spawn_and_preserves_sniffed_original() {
+        let original = Destination::new("192.0.2.3", 443).unwrap();
+        let routed = Destination::new("sniffed.fixture.test", 443).unwrap();
+        let (send, mut receive) = mpsc::channel(2);
+        let task = tokio::spawn(async move {
+            let context: DispatchContext = receive.recv().await.unwrap();
+            let metadata = context.session.as_ref().unwrap();
+            with_session(
+                metadata.event(&context.destination, &routed, &context.destination, "udp"),
+                async {
+                    Event::from_route(
+                        &RouteContext {
+                            destination: &routed,
+                            source: context.source,
+                            inbound_tag: &context.inbound_tag,
+                            user: &context.user,
+                            network: "udp",
+                        },
+                        Some("quic"),
+                        "selected",
+                    )
+                },
+            )
+            .await
+        });
+        send.send(DispatchContext {
+            session: Some(SessionMetadata::proxy(
+                "vless",
+                19,
+                Some("127.0.0.1:8443".parse().unwrap()),
+            )),
+            destination: original,
+            source: "127.0.0.1:10001".parse().unwrap(),
+            inbound_tag: "entry".into(),
+            user: "retained@fixture.test".into(),
+            network: "udp",
+        })
+        .await
+        .unwrap();
+        drop(send);
+        let event = task.await.unwrap();
+        assert_eq!(event.level, Some(19));
+        assert_eq!(event.inbound_name.as_deref(), Some("vless"));
+        assert_eq!(event.inbound_local.as_deref(), Some("127.0.0.1:8443"));
+        assert_eq!(event.original_target.as_deref(), Some("udp:192.0.2.3:443"));
+        assert_eq!(
+            event.route_target.as_deref(),
+            Some("udp:sniffed.fixture.test:443")
+        );
+        assert_eq!(event.email.as_deref(), Some("retained@fixture.test"));
+        assert_eq!(
+            event.destination.as_deref(),
+            Some("sniffed.fixture.test:443")
+        );
+        assert_eq!(event.source.as_deref(), Some("127.0.0.1:10001"));
+        // Task-local state is released at the end of the owned route scope.
+        let target = Destination::new("127.0.0.1", 53).unwrap();
+        assert_eq!(
+            Event::from_route(
+                &RouteContext {
+                    destination: &target,
+                    source: "127.0.0.1:2".parse().unwrap(),
+                    inbound_tag: "synthetic",
+                    user: "",
+                    network: "udp"
+                },
+                None,
+                "selected"
+            )
+            .level,
+            None
+        );
+    }
+    #[test]
+    fn tun_wireguard_and_internal_dns_have_source_nullable_fields() {
+        let target = Destination::new("198.51.100.7", 123).unwrap();
+        for name in ["tun", "wireguard"] {
+            let event =
+                SessionMetadata::proxy(name, 8, None).event(&target, &target, &target, "udp");
+            assert_eq!(event.level, Some(8));
+            assert_eq!(event.inbound_local, None);
+            assert_eq!(
+                event.original_target.as_deref(),
+                Some("udp:198.51.100.7:123")
+            );
+        }
+        let dns = SessionMetadata::default().event(&target, &target, &target, "tcp");
+        assert_eq!(dns.inbound_name.as_deref(), Some(""));
+        assert_eq!(dns.inbound_local, None);
+        assert_eq!(dns.level, None);
     }
 }

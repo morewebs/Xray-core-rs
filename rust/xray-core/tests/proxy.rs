@@ -413,7 +413,12 @@ async fn configured_tls_and_xhttp_proxy_chains_transfer_bytes() {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let pem: Vec<_> = certificate.cert.pem().lines().map(str::to_owned).collect();
         let key: Vec<_> = certificate.signing_key.serialize_pem().lines().map(str::to_owned).collect();
-        for (network, secure) in [("tcp", true), ("xhttp", false), ("xhttp", true), ("ws", false), ("ws", true), ("httpupgrade", false), ("httpupgrade", true)] {
+        for (network, secure, mode) in [
+            ("tcp", true, ""), ("xhttp", false, "packet-up"),
+            ("xhttp", true, "packet-up"), ("xhttp", true, "stream-one"),
+            ("ws", false, ""), ("ws", true, ""),
+            ("httpupgrade", false, ""), ("httpupgrade", true, ""),
+        ] {
             let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let target_address = target.local_addr().unwrap();
             let target_task = tokio::spawn(async move {
@@ -425,7 +430,7 @@ async fn configured_tls_and_xhttp_proxy_chains_transfer_bytes() {
             let mut inbound_stream = json!({"network":network});
             let mut outbound_stream = json!({"network":network});
             if network == "xhttp" {
-                let settings = json!({"path":"/tunnel","mode":"packet-up","scMinPostsIntervalMs":1});
+                let settings = json!({"path":"/tunnel","mode":mode,"scMinPostsIntervalMs":1});
                 inbound_stream["xhttpSettings"] = settings.clone(); outbound_stream["xhttpSettings"] = settings;
             }
             if network == "ws" || network == "httpupgrade" {
@@ -438,6 +443,12 @@ async fn configured_tls_and_xhttp_proxy_chains_transfer_bytes() {
                 inbound_stream["tlsSettings"] = json!({"certificates":[{"certificate":pem,"key":key}]});
                 outbound_stream["security"] = json!("tls");
                 outbound_stream["tlsSettings"] = json!({"serverName":"localhost","disableSystemRoot":true,"certificates":[{"certificate":pem,"usage":"verify"}]});
+                if network == "xhttp" && mode == "packet-up" {
+                    // This case exercises HTTP/1 packet uploads explicitly.
+                    // The stream-one case above retains default ALPN and uses H2.
+                    inbound_stream["tlsSettings"]["alpn"] = json!(["http/1.1"]);
+                    outbound_stream["tlsSettings"]["alpn"] = json!(["http/1.1"]);
+                }
             }
             let mut remote_config = config("vless", json!({"decryption":"none","clients":[{"id":"example"}]}));
             remote_config.outbounds[0].settings=json!({"finalRules":[{"action":"allow","ip":["127.0.0.1"],"port":target_address.port()}]});

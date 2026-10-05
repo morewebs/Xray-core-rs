@@ -21,6 +21,26 @@ pub async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(
     target: &Destination,
     account: Option<&Account>,
 ) -> Result<()> {
+    socks5_handshake(stream, target, account, 1).await?;
+    Ok(())
+}
+
+/// Authenticate UDP ASSOCIATE and retain the relay address from its reply.
+/// The caller keeps the control connection alive throughout the UDP session.
+pub async fn socks5_udp_associate<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    target: &Destination,
+    account: Option<&Account>,
+) -> Result<Destination> {
+    socks5_handshake(stream, target, account, 3).await
+}
+
+async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    target: &Destination,
+    account: Option<&Account>,
+    command: u8,
+) -> Result<Destination> {
     validate_target(target)?;
     if let Some(account) = account {
         ensure!(
@@ -83,7 +103,7 @@ pub async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(
         );
     }
 
-    stream.write_all(&[5, 1, 0]).await?;
+    stream.write_all(&[5, command, 0]).await?;
     target.write_socks(stream).await?;
     stream.flush().await?;
 
@@ -109,10 +129,10 @@ pub async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(
         response[1]
     );
     // BND.PORT can be zero and unspecified IPs are valid here, unlike a target.
-    Destination::read_socks(stream)
+    let bound = Destination::read_socks(stream)
         .await
         .context("reading SOCKS5 bound address")?;
-    Ok(())
+    Ok(bound)
 }
 
 fn socks_reply(code: u8) -> &'static str {

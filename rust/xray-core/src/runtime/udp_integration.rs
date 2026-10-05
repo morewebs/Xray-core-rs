@@ -1,4 +1,4 @@
-//! SOCKS UDP uses the immutable root route registry and owns its control stream.
+//! SOCKS UDP uses the shared route registry and owns its control stream.
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
@@ -14,6 +14,11 @@ use crate::{
     transport::BoxStream,
 };
 
+pub(super) struct UdpPools<'a> {
+    pub(super) mux: &'a [Option<super::mux_runtime::MuxUdpRoute>],
+    pub(super) native: &'a [Arc<super::native_udp::NativeUdpPool>],
+}
+
 pub(super) fn dispatcher(
     config: &Config,
     outbounds: &[Outbound],
@@ -23,20 +28,21 @@ pub(super) fn dispatcher(
     resolver: Arc<dyn udp_routing::UdpResolver>,
     // Mux carrier pools aligned with `outbounds` (the XUDP pool when
     // configured, else the plain TCP pool) with their UDP/443 policies.
-    mux: &[Option<super::mux_runtime::MuxUdpRoute>],
-) -> Result<Arc<dyn udp::UdpDispatcher>> {
+    pools: UdpPools<'_>,
+) -> Result<udp_routing::RoutingDispatcher> {
     let routes = outbounds
         .iter()
         .enumerate()
         .map(|(index, outbound)| {
-            let mux = mux.get(index).and_then(|mux| mux.as_ref());
-            if let Some(raw) = config.outbounds.get(index) {
+            let mux = pools.mux.get(index).and_then(|mux| mux.as_ref());
+            let route = if let Some(raw) = config.outbounds.get(index) {
                 udp_routing::RouteOutbound::from_config(
                     outbound,
                     &raw.stream_settings,
                     raw.tag.clone(),
                     mux.map(|mux| (mux.pool(), mux.udp443())),
                 )
+                .with_sender_absence(raw.wire_sender_settings_absent)
             } else {
                 udp_routing::RouteOutbound::from_config(
                     outbound,
@@ -49,6 +55,20 @@ pub(super) fn dispatcher(
                         .clone(),
                     mux.map(|mux| (mux.pool(), mux.udp443())),
                 )
+            };
+            if matches!(
+                outbound,
+                Outbound::Hysteria { .. }
+                    | Outbound::Vless { .. }
+                    | Outbound::Vmess { .. }
+                    | Outbound::Socks { .. }
+                    | Outbound::Trojan { .. }
+                    | Outbound::Shadowsocks { .. }
+                    | Outbound::Shadowsocks2022 { .. }
+            ) {
+                route.with_native(pools.native[index].clone())
+            } else {
+                route
             }
         })
         .collect();
@@ -59,7 +79,7 @@ pub(super) fn dispatcher(
     if let Some(stats) = stats {
         dispatcher = dispatcher.with_stats(stats, system);
     }
-    Ok(Arc::new(dispatcher))
+    Ok(dispatcher)
 }
 
 /// Peer and locally bound addresses of one accepted inbound connection.
@@ -79,7 +99,7 @@ pub(super) async fn serve(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let ConnectionEnds { source, bound } = ends;
-    let policy = dispatcher.policy.for_level(0);
+    let policy = dispatcher.policy.for_level(settings.user_level);
     ensure!(
         !policy.timeouts.connection_idle.is_zero(),
         "proxy session inactivity timeout"
@@ -111,7 +131,15 @@ pub(super) async fn serve(
         result = timeout_at(deadline, bind) => result.context("UDP association bind timed out")?,
     };
     let association = match association {
-        Ok(association) => association.with_stats(user),
+        Ok(association) => {
+            association
+                .with_stats(user)
+                .with_session_metadata(udp::SessionMetadata::proxy(
+                    "socks",
+                    settings.user_level,
+                    None,
+                ))
+        }
         Err(error) => {
             tokio::select! {
                 biased;

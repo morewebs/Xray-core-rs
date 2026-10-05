@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -99,7 +99,7 @@ struct VlessInbound {
     users: Vec<VlessUser>,
     decryption: String,
     flow: String,
-    fallbacks: Vec<Value>,
+    fallbacks: Option<Vec<Value>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -153,7 +153,7 @@ impl TrojanUser {
 struct TrojanInbound {
     clients: Option<Vec<TrojanUser>>,
     users: Vec<TrojanUser>,
-    fallbacks: Vec<Value>,
+    fallbacks: Option<Vec<Value>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -186,6 +186,8 @@ struct ShadowsocksUser {
     password: String,
     email: String,
     level: u32,
+    address: Option<String>,
+    port: u16,
 }
 impl ShadowsocksUser {
     fn compile(&self) -> Result<crate::protocol::shadowsocks_session::Account> {
@@ -194,8 +196,7 @@ impl ShadowsocksUser {
             &self.password,
             self.email.clone(),
         )?;
-        let _ = self.level;
-        Ok(account)
+        Ok(account.with_level(self.level))
     }
 
     fn compile_2022(&self) -> Result<crate::protocol::shadowsocks2022::Account> {
@@ -213,9 +214,45 @@ struct ShadowsocksInbound {
     password: String,
     email: String,
     level: u32,
-    network: String,
+    network: Option<ShadowsocksNetworks>,
     clients: Option<Vec<ShadowsocksUser>>,
     users: Option<Vec<ShadowsocksUser>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum ShadowsocksNetworks {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+/// Go's NetworkList.Build preserves order, duplicates, and unknown networks.
+pub(super) fn shadowsocks_wire_networks(network: Option<&ShadowsocksNetworks>) -> Vec<i32> {
+    let names = match network {
+        None => return vec![2],
+        Some(ShadowsocksNetworks::Single(value)) => value.split(',').collect::<Vec<_>>(),
+        Some(ShadowsocksNetworks::Multiple(values)) => values.iter().map(String::as_str).collect(),
+    };
+    names
+        .into_iter()
+        .map(|name| match name.to_ascii_lowercase().as_str() {
+            "tcp" => 2,
+            "udp" => 3,
+            "unix" => 4,
+            _ => 0,
+        })
+        .collect()
+}
+
+fn shadowsocks_networks(network: Option<&ShadowsocksNetworks>, modern: bool) -> (bool, bool) {
+    let values = shadowsocks_wire_networks(network);
+    if values.is_empty() {
+        // The JSON [] list and direct protobuf empty list reach the proxy's
+        // Network() fallback; missing/null JSON has already built [TCP].
+        (true, modern)
+    } else {
+        (values.contains(&2), values.contains(&3))
+    }
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -239,40 +276,194 @@ struct ShadowsocksOutbound {
     servers: Vec<ShadowsocksServer>,
 }
 
+pub(super) fn shadowsocks2022_multi_wire(
+    value: &crate::proto::xray::proxy::shadowsocks_2022::MultiUserServerConfig,
+) -> Result<Inbound> {
+    let empty = value.network.is_empty();
+    Ok(Inbound::Shadowsocks2022Multi {
+        validator: Arc::new(crate::protocol::shadowsocks2022::MultiUserValidator::new(
+            value.method.parse()?,
+            &value.key,
+            value.users.clone(),
+        )?),
+        tcp: empty || value.network.contains(&2),
+        udp: empty || value.network.contains(&3),
+    })
+}
+
+pub(super) fn shadowsocks2022_relay_wire(
+    value: &crate::proto::xray::proxy::shadowsocks_2022::RelayServerConfig,
+) -> Result<Inbound> {
+    let empty = value.network.is_empty();
+    Ok(Inbound::Shadowsocks2022Relay {
+        relay: Arc::new(crate::protocol::shadowsocks2022::relay::RelayService::new(
+            value.method.parse()?,
+            &value.key,
+            &value.destinations,
+        )?),
+        tcp: empty || value.network.contains(&2),
+        udp: empty || value.network.contains(&3),
+    })
+}
+
 pub(super) fn inbound(protocol: &str, settings: &Value) -> Result<Inbound> {
+    inbound_with_origin(protocol, settings, false)
+}
+
+pub(super) fn inbound_with_origin(protocol: &str, settings: &Value, wire: bool) -> Result<Inbound> {
     match protocol {
         "shadowsocks" => {
             let settings: ShadowsocksInbound =
                 serde_json::from_value(settings.clone()).context("Shadowsocks inbound settings")?;
-            let udp = match settings.network.as_str() {
-                // Go's nil NetworkList defaults to TCP only; `tcp,udp` opts in.
-                "" | "tcp" => false,
-                "tcp,udp" => true,
-                "udp" => bail!("udp-only Shadowsocks inbound is not supported; use tcp,udp"),
-                other => bail!("unknown Shadowsocks network {other:?}"),
-            };
-            let user = if let Some(users) = settings.clients.or(settings.users) {
+            let users = settings.clients.or(settings.users);
+            if matches!(
+                settings.method.as_str(),
+                "2022-blake3-aes-128-gcm"
+                    | "2022-blake3-aes-256-gcm"
+                    | "2022-blake3-chacha20-poly1305"
+            ) {
                 ensure!(
-                    users.len() == 1,
-                    "Shadowsocks multi-user admission is not migrated yet"
+                    settings.level <= 255,
+                    "Shadowsocks JSON user level exceeds byte range"
                 );
-                users.into_iter().next().unwrap()
-            } else {
-                ShadowsocksUser {
+                let (tcp, udp) = shadowsocks_networks(settings.network.as_ref(), true);
+                if let Some(users) = users.filter(|users| !users.is_empty()) {
+                    if users[0].address.is_some() {
+                        use crate::proto::xray::{
+                            common::net::{IpOrDomain, ip_or_domain},
+                            proxy::shadowsocks_2022,
+                        };
+                        let destinations = users
+                            .into_iter()
+                            .map(|user| {
+                                ensure!(
+                                    user.method.is_empty(),
+                                    "Shadowsocks2022 relay accounts must have an empty method"
+                                );
+                                ensure!(
+                                    user.level <= 255,
+                                    "Shadowsocks JSON user level exceeds byte range"
+                                );
+                                let address = user.address.context(
+                                    "all Shadowsocks2022 relay users require an address",
+                                )?;
+                                let address = match address.parse::<std::net::IpAddr>() {
+                                    Ok(std::net::IpAddr::V4(ip)) => {
+                                        ip_or_domain::Address::Ip(ip.octets().to_vec())
+                                    }
+                                    Ok(std::net::IpAddr::V6(ip)) => {
+                                        ip_or_domain::Address::Ip(ip.octets().to_vec())
+                                    }
+                                    Err(_) => ip_or_domain::Address::Domain(address),
+                                };
+                                Ok(shadowsocks_2022::RelayDestination {
+                                    key: user.password,
+                                    address: Some(IpOrDomain {
+                                        address: Some(address),
+                                    }),
+                                    port: u32::from(user.port),
+                                    email: user.email,
+                                    level: 0,
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        return shadowsocks2022_relay_wire(&shadowsocks_2022::RelayServerConfig {
+                            method: settings.method,
+                            key: settings.password,
+                            destinations,
+                            network: shadowsocks_wire_networks(settings.network.as_ref()),
+                        });
+                    }
+                    let users = users
+                        .into_iter()
+                        .map(|user| {
+                            let _ = user.port; // Go ignores later per-user relay fields in multi mode.
+                            ensure!(
+                                user.method.is_empty(),
+                                "Shadowsocks2022 multi-user accounts must have an empty method"
+                            );
+                            ensure!(
+                                user.level <= 255,
+                                "Shadowsocks JSON user level exceeds byte range"
+                            );
+                            Ok(crate::proto::xray::common::protocol::User {
+                                email: user.email,
+                                level: user.level,
+                                account: Some(
+                                    crate::proto::xray::common::serial::TypedMessage::pack(
+                                        &crate::proto::xray::proxy::shadowsocks_2022::Account {
+                                            key: user.password,
+                                        },
+                                    ),
+                                ),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(Inbound::Shadowsocks2022Multi {
+                        validator: Arc::new(
+                            crate::protocol::shadowsocks2022::MultiUserValidator::new(
+                                settings.method.parse()?,
+                                &settings.password,
+                                users,
+                            )?,
+                        ),
+                        tcp,
+                        udp,
+                    });
+                }
+                let user = ShadowsocksUser {
                     method: settings.method,
                     password: settings.password,
                     email: settings.email,
                     level: settings.level,
-                }
-            };
-            if user.method.starts_with("2022-") {
+                    ..Default::default()
+                };
                 Ok(Inbound::Shadowsocks2022 {
                     account: user.compile_2022()?,
+                    tcp,
                     udp,
                 })
             } else {
+                let (tcp, udp) = shadowsocks_networks(settings.network.as_ref(), false);
+                use crate::proto::xray::{
+                    common::{protocol::User, serial::TypedMessage},
+                    proxy::shadowsocks,
+                };
+                let users = users.unwrap_or_else(|| {
+                    vec![ShadowsocksUser {
+                        method: settings.method,
+                        password: settings.password,
+                        email: settings.email,
+                        level: settings.level,
+                        ..Default::default()
+                    }]
+                });
+                let users = users
+                    .into_iter()
+                    .map(|user| {
+                        let native = user.compile()?;
+                        let cipher_type = match native.kind {
+                            crate::protocol::shadowsocks::CipherKind::Aes128Gcm => 5,
+                            crate::protocol::shadowsocks::CipherKind::Aes256Gcm => 6,
+                            crate::protocol::shadowsocks::CipherKind::ChaCha20Poly1305 => 7,
+                            crate::protocol::shadowsocks::CipherKind::XChaCha20Poly1305 => 8,
+                        };
+                        Ok(User {
+                            email: user.email,
+                            level: user.level,
+                            account: Some(TypedMessage::pack(&shadowsocks::Account {
+                                cipher_type,
+                                password: user.password,
+                                iv_check: false,
+                            })),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 Ok(Inbound::Shadowsocks {
-                    account: user.compile()?,
+                    validator: Arc::new(crate::protocol::shadowsocks_session::UserValidator::new(
+                        users,
+                    )?),
+                    tcp,
                     udp,
                 })
             }
@@ -293,31 +484,33 @@ pub(super) fn inbound(protocol: &str, settings: &Value) -> Result<Inbound> {
                 "VLESS inbound settings have no \"flow\" field; set flow per client"
             );
             ensure!(
-                settings.fallbacks.is_empty(),
-                "VLESS fallbacks are not migrated yet"
+                wire || decryption.is_none() || settings.fallbacks.is_none(),
+                "VLESS fallbacks require decryption none"
             );
+            let fallbacks = crate::runtime::fallback::FallbackPlan::compile(
+                settings.fallbacks.as_deref().unwrap_or_default(),
+                wire,
+            )?;
             let users = settings.clients.unwrap_or(settings.users);
             let accounts = users
                 .iter()
                 .map(|user| user.compile(false))
                 .collect::<Result<Vec<_>>>()?;
-            let mut ids = std::collections::HashSet::new();
-            ensure!(
-                accounts.iter().all(|account| ids.insert(account.id)),
-                "duplicate VLESS user ID"
-            );
+            // Go allows another email to replace an existing credential.
+            // The live validator keeps its credential and email indexes separate.
             Ok(Inbound::Vless {
                 accounts,
                 decryption,
+                fallbacks,
             })
         }
         "trojan" => {
             let settings: TrojanInbound =
                 serde_json::from_value(settings.clone()).context("Trojan inbound settings")?;
-            ensure!(
-                settings.fallbacks.is_empty(),
-                "Trojan fallbacks are not migrated yet"
-            );
+            let fallbacks = crate::runtime::fallback::FallbackPlan::compile(
+                settings.fallbacks.as_deref().unwrap_or_default(),
+                wire,
+            )?;
             let users = settings.clients.unwrap_or(settings.users);
             // Go's Trojan inbound has no network gate: command 3 (UDP over
             // the Trojan connection) is always part of the protocol.
@@ -327,10 +520,49 @@ pub(super) fn inbound(protocol: &str, settings: &Value) -> Result<Inbound> {
                     .map(TrojanUser::compile)
                     .collect::<Result<_>>()?,
                 udp: true,
+                fallbacks,
             })
         }
         _ => unreachable!("caller selects supported proxy type"),
     }
+}
+
+pub(super) fn shadowsocks_inbound_wire(
+    settings: &Value,
+    users: &[crate::proto::xray::common::protocol::User],
+) -> Result<Inbound> {
+    let settings: ShadowsocksInbound =
+        serde_json::from_value(settings.clone()).context("Shadowsocks wire inbound settings")?;
+    let (tcp, udp) = shadowsocks_networks(settings.network.as_ref(), false);
+    Ok(Inbound::Shadowsocks {
+        validator: Arc::new(crate::protocol::shadowsocks_session::UserValidator::new(
+            users.to_vec(),
+        )?),
+        tcp,
+        udp,
+    })
+}
+
+pub(super) fn shadowsocks_outbound_wire(
+    settings: &Value,
+    user: &crate::proto::xray::common::protocol::User,
+) -> Result<Outbound> {
+    let settings: ShadowsocksOutbound =
+        serde_json::from_value(settings.clone()).context("Shadowsocks wire outbound settings")?;
+    let server = if let Some(address) = settings.address {
+        Destination::new(&address, settings.port)?
+    } else {
+        ensure!(
+            settings.servers.len() == 1,
+            "Shadowsocks requires exactly one server"
+        );
+        let server = settings.servers.into_iter().next().unwrap();
+        Destination::new(&server.address, server.port)?
+    };
+    Ok(Outbound::Shadowsocks {
+        server,
+        account: crate::protocol::shadowsocks_session::Account::from_wire(user)?,
+    })
 }
 
 pub(super) fn outbound(protocol: &str, settings: &Value) -> Result<Outbound> {
@@ -359,12 +591,17 @@ pub(super) fn outbound(protocol: &str, settings: &Value) -> Result<Outbound> {
                 password: server.password,
                 email: server.email,
                 level: server.level,
+                ..Default::default()
             };
             let server = Destination::new(&server.address, server.port)?;
             if user.method.starts_with("2022-") {
                 Ok(Outbound::Shadowsocks2022 {
                     server,
-                    account: user.compile_2022()?,
+                    account: crate::protocol::shadowsocks2022::Account::new_client(
+                        user.method.parse()?,
+                        &user.password,
+                        user.email,
+                    )?,
                 })
             } else {
                 Ok(Outbound::Shadowsocks {
@@ -505,6 +742,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn legacy_shadowsocks_accepts_ordered_mixed_users_and_empty_validator() {
+        let empty = json!({"method":"aes-128-gcm","clients":[]});
+        let Inbound::Shadowsocks { validator, .. } = inbound("shadowsocks", &empty).unwrap() else {
+            panic!("legacy expected")
+        };
+        assert_eq!(validator.count(), 0);
+        let settings = json!({"method":"aes-128-gcm","clients":[
+            {"method":"aes-128-gcm","password":"first","email":"Name","level":7},
+            {"method":"aes-256-gcm","password":"second","email":"NAME"},
+            {"method":"xchacha20-ietf-poly1305","password":"third"}
+        ]});
+        let Inbound::Shadowsocks { validator, .. } = inbound("shadowsocks", &settings).unwrap()
+        else {
+            panic!("legacy expected")
+        };
+        assert_eq!(validator.count(), 3);
+        assert_eq!(validator.accounts()[0].level, 7);
+        assert_eq!(
+            validator.accounts()[2].kind,
+            crate::protocol::shadowsocks::CipherKind::XChaCha20Poly1305
+        );
+        assert!(
+            inbound(
+                "shadowsocks",
+                &json!({"clients":[{"method":"aes-128-gcm","password":""}]})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn shadowsocks_2022_selects_native_accounts_and_rejects_unsupported_modes() {
         for (method, key_len) in [
             ("2022-blake3-aes-128-gcm", 16),
@@ -531,12 +799,61 @@ mod tests {
             for (field, value) in [
                 ("password", json!("AA==")),
                 ("password", json!(format!("{password}:{password}"))),
-                ("network", json!("udp")),
             ] {
                 let mut invalid = settings.clone();
                 invalid[field] = value;
                 assert!(inbound("shadowsocks", &invalid).is_err(), "{field}");
             }
+        }
+    }
+
+    #[test]
+    fn shadowsocks_network_lists_follow_builder_and_proxy_fallbacks() {
+        for modern in [false, true] {
+            let method = if modern {
+                "2022-blake3-aes-128-gcm"
+            } else {
+                "aes-128-gcm"
+            };
+            let password = if modern {
+                STANDARD.encode([7; 16])
+            } else {
+                "password".into()
+            };
+            for (network, expected) in [
+                (None, (true, false)),
+                (Some(Value::Null), (true, false)),
+                (Some(json!([])), (true, modern)),
+                (Some(json!("udp")), (false, true)),
+                (Some(json!(["UDP"])), (false, true)),
+                (Some(json!(["udp", "TCP", "udp"])), (true, true)),
+                (Some(json!("udp,tcp")), (true, true)),
+                (Some(json!(["unix", "unknown"])), (false, false)),
+                (Some(json!("")), (false, false)),
+            ] {
+                let mut settings = json!({"method":method,"password":password});
+                if let Some(network) = network {
+                    settings["network"] = network;
+                }
+                let compiled = inbound("shadowsocks", &settings).unwrap();
+                let udp = match compiled {
+                    Inbound::Shadowsocks { udp, .. } | Inbound::Shadowsocks2022 { udp, .. } => udp,
+                    _ => unreachable!(),
+                };
+                assert_eq!((compiled.tcp_enabled(), udp), expected, "{settings}");
+            }
+        }
+        let list: ShadowsocksNetworks =
+            serde_json::from_value(json!(["UDP", "unknown", "TCP", "Unix", "udp"])).unwrap();
+        assert_eq!(shadowsocks_wire_networks(Some(&list)), [3, 0, 2, 4, 3]);
+        for network in [json!(42), json!(["tcp", 42])] {
+            assert!(
+                inbound(
+                    "shadowsocks",
+                    &json!({"method":"aes-128-gcm","password":"password","network":network})
+                )
+                .is_err()
+            );
         }
     }
 
@@ -618,7 +935,7 @@ mod tests {
                 "vless",
                 &json!({"decryption":"none","clients":[{"id":"example"},{"id":"example"}]})
             )
-            .is_err()
+            .is_ok()
         );
     }
 

@@ -5,9 +5,8 @@
 //! — the form the api add-commands print) into reflection JSON: proto field
 //! names in their JSON spellings, bytes as base64, with the
 //! `_TypedMessage_` type annotation when `-type` is set. `convert pb` (JSON
-//! configs merged into a core.Config protobuf) requires the full
-//! config-to-protobuf encoder, which is not integrated; it fails with a
-//! named error rather than emitting a partial file.
+//! configs merged into a core.Config protobuf) uses the native encoder.
+//! Settings outside its coverage fail explicitly instead of losing fields.
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -44,9 +43,11 @@ pub enum ConvertCommand {
         /// The TypedMessage file (JSON: {"type", "value"}).
         input: String,
     },
-    /// Convert JSON configs to a core.Config protobuf (not integrated).
+    /// Merge JSON configs and encode a core.Config protobuf.
     #[command(name = "pb")]
     Protobuf {
+        #[arg(long, hide = true)]
+        merged_config_stdin: bool,
         /// The protobuf output file.
         #[arg(short = 'o', long = "outpbfile")]
         out_pb_file: Option<String>,
@@ -68,6 +69,7 @@ pub fn execute(command: ConvertCommand) -> Result<String> {
             Ok(format!("{}\n", serde_json::to_string_pretty(&json)?))
         }
         ConvertCommand::Protobuf {
+            merged_config_stdin,
             out_pb_file,
             debug,
             configs,
@@ -78,20 +80,46 @@ pub fn execute(command: ConvertCommand) -> Result<String> {
             if out_pb_file.is_none() && !debug {
                 bail!("-outpbfile not specified");
             }
-            if configs.is_empty() {
+            if configs.is_empty() && !merged_config_stdin {
                 bail!("invalid config list length: 0");
             }
             // Load and merge: later files merge over earlier, inbounds and
             // outbounds matched by tag (the loader's merge, Go's
             // core.LoadConfig).
-            let raw = crate::config_loader::load(&crate::config_loader::LoadOptions {
-                configs: configs.iter().map(PathBuf::from).collect(),
-                confdir: None,
-                format: "auto".into(),
-            })
-            .context("failed to load config")?;
-            let merged: xray_core::Config =
-                serde_json::from_value(raw).context("failed to decode the merged configuration")?;
+            let loaded = if merged_config_stdin {
+                crate::config_environment::receive(true)?.0
+            } else {
+                crate::config_loader::load_runtime(&crate::config_loader::LoadOptions {
+                    configs: configs.iter().map(PathBuf::from).collect(),
+                    confdir: None,
+                    format: "auto".into(),
+                })
+                .context("failed to load config")?
+            };
+            let mut child_args: Vec<std::ffi::OsString> = vec![
+                "convert".into(),
+                "pb".into(),
+                "--merged-config-stdin".into(),
+            ];
+            if let Some(path) = &out_pb_file {
+                child_args.extend(["--outpbfile".into(), path.into()]);
+            }
+            if debug {
+                child_args.push("--debug".into());
+            }
+            if let Some(child) = crate::config_environment::reexecute(&loaded, &child_args, true)? {
+                let output = child.output()?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "native environment child failed: {}",
+                    output.status
+                );
+                return String::from_utf8(output.stdout)
+                    .context("native environment child returned invalid UTF-8");
+            }
+            let merged = loaded
+                .into_config()
+                .context("failed to decode the merged configuration")?;
             // The Build-time failures surface here, exactly like Go's
             // serial decode before the proto marshal.
             merged
@@ -209,6 +237,9 @@ mod tests {
                 "listen": "127.0.0.1", "port": 10808, "tag": "socks-in", "protocol": "socks",
                 "settings": {"auth": "password", "accounts": [{"user": "u", "pass": "p"}], "udp": true},
                 "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "metadataOnly": false, "routeOnly": true}
+            }, {
+                "listen": "127.0.0.1", "port": 10809, "tag": "fallback-in", "protocol": "vless",
+                "settings": {"decryption": "none", "clients": [{"id": "mux-user"}], "fallbacks": [{"dest": 80}]}
             }],
             "outbounds": [{
                 "tag": "direct", "protocol": "freedom",
@@ -228,6 +259,7 @@ mod tests {
         let output =
             std::env::temp_dir().join(format!("xray-convert-pb-{}.pb", std::process::id()));
         let result = execute(ConvertCommand::Protobuf {
+            merged_config_stdin: false,
             out_pb_file: Some(output.to_string_lossy().into_owned()),
             debug: false,
             configs: vec![dir.to_string_lossy().into_owned()],
@@ -246,6 +278,12 @@ mod tests {
         let decoded: xray_core::Config = serde_json::from_value(raw).unwrap();
         decoded.validate().expect("the .pb re-validates");
         assert_eq!(decoded.inbounds[0].tag, "socks-in");
+        assert_eq!(decoded.inbounds[1].tag, "fallback-in");
+        assert_eq!(
+            decoded.inbounds[1].settings["fallbacks"][0]["dest"],
+            "localhost:80"
+        );
+        assert_eq!(decoded.inbounds[1].settings["fallbacks"][0]["type"], "tcp");
         assert_eq!(decoded.outbounds[0].tag, "direct");
         let _ = std::fs::remove_file(&dir);
         let _ = std::fs::remove_file(&output);
@@ -255,6 +293,7 @@ mod tests {
     fn convert_pb_flags_match_go_and_rejections_name_themselves() {
         // -outpbfile or -debug is required.
         let error = execute(ConvertCommand::Protobuf {
+            merged_config_stdin: false,
             out_pb_file: None,
             debug: false,
             configs: vec!["nonexistent.json".into()],
@@ -264,6 +303,7 @@ mod tests {
 
         // At least one config input is required.
         let error = execute(ConvertCommand::Protobuf {
+            merged_config_stdin: false,
             out_pb_file: Some("out.pb".into()),
             debug: false,
             configs: Vec::new(),
@@ -271,12 +311,12 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("invalid config list length"));
 
-        // A config the encoder cannot carry fails with the field named —
+        // An unsupported config fails with the feature named —
         // never a lossy .pb file.
         let config = serde_json::json!({
             "inbounds": [{
-                "listen": "127.0.0.1", "port": 10808, "protocol": "vless",
-                "settings": {"decryption": "none", "clients": [{"id": "mux-user"}], "fallbacks": [{"dest": 80}]}
+                "listen": "127.0.0.1", "port": 10808, "protocol": "http",
+                "settings": {"allowTransparent": true}
             }],
             "outbounds": [{"protocol": "freedom"}]
         })
@@ -289,6 +329,7 @@ mod tests {
         let out =
             std::env::temp_dir().join(format!("xray-convert-pb-reject-{}.pb", std::process::id()));
         let error = execute(ConvertCommand::Protobuf {
+            merged_config_stdin: false,
             out_pb_file: Some(out.to_string_lossy().into_owned()),
             debug: false,
             configs: vec![dir.to_string_lossy().into_owned()],
@@ -296,8 +337,12 @@ mod tests {
         .unwrap_err();
         let message = format!("{error:#}");
         assert!(
-            message.contains("fallbacks"),
-            "the rejection must name the field: {message}"
+            message.contains("transparent HTTP"),
+            "the rejection must name the feature: {message}"
+        );
+        assert!(
+            !out.exists(),
+            "a rejected config must not produce a .pb file"
         );
         let _ = std::fs::remove_file(&dir);
         let _ = std::fs::remove_file(&out);

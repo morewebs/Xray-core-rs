@@ -1,0 +1,24 @@
+{
+  "quic_version": "quic-go@v0.61.1-0.20260806010916-184d081eef3e",
+  "sources": {
+    "internal/congestion/cubic_sender.go": "abeddc72ef6ec8e14501d2ac19d25cac60dbe8646e68c146c61acbe9491c7863",
+    "internal/congestion/hybrid_slow_start.go": "c2993f9825f45df573e732b6d14d811d4f6c6fe6dfb6b7bca2e547e463a17026",
+    "internal/congestion/pacer.go": "2cc45bfaae614739d82b6e4abaa6dcbb6f76bee1f442f3b3fb67c8cab3557011",
+    "internal/congestion/bandwidth.go": "831b1c6a6079f5c093988edfa006b3bda9e2ac7112908b2370ca711af13fe5c8",
+    "internal/utils/rtt_stats.go": "ccbfc99c4c11e68ac404e7aa2c8a6ef4dbf5470eb4a429ef8cd414b9737ca5d5",
+    "internal/ackhandler/sent_packet_handler.go": "2a89a59a8b2020627e5630c943af895e8f003c0dfa8dc8319befd22457c2f4b6",
+    "internal/protocol/params.go": "b7c0961f569e7b9c9ee9504d04163cef1e5b0eb4bafd5b8a827810f31f62dacc",
+    "internal/monotime/time.go": "a9957ea88956b8c5139e4a57d7efcdc3a3a7ae703b92774c524bf52eadfdd13d",
+    "LICENSE": "77d0b7b53e8abb84cf4dd3f9945a7fdf27044240d2e8023966a721a9a46fe96e"
+  },
+  "license": "LICENSE-QUIC-GO",
+  "independent_reference_module": "github.com/apernet/quic-go/hysteria-reno-trace",
+  "engine_trace_proof": {
+    "cases": 38,
+    "events": 6900,
+    "fields_compared": 194264,
+    "mismatches": 0,
+    "go_binary_sha256": "b843ef9da3c25db6e0721caf4a637a4e37acecbb1ff79c84d7e27974fa4efe08",
+    "native_binary_sha256": "cc518afc7ba7fcd4711d1f576ac7482ff3c7c1f5634b18d2bd5db80c5c7c584b"
+  }
+}

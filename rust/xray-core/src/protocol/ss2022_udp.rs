@@ -178,7 +178,7 @@ pub fn session_subkey(method: Method, key: &[u8], session_id: u64) -> Zeroizing<
     Zeroizing::new(derived[..method.key_len()].to_vec())
 }
 
-fn ecb_crypt(key: &[u8], block: &mut [u8; 16], encrypt: bool) -> io::Result<()> {
+pub(crate) fn ecb_crypt(key: &[u8], block: &mut [u8; 16], encrypt: bool) -> io::Result<()> {
     if key.len() == 16 {
         let cipher = Aes128::new_from_slice(key).map_err(|_| invalid("invalid AES-128 PSK"))?;
         if encrypt {
@@ -214,7 +214,7 @@ fn aead_seal(kind: CipherKind, key: &[u8], nonce: &[u8; 12], plain: &[u8]) -> io
                 Aes256Gcm::new_from_slice(key).map_err(|_| invalid("invalid AES-256 PSK"))?;
             cipher.encrypt_in_place(nonce.into(), b"", &mut out)
         }
-        CipherKind::ChaCha20Poly1305 => {
+        CipherKind::ChaCha20Poly1305 | CipherKind::XChaCha20Poly1305 => {
             return Err(invalid("XChaCha is not used by multi-user 2022 UDP"));
         }
     };
@@ -246,7 +246,7 @@ fn aead_open(
                 Aes256Gcm::new_from_slice(key).map_err(|_| invalid("invalid AES-256 PSK"))?;
             cipher.decrypt_in_place(nonce.into(), b"", &mut out)
         }
-        CipherKind::ChaCha20Poly1305 => {
+        CipherKind::ChaCha20Poly1305 | CipherKind::XChaCha20Poly1305 => {
             return Err(invalid("XChaCha is not used by multi-user 2022 UDP"));
         }
     };
@@ -943,8 +943,7 @@ fn parse_key_chain(method: Method, password: &str) -> io::Result<Vec<Zeroizing<V
     password
         .split(':')
         .map(|part| {
-            let psk = STANDARD
-                .decode(part)
+            let psk = crate::protocol::shadowsocks2022::decode_psk(part)
                 .map_err(|_| invalid("invalid base64 Shadowsocks 2022 PSK"))?;
             normalize_key(method, &psk)
         })

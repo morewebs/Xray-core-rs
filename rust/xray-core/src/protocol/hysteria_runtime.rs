@@ -6,6 +6,8 @@
 // dials through the endpoint's tested Quinn client helpers and speaks the
 // tested wire codecs for the target.
 #![allow(dead_code)]
+mod users;
+pub use users::HysteriaUserValidator;
 
 use std::{
     collections::HashMap,
@@ -21,7 +23,7 @@ use bytes::Bytes;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::mpsc,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -31,6 +33,7 @@ use crate::protocol::hysteria::{
 };
 use crate::{
     address::Destination,
+    features::stats::TrafficCounters,
     transport::{
         BoxStream,
         hysteria::{
@@ -180,7 +183,6 @@ impl HysteriaInbound {
     /// reads its header, answers with an OK response and dispatches through
     /// the seam; every UDP session is handed over the same way.
     pub async fn serve_connection(&self, mut connection: HysteriaConnection) -> Result<()> {
-        let source = connection.remote_address();
         let mut sessions = tokio::task::JoinSet::new();
         let result = loop {
             tokio::select! {
@@ -189,7 +191,7 @@ impl HysteriaInbound {
                         break Ok(());
                     };
                     match event {
-                        HysteriaEvent::Tcp { user, stream } => {
+                        HysteriaEvent::Tcp { source, user, stream } => {
                             let seam = self.seam.clone();
                             let limit = self.handshake_timeout;
                             sessions.spawn(async move {
@@ -200,7 +202,7 @@ impl HysteriaInbound {
                                 }
                             });
                         }
-                        HysteriaEvent::Udp { user, session } => {
+                        HysteriaEvent::Udp { source, user, session } => {
                             let seam = self.seam.clone();
                             sessions.spawn(async move {
                                 if let Err(error) =
@@ -220,6 +222,7 @@ impl HysteriaInbound {
                 }
             }
         };
+        sessions.abort_all();
         while sessions.join_next().await.is_some() {}
         result
     }
@@ -287,7 +290,8 @@ async fn serve_udp_session(
     // Go replays the first datagram through reader.firstBuf.
     packets.send((destination.clone(), first.payload)).await?;
     let address = destination.to_string();
-    let mut pump = tokio::spawn(async move {
+    let mut pumps = JoinSet::new();
+    pumps.spawn(async move {
         loop {
             tokio::select! {
                 frame = session.recv_raw() => {
@@ -327,9 +331,10 @@ async fn serve_udp_session(
     });
     let result = tokio::select! {
         result = dispatch => result,
-        _ = &mut pump => Ok(()),
+        _ = pumps.join_next() => Ok(()),
     };
-    pump.abort();
+    pumps.abort_all();
+    while pumps.join_next().await.is_some() {}
     result
 }
 
@@ -353,27 +358,61 @@ fn feed(reassembler: &mut UdpReassembler, message: UdpMessage) -> Option<UdpMess
 // The outbound client
 // ---------------------------------------------------------------------------
 
+struct ClientUdpRoute {
+    packets: mpsc::Sender<UdpMessage>,
+    counters: TrafficCounters,
+}
+
+type ClientUdpSessions = Arc<StdMutex<HashMap<u32, ClientUdpRoute>>>;
+
+/// Retain the exact connection's table: reconnecting replaces the table and
+/// restarts IDs, so teardown must never remove an ID from the newer table.
+struct ClientUdpLease {
+    sessions: ClientUdpSessions,
+    id: u32,
+}
+
+impl Drop for ClientUdpLease {
+    fn drop(&mut self) {
+        self.sessions
+            .lock()
+            .expect("hysteria UDP sessions")
+            .remove(&self.id);
+    }
+}
+
 struct ClientUdpState {
     connection: Option<AuthenticatedConnection>,
     next_session: u32,
-    sessions: Arc<StdMutex<HashMap<u32, mpsc::Sender<UdpMessage>>>>,
+    sessions: ClientUdpSessions,
     router: Option<JoinHandle<()>>,
 }
 
 impl ClientUdpState {
     fn install(&mut self, connection: AuthenticatedConnection) {
         self.shutdown();
-        let sessions: Arc<StdMutex<HashMap<u32, mpsc::Sender<UdpMessage>>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
+        let sessions: ClientUdpSessions = Arc::new(StdMutex::new(HashMap::new()));
         let router_sessions = sessions.clone();
         let router_connection = connection.clone();
         let router = tokio::spawn(async move {
             // Go's udpSessionManager.run: route every received datagram to
             // its session and close them all when the loop ends.
-            while let Ok(message) = router_connection.receive_udp_fragment().await {
+            while let Ok(wire) = router_connection.receive_udp_wire().await {
+                if wire.len() < 4 {
+                    continue;
+                }
+                let id = u32::from_be_bytes(wire[..4].try_into().expect("checked session ID"));
                 let sessions = router_sessions.lock().expect("hysteria UDP sessions");
-                if let Some(sender) = sessions.get(&message.session_id) {
-                    let _ = sender.try_send(message);
+                if let Some(route) = sessions.get(&id) {
+                    // A malformed frame is local to its session, not a QUIC
+                    // receive failure that closes every concurrent stream.
+                    let Ok(message) = UdpMessage::decode(&wire) else {
+                        route.counters.add_downlink(wire.len());
+                        continue;
+                    };
+                    if route.packets.try_send(message).is_ok() {
+                        route.counters.add_downlink(wire.len());
+                    }
                 }
             }
             router_sessions
@@ -423,7 +462,11 @@ impl HysteriaOutbound {
         &self,
         state: &mut ClientUdpState,
     ) -> Result<AuthenticatedConnection> {
-        if state.connection.is_none() {
+        if state
+            .connection
+            .as_ref()
+            .is_none_or(AuthenticatedConnection::is_closed)
+        {
             let connection = self.dialer.connect().await?;
             state.install(connection);
         }
@@ -485,6 +528,16 @@ impl HysteriaOutbound {
         self.open_tcp(target).await
     }
 
+    pub(crate) async fn prepare_udp(&self) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let connection = self.ensure_connection(&mut state).await?;
+        ensure!(
+            connection.peer_capabilities().udp_enabled,
+            "Hysteria peer disabled UDP"
+        );
+        Ok(())
+    }
+
     /// Go Process, UDP branch: allocate one session id on the shared
     /// authenticated connection and relay `target`'s datagrams both ways.
     pub async fn process_udp(
@@ -493,11 +546,26 @@ impl HysteriaOutbound {
         outbound: mpsc::Receiver<Vec<u8>>,
         inbound: mpsc::Sender<Vec<u8>>,
     ) -> Result<()> {
+        self.process_udp_counted(target, outbound, inbound, TrafficCounters::default())
+            .await
+    }
+
+    pub(crate) async fn process_udp_counted(
+        &self,
+        target: &Destination,
+        outbound: mpsc::Receiver<Vec<u8>>,
+        inbound: mpsc::Sender<Vec<u8>>,
+        counters: TrafficCounters,
+    ) -> Result<()> {
         // Allocate the session id and register its channel in the router's
         // table (Go's udpSM.udp), then release the state lock.
-        let (connection, session_id, mut session_rx) = {
+        let (connection, lease, mut session_rx) = {
             let mut state = self.state.lock().await;
             let connection = self.ensure_connection(&mut state).await?;
+            ensure!(
+                connection.peer_capabilities().udp_enabled,
+                "Hysteria peer disabled UDP"
+            );
             let session_id = state.next_session;
             state.next_session = state
                 .next_session
@@ -508,11 +576,23 @@ impl HysteriaOutbound {
                 .sessions
                 .lock()
                 .expect("hysteria UDP sessions")
-                .insert(session_id, session_tx);
-            (connection, session_id, session_rx)
+                .insert(
+                    session_id,
+                    ClientUdpRoute {
+                        packets: session_tx,
+                        counters: counters.clone(),
+                    },
+                );
+            let lease = ClientUdpLease {
+                sessions: Arc::clone(&state.sessions),
+                id: session_id,
+            };
+            (connection, lease, session_rx)
         };
+        let session_id = lease.id;
         let address = target.to_string();
-        let sender = tokio::spawn(async move {
+        let mut pumps = JoinSet::new();
+        pumps.spawn(async move {
             let mut outbound = outbound;
             while let Some(payload) = outbound.recv().await {
                 let message = UdpMessage {
@@ -523,30 +603,31 @@ impl HysteriaOutbound {
                     address: address.clone(),
                     payload,
                 };
-                if connection.send_udp(message).is_err() {
-                    break;
-                }
+                connection.send_udp_counted(message, &counters)?;
             }
+            Ok::<_, anyhow::Error>(())
         });
-        let receiver = tokio::spawn(async move {
+        pumps.spawn(async move {
+            let mut reassembler = UdpReassembler::new(ReassemblyLimits::default())?;
             while let Some(message) = session_rx.recv().await {
+                let Some(message) = feed(&mut reassembler, message) else {
+                    continue;
+                };
                 if inbound.send(message.payload).await.is_err() {
                     break;
                 }
             }
+            Ok::<_, anyhow::Error>(())
         });
-        tokio::select! {
-            _ = sender => {}
-            _ = receiver => {}
+        let result = match pumps.join_next().await {
+            Some(Ok(result)) => result,
+            Some(Err(error)) => Err(error).context("hysteria UDP pump failed"),
+            None => Ok(()),
         };
-        self.state
-            .lock()
-            .await
-            .sessions
-            .lock()
-            .expect("hysteria UDP sessions")
-            .remove(&session_id);
-        Ok(())
+        pumps.abort_all();
+        while pumps.join_next().await.is_some() {}
+        drop(lease);
+        result
     }
 }
 
@@ -592,6 +673,7 @@ pub async fn serve_until(
     mut listener: crate::transport::hysteria_endpoint::HysteriaEndpointListener,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let mut connections = JoinSet::new();
     loop {
         let connection = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
@@ -601,11 +683,12 @@ pub async fn serve_until(
             },
         };
         let inbound = inbound.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             if let Err(error) = inbound.serve_connection(connection).await {
                 tracing::debug!(%error, "hysteria inbound connection ended");
             }
         });
+        while connections.try_join_next().is_some() {}
     }
 }
 

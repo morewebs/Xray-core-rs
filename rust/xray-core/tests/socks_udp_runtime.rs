@@ -132,9 +132,9 @@ async fn every_packet_obeys_udp_routing_and_final_admission_without_proxy_fallba
         let server = Server::start(config(
             json!([
                 {"tag":"direct","protocol":"freedom","settings":{"finalRules":[{"action":"block","network":"udp","ip":["127.0.0.1"],"port":blocked_target.port()}]}},
-                {"tag":"tcp-only","protocol":"socks","settings":{"address":"127.0.0.1","port":proxy_address.port()}}
+                {"tag":"udp-unsupported","protocol":"http","settings":{"servers":[{"address":"127.0.0.1","port":proxy_address.port()}]}}
             ]),
-            json!({"rules":[{"network":"udp","port":unsupported_target.port(),"outboundTag":"tcp-only"}]}),
+            json!({"rules":[{"network":"udp","port":unsupported_target.port(),"outboundTag":"udp-unsupported"}]}),
             false, 5,
         )).await.unwrap();
         let (control, relay, socket) = associate(&server, false).await;

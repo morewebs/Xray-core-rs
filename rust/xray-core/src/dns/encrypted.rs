@@ -1,10 +1,11 @@
-//! Native HTTP/2 DNS-over-HTTPS and DNS-over-TLS exchanges.
+//! Native TLS and cleartext HTTP/2 DNS, plus DNS-over-TLS exchanges.
 //!
 //! This transport layer returns validated DNS messages; the parent resolver
 //! still owns caching, address selection and server fallback. Source DoH uses
 //! HTTP/2 with ID zero. DoT is a standards-based extension: the inspected Go
 //! `app/dns/nameserver.go` has no DoT branch. No query bypasses certificate/name
-//! verification, silently invokes the OS resolver, or falls back to cleartext.
+//! verification or silently falls back to cleartext. Go h2c schemes explicitly
+//! select prior-knowledge HTTP/2 over a raw TCP connection.
 
 use std::{
     future::Future,
@@ -18,13 +19,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(test)]
 use bytes::Bytes;
-use http::{Method, Request, StatusCode, Uri, header};
-use rand::{Rng, distributions::Alphanumeric};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-};
+use http::Uri;
+#[cfg(test)]
+use http::{Method, header};
+use rand::Rng;
+use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 use tokio_util::sync::CancellationToken;
 
@@ -36,7 +37,7 @@ use super::{
 use crate::transport::{BoxStream, tls::TlsSettings};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_HEADER_BYTES: u32 = 16 * 1024;
+#[cfg(test)]
 const DNS_MEDIA_TYPE: &str = "application/dns-message";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,7 @@ pub enum DialMode {
 #[derive(Debug, Clone)]
 pub struct EncryptedEndpoint {
     protocol: EncryptedProtocol,
+    h2c: bool,
     mode: DialMode,
     host: String,
     port: u16,
@@ -63,7 +65,9 @@ pub struct EncryptedEndpoint {
 
 impl EncryptedEndpoint {
     /// `https` / `https+local` mirror the Go routed/local distinction. `tls`
-    /// and `tls+local` explicitly select the new DoT transport. Empty HTTPS
+    /// and `tls+local` explicitly select the new DoT transport. `h2c` and
+    /// `h2c+local` preserve the HTTPS URI/default port while skipping TLS,
+    /// matching Go NewDoHNameServer. Empty HTTPS
     /// paths become `/`, as in Go net/http; `/dns-query` is never invented.
     pub fn parse(value: &str) -> Result<Self> {
         ensure!(
@@ -79,10 +83,12 @@ impl EncryptedEndpoint {
         {
             "https" => (EncryptedProtocol::Https, DialMode::Routed, 443),
             "https+local" => (EncryptedProtocol::Https, DialMode::Local, 443),
+            "h2c" => (EncryptedProtocol::Https, DialMode::Routed, 443),
+            "h2c+local" => (EncryptedProtocol::Https, DialMode::Local, 443),
             "tls" => (EncryptedProtocol::Tls, DialMode::Routed, 853),
             "tls+local" => (EncryptedProtocol::Tls, DialMode::Local, 853),
             _ => bail!(
-                "unsupported encrypted DNS scheme; expected https, https+local, tls or tls+local"
+                "unsupported DNS scheme; expected https, https+local, h2c, h2c+local, tls or tls+local"
             ),
         };
         let authority = uri
@@ -154,11 +160,18 @@ impl EncryptedEndpoint {
         ServerName::try_from(host.clone()).context("invalid encrypted DNS verification name")?;
         Ok(Self {
             protocol,
+            h2c: uri.scheme_str().is_some_and(|scheme| {
+                scheme.eq_ignore_ascii_case("h2c") || scheme.eq_ignore_ascii_case("h2c+local")
+            }),
             mode,
             host,
             port,
             request_uri,
         })
+    }
+
+    pub fn is_h2c(&self) -> bool {
+        self.h2c
     }
 
     pub fn protocol(&self) -> EncryptedProtocol {
@@ -213,16 +226,16 @@ impl EncryptedConfig {
     }
 }
 
-/// A clonable transport client. Each exchange owns one connection and its
-/// protocol driver; dropping/cancelling the exchange drops both. Connection
-/// pooling, cross-query HTTP/2 multiplexing and resolver cache wiring are not
-/// implemented here.
+/// A clonable per-nameserver transport. HTTP/2 carriers are shared across
+/// uncached queries; cancellation drops the individual stream, while runtime
+/// shutdown, last client drop, or source idle timeout closes the carrier.
 #[derive(Clone)]
 pub struct EncryptedClient {
     config: EncryptedConfig,
-    connector: TlsConnector,
+    connector: Option<TlsConnector>,
     server_name: ServerName<'static>,
     next_id: Arc<AtomicU16>,
+    http2: Arc<super::http2::Pool>,
 }
 
 impl EncryptedClient {
@@ -241,13 +254,22 @@ impl EncryptedClient {
         );
         config.tls.alpn = vec![protocol_name.to_owned()];
         let server_name = config.tls.server_name(&config.endpoint.host)?;
-        let connector = TlsConnector::from(config.tls.build_client_config()?);
+        let connector = if config.endpoint.h2c {
+            None
+        } else {
+            Some(TlsConnector::from(config.tls.build_client_config()?))
+        };
         Ok(Self {
             config,
             connector,
             server_name,
             next_id: Arc::new(AtomicU16::new(0)),
+            http2: Arc::new(super::http2::Pool::default()),
         })
+    }
+
+    pub(crate) fn attach_runtime_cancellation(&self, stop: CancellationToken) {
+        self.http2.attach_runtime(stop);
     }
 
     pub fn endpoint(&self) -> &EncryptedEndpoint {
@@ -274,6 +296,39 @@ impl EncryptedClient {
         }
     }
 
+    /// Redirect dialing follows the new authority while Go's TLS verification
+    /// name and h2c/local choice remain captured from the original URL.
+    fn dial_target_for_uri(&self, uri: &Uri) -> Result<DialTarget> {
+        let host = uri.host().context("redirect DNS URL requires a host")?;
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host)
+            .to_owned();
+        let port = uri.port_u16().unwrap_or(443);
+        ensure!(port != 0, "redirect DNS endpoint port must be nonzero");
+        let mut bootstrap = if host.eq_ignore_ascii_case(&self.config.endpoint.host) {
+            self.config
+                .bootstrap
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, port))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if bootstrap.is_empty()
+            && let Ok(ip) = host.parse::<IpAddr>()
+        {
+            bootstrap.push(SocketAddr::new(ip, port));
+        }
+        Ok(DialTarget {
+            host,
+            port,
+            mode: self.config.endpoint.mode,
+            bootstrap,
+        })
+    }
+
     /// Query a `+local` endpoint, using explicit bootstrap IPs. Routed endpoints
     /// require query_with_dialer so an HTTPS URL cannot silently bypass routing.
     pub async fn query(&self, question: &Question, cancel: &CancellationToken) -> Result<Message> {
@@ -295,6 +350,20 @@ impl EncryptedClient {
         wire::decode(&self.exchange_with_dialer(&query, cancel, dialer).await?).map_err(Into::into)
     }
 
+    pub async fn query_with_factory<F, Fut>(
+        &self,
+        question: &Question,
+        cancel: &CancellationToken,
+        dialer: F,
+    ) -> Result<Message>
+    where
+        F: FnMut(DialTarget) -> Fut,
+        Fut: Future<Output = Result<BoxStream>>,
+    {
+        let query = self.make_query(question)?;
+        wire::decode(&self.exchange_with_factory(&query, cancel, dialer).await?).map_err(Into::into)
+    }
+
     /// Exchange an existing single-question DNS wire message. HTTPS sends ID
     /// zero, validates a zero-ID reply, then restores the caller's original ID.
     /// DoT preserves the wire ID. Flags, ECS and other query options are retained.
@@ -303,8 +372,15 @@ impl EncryptedClient {
             self.config.endpoint.mode == DialMode::Local,
             "routed encrypted DNS requires exchange_with_dialer"
         );
-        self.exchange_with_dialer(query, cancel, connect_bootstrap)
-            .await
+        self.exchange_with_factory(query, cancel, |target| async move {
+            if target.bootstrap.is_empty() {
+                let stream = TcpStream::connect((target.host.as_str(), target.port)).await?;
+                Ok(Box::new(stream) as BoxStream)
+            } else {
+                connect_bootstrap(target).await
+            }
+        })
+        .await
     }
 
     pub async fn exchange_with_dialer<F, Fut>(
@@ -315,6 +391,28 @@ impl EncryptedClient {
     ) -> Result<Vec<u8>>
     where
         F: FnOnce(DialTarget) -> Fut,
+        Fut: Future<Output = Result<BoxStream>>,
+    {
+        let mut once = Some(dialer);
+        self.exchange_with_factory(query, cancel, |target| {
+            let dialer = once.take();
+            async move {
+                let dialer = dialer.context("encrypted DNS reconnect/redirect requires a repeatable dial factory; use exchange_with_factory")?;
+                dialer(target).await
+            }
+        }).await
+    }
+
+    /// Repeatable runtime dialing permits redirected authorities and eligible
+    /// stale/refused HTTP/2 replay under the same original cancellation budget.
+    pub async fn exchange_with_factory<F, Fut>(
+        &self,
+        query: &[u8],
+        cancel: &CancellationToken,
+        mut dialer: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnMut(DialTarget) -> Fut,
         Fut: Future<Output = Result<BoxStream>>,
     {
         let request = wire::decode(query)?;
@@ -333,33 +431,55 @@ impl EncryptedClient {
         let mut query = query.to_vec();
         query[..2].copy_from_slice(&wire_id.to_be_bytes());
         let operation = async {
-            let stream = dialer(self.dial_target())
-                .await
-                .context("encrypted DNS dial failed")?;
-            let mut stream = self
-                .connector
-                .connect(self.server_name.clone(), stream)
-                .await
-                .context("encrypted DNS TLS handshake failed")?;
-            let negotiated = stream.get_ref().1.alpn_protocol();
             let response = match self.config.endpoint.protocol {
                 EncryptedProtocol::Https => {
-                    ensure!(
-                        negotiated == Some(b"h2".as_slice()),
-                        "DNS-over-HTTPS server did not negotiate h2"
-                    );
-                    exchange_https(
-                        stream,
-                        self.config
-                            .endpoint
-                            .request_uri
-                            .as_ref()
-                            .expect("HTTPS URI validated"),
-                        &query,
-                    )
-                    .await?
+                    self.http2
+                        .exchange_with_factory(
+                            self.config
+                                .endpoint
+                                .request_uri
+                                .as_ref()
+                                .expect("HTTPS URI validated"),
+                            &query,
+                            |uri| {
+                                let target = self.dial_target_for_uri(&uri);
+                                let connection = target.map(&mut dialer);
+                                async move {
+                                    let stream =
+                                        connection?.await.context("encrypted DNS dial failed")?;
+                                    if self.config.endpoint.h2c {
+                                        return Ok(stream);
+                                    }
+                                    let stream = self
+                                        .connector
+                                        .as_ref()
+                                        .expect("TLS endpoint constructs its connector")
+                                        .connect(self.server_name.clone(), stream)
+                                        .await
+                                        .context("encrypted DNS TLS handshake failed")?;
+                                    ensure!(
+                                        stream.get_ref().1.alpn_protocol()
+                                            == Some(b"h2".as_slice()),
+                                        "DNS-over-HTTPS server did not negotiate h2"
+                                    );
+                                    Ok(Box::new(stream) as BoxStream)
+                                }
+                            },
+                        )
+                        .await?
                 }
                 EncryptedProtocol::Tls => {
+                    let stream = dialer(self.dial_target())
+                        .await
+                        .context("encrypted DNS dial failed")?;
+                    let mut stream = self
+                        .connector
+                        .as_ref()
+                        .expect("TLS endpoint constructs its connector")
+                        .connect(self.server_name.clone(), stream)
+                        .await
+                        .context("encrypted DNS TLS handshake failed")?;
+                    let negotiated = stream.get_ref().1.alpn_protocol();
                     ensure!(
                         negotiated.is_none() || negotiated == Some(b"dot".as_slice()),
                         "DNS-over-TLS server negotiated an unexpected protocol"
@@ -401,9 +521,15 @@ impl EncryptedClient {
         } else {
             self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
         };
+        self.generated_query(id, question)
+    }
+
+    /// Resolver-generated questions share the endpoint's source wire policy.
+    /// Existing messages passed to exchange retain their caller-owned options.
+    pub(crate) fn generated_query(&self, id: u16, question: &Question) -> Result<Vec<u8>> {
         let mut bytes = wire::encode_query(id, question, self.config.client_ip)?;
         if self.config.endpoint.protocol == EncryptedProtocol::Https {
-            let padding = rand::thread_rng().gen_range(100..=300);
+            let padding = rand::thread_rng().gen_range(100..300);
             add_query_padding(&mut bytes, self.config.client_ip, padding)?;
         }
         Ok(bytes)
@@ -480,129 +606,6 @@ fn add_query_padding(bytes: &mut Vec<u8>, client_ip: Option<IpAddr>, padding: u1
     Ok(())
 }
 
-async fn exchange_https<S>(stream: S, uri: &Uri, query: &[u8]) -> Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (sender, connection) = h2::client::Builder::new()
-        .enable_push(false)
-        .max_header_list_size(MAX_HEADER_BYTES)
-        .max_send_buffer_size(MAX_MESSAGE_SIZE)
-        .handshake::<_, Bytes>(stream)
-        .await
-        .context("DNS-over-HTTPS HTTP/2 handshake failed")?;
-    let operation = async {
-        // Match common/utils.H2Base62Pad's compensation for HPACK Huffman
-        // encoding: the source samples a desired encoded length of 100..1000.
-        let padding_length =
-            (rand::thread_rng().gen_range(100..=1000) as f64 * 1.2493702770780857) as usize;
-        let padding: String = rand::thread_rng()
-            .sample_iter(Alphanumeric)
-            .take(padding_length)
-            .map(char::from)
-            .collect();
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(uri.clone())
-            .header(header::ACCEPT, DNS_MEDIA_TYPE)
-            .header(header::CONTENT_TYPE, DNS_MEDIA_TYPE)
-            .header(header::CONTENT_LENGTH, query.len())
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header("x-padding", padding)
-            .body(())?;
-        let mut sender = sender
-            .ready()
-            .await
-            .context("DNS-over-HTTPS stream unavailable")?;
-        let (response, mut send) = sender.send_request(request, false)?;
-        send.send_data(Bytes::copy_from_slice(query), true)?;
-        let response = response
-            .await
-            .context("DNS-over-HTTPS response headers failed")?;
-        ensure!(
-            response.status() == StatusCode::OK,
-            "DNS-over-HTTPS returned HTTP {}",
-            response.status()
-        );
-        let headers = response.headers();
-        let content_types: Vec<_> = headers.get_all(header::CONTENT_TYPE).iter().collect();
-        ensure!(
-            content_types.len() == 1,
-            "DNS-over-HTTPS response requires one Content-Type"
-        );
-        let media_type = content_types[0]
-            .to_str()?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        ensure!(
-            media_type.eq_ignore_ascii_case(DNS_MEDIA_TYPE),
-            "DNS-over-HTTPS returned an unexpected media type"
-        );
-        for encoding in headers.get_all(header::CONTENT_ENCODING) {
-            ensure!(
-                encoding.to_str()?.eq_ignore_ascii_case("identity"),
-                "compressed DNS-over-HTTPS responses are unsupported"
-            );
-        }
-        let content_lengths: Vec<_> = headers.get_all(header::CONTENT_LENGTH).iter().collect();
-        ensure!(
-            content_lengths.len() <= 1,
-            "duplicate DNS-over-HTTPS Content-Length"
-        );
-        let expected_length = content_lengths
-            .first()
-            .map(|value| {
-                value
-                    .to_str()?
-                    .parse::<usize>()
-                    .context("invalid DNS-over-HTTPS Content-Length")
-            })
-            .transpose()?;
-        if let Some(length) = expected_length {
-            ensure!(
-                (12..=MAX_MESSAGE_SIZE).contains(&length),
-                "DNS-over-HTTPS body length outside DNS wire bounds"
-            );
-        }
-        let mut body = response.into_body();
-        let mut output = Vec::with_capacity(expected_length.unwrap_or(512));
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.context("DNS-over-HTTPS response body failed")?;
-            ensure!(
-                chunk.len() <= MAX_MESSAGE_SIZE.saturating_sub(output.len()),
-                "DNS-over-HTTPS body exceeds DNS wire limit"
-            );
-            output.extend_from_slice(&chunk);
-            body.flow_control().release_capacity(chunk.len())?;
-        }
-        let _trailers = body.trailers().await?;
-        ensure!(
-            output.len() >= 12,
-            "DNS-over-HTTPS body shorter than DNS header"
-        );
-        if let Some(length) = expected_length {
-            ensure!(
-                output.len() == length,
-                "DNS-over-HTTPS Content-Length mismatch"
-            );
-        }
-        Ok(output)
-    };
-    tokio::pin!(operation, connection);
-    // Both futures are owned here. A cancellation/timeout drops the connection
-    // driver immediately instead of leaving a detached query running.
-    tokio::select! {
-        biased;
-        result = &mut operation => result,
-        result = &mut connection => {
-            result.context("DNS-over-HTTPS HTTP/2 connection failed")?;
-            operation.await
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,7 +619,7 @@ mod tests {
     };
     use tokio_rustls::TlsAcceptor;
 
-    fn tls_pair(alpn: &str) -> (TlsSettings, TlsSettings) {
+    pub(super) fn tls_pair(alpn: &str) -> (TlsSettings, TlsSettings) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["resolver.example".into()]).unwrap();
         let certificate: Vec<_> = cert.pem().lines().map(str::to_owned).collect();
@@ -645,11 +648,11 @@ mod tests {
         (server, client)
     }
 
-    fn question() -> Question {
+    pub(super) fn question() -> Question {
         Question::new("Example.COM", wire::RecordType::A).unwrap()
     }
 
-    fn dns_reply(query: &[u8]) -> Vec<u8> {
+    pub(super) fn dns_reply(query: &[u8]) -> Vec<u8> {
         let request = wire::decode(query).unwrap();
         wire::encode_response(
             request.header.id,
@@ -815,7 +818,6 @@ mod tests {
         assert_eq!(endpoint.port(), 853);
         for bad in [
             "http://example.com",
-            "h2c://example.com",
             "https://user@example.com/path",
             "https://example.com:0",
             "https://example.com:65536",
@@ -829,6 +831,93 @@ mod tests {
         ] {
             assert!(EncryptedEndpoint::parse(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn h2c_urls_select_cleartext_preserve_https_uri_and_default_443() {
+        for (url, mode) in [
+            ("h2c://resolver.example", DialMode::Routed),
+            ("h2c+local://resolver.example", DialMode::Local),
+            ("H2C://resolver.example", DialMode::Routed),
+        ] {
+            let endpoint = EncryptedEndpoint::parse(url).unwrap();
+            assert!(endpoint.is_h2c());
+            assert_eq!(endpoint.protocol(), EncryptedProtocol::Https);
+            assert_eq!(endpoint.mode(), mode);
+            assert_eq!(endpoint.port(), 443);
+            assert_eq!(
+                endpoint.request_uri().unwrap().to_string(),
+                "https://resolver.example/"
+            );
+        }
+        let endpoint = EncryptedEndpoint::parse("h2c+local://[::1]:5050/a%2Fb?key=1").unwrap();
+        assert_eq!(endpoint.port(), 5050);
+        assert_eq!(
+            endpoint.request_uri().unwrap().to_string(),
+            "https://[::1]:5050/a%2Fb?key=1"
+        );
+        assert!(
+            !EncryptedEndpoint::parse("https://resolver.example")
+                .unwrap()
+                .is_h2c()
+        );
+    }
+
+    #[tokio::test]
+    async fn actual_h2c_is_cleartext_h2_with_zero_id_and_original_authority() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(stream).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.uri().scheme_str(), Some("https"));
+            assert_eq!(request.uri().host(), Some("resolver.example"));
+            assert_eq!(
+                request.uri().path_and_query().unwrap().as_str(),
+                "/custom%2Fquery?token=1"
+            );
+            let handler = tokio::spawn(async move {
+                let mut body = request.into_body();
+                let mut query = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    query.extend_from_slice(&chunk);
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                }
+                assert_eq!(&query[..2], &[0, 0]);
+                let mut send = respond
+                    .send_response(
+                        http::Response::builder()
+                            .header(header::CONTENT_TYPE, DNS_MEDIA_TYPE)
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                send.send_data(Bytes::from(dns_reply(&query)), true)
+                    .unwrap();
+            });
+            while connection.accept().await.is_some() {}
+            handler.await.unwrap();
+        });
+        let endpoint = EncryptedEndpoint::parse(&format!(
+            "h2c+local://resolver.example:{}/custom%2Fquery?token=1",
+            address.port()
+        ))
+        .unwrap();
+        let mut config = EncryptedConfig::new(endpoint);
+        config.bootstrap = vec![address.ip()];
+        let client = EncryptedClient::new(config).unwrap();
+        assert!(client.connector.is_none());
+        let query = wire::encode_query(0x7abc, &question(), None).unwrap();
+        let reply = client
+            .exchange(&query, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(wire::decode(&reply).unwrap().header.id, 0x7abc);
+        drop(client);
+        finish(server).await;
     }
 
     #[test]
@@ -861,7 +950,7 @@ mod tests {
             }
             assert_eq!(&data[cursor..cursor + 2], &12u16.to_be_bytes());
             let padding = u16::from_be_bytes([data[cursor + 2], data[cursor + 3]]) as usize;
-            assert!((100..=300).contains(&padding));
+            assert!((100..300).contains(&padding));
             assert_eq!(data.len(), cursor + 4 + padding);
             assert!(data[cursor + 4..].iter().all(|byte| *byte == 0));
         }
@@ -895,6 +984,7 @@ mod tests {
         assert!(padding.bytes().all(|byte| byte.is_ascii_alphanumeric()));
         assert_eq!(&observed.query[..2], &[0, 0]);
         assert_eq!(&observed.query[2..], &query[2..]);
+        drop(client);
         finish(server).await;
     }
 
@@ -902,8 +992,6 @@ mod tests {
     async fn http_and_dns_failures_never_become_successful_answers() {
         for behavior in [
             Behavior::Status,
-            Behavior::MissingType,
-            Behavior::WrongType,
             Behavior::Oversize,
             Behavior::AdvertisedOversize,
             Behavior::WrongId,
@@ -917,8 +1005,165 @@ mod tests {
             let client = EncryptedClient::new(config).unwrap();
             let result = client.query(&question(), &CancellationToken::new()).await;
             assert!(result.is_err(), "accepted {behavior:?}");
+            drop(client);
             finish(server).await;
         }
+    }
+
+    #[tokio::test]
+    async fn valid_dns_body_ignores_content_type_metadata_like_go() {
+        for behavior in [Behavior::MissingType, Behavior::WrongType] {
+            let (config, server, _) = https_fixture(behavior).await;
+            let client = EncryptedClient::new(config).unwrap();
+            let answer = client
+                .query(&question(), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(answer.answers.len(), 1);
+            drop(client);
+            finish(server).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_query_keeps_shared_h2_and_runtime_stop_closes_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (observed, first) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(stream).await.unwrap();
+            let mut workers = JoinSet::new();
+            let mut observed = Some(observed);
+            let mut count = 0;
+            while let Some(request) = connection.accept().await {
+                let (request, mut respond) = request.unwrap();
+                count += 1;
+                let observed = observed.take();
+                workers.spawn(async move {
+                    let mut body = request.into_body();
+                    let mut query = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let chunk = chunk.unwrap();
+                        query.extend_from_slice(&chunk);
+                        body.flow_control().release_capacity(chunk.len()).unwrap();
+                    }
+                    if let Some(observed) = observed {
+                        let _ = observed.send(());
+                        let _keep_response = respond;
+                        std::future::pending::<()>().await;
+                    } else {
+                        let mut send = respond
+                            .send_response(
+                                http::Response::builder()
+                                    .header(header::CONTENT_TYPE, DNS_MEDIA_TYPE)
+                                    .body(())
+                                    .unwrap(),
+                                false,
+                            )
+                            .unwrap();
+                        send.send_data(Bytes::from(dns_reply(&query)), true)
+                            .unwrap();
+                    }
+                });
+            }
+            workers.abort_all();
+            while workers.join_next().await.is_some() {}
+            assert_eq!(
+                count, 2,
+                "one cancelled and one successful query shared a carrier"
+            );
+        });
+        let mut config = EncryptedConfig::new(
+            EncryptedEndpoint::parse(&format!(
+                "h2c+local://127.0.0.1:{}/dns-query",
+                address.port()
+            ))
+            .unwrap(),
+        );
+        config.timeout = Duration::from_secs(2);
+        let client = EncryptedClient::new(config).unwrap();
+        let runtime = CancellationToken::new();
+        client.attach_runtime_cancellation(runtime.clone());
+        let cancelled = CancellationToken::new();
+        let running_client = client.clone();
+        let running_cancel = cancelled.clone();
+        let task =
+            tokio::spawn(async move { running_client.query(&question(), &running_cancel).await });
+        tokio::time::timeout(Duration::from_secs(1), first)
+            .await
+            .unwrap()
+            .unwrap();
+        cancelled.cancel();
+        assert!(
+            task.await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        let answer = client
+            .query(
+                &Question::new("second.example", wire::RecordType::A).unwrap(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.answers.len(), 1);
+        assert!(!server.is_finished());
+        runtime.cancel();
+        finish(server).await;
+        drop(client);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unused_h2_carrier_expires_after_source_300_second_idle_budget() {
+        let (stream, server_stream) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_stream).await.unwrap();
+            let mut workers = JoinSet::new();
+            while let Some(request) = connection.accept().await {
+                let (request, mut respond) = request.unwrap();
+                workers.spawn(async move {
+                    let mut body = request.into_body();
+                    let mut query = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let chunk = chunk.unwrap();
+                        query.extend_from_slice(&chunk);
+                        body.flow_control().release_capacity(chunk.len()).unwrap();
+                    }
+                    let mut send = respond
+                        .send_response(
+                            http::Response::builder()
+                                .header(header::CONTENT_TYPE, DNS_MEDIA_TYPE)
+                                .body(())
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    send.send_data(Bytes::from(dns_reply(&query)), true)
+                        .unwrap();
+                });
+            }
+            workers.abort_all();
+            while workers.join_next().await.is_some() {}
+        });
+        let client = EncryptedClient::new(EncryptedConfig::new(
+            EncryptedEndpoint::parse("h2c://resolver.example/dns-query").unwrap(),
+        ))
+        .unwrap();
+        client
+            .query_with_dialer(&question(), &CancellationToken::new(), |_| async {
+                Ok(Box::new(stream) as BoxStream)
+            })
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(299)).await;
+        tokio::task::yield_now().await;
+        assert!(!server.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        finish(server).await;
+        drop(client);
     }
 
     #[tokio::test]
@@ -938,6 +1183,7 @@ mod tests {
                     .await
                     .is_err()
             );
+            drop(client);
             finish(server).await;
         }
     }
@@ -987,12 +1233,13 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(wire::decode(&reply).unwrap().header.id, 0x4567);
+            drop(client);
             finish(server).await;
         }
     }
 
     #[tokio::test]
-    async fn cancellation_drops_h2_connection_and_pending_response() {
+    async fn last_client_drop_closes_h2_after_query_cancellation() {
         let (config, server, observed) = https_fixture(Behavior::Stall).await;
         let client = EncryptedClient::new(config).unwrap();
         let cancel = CancellationToken::new();
@@ -1104,6 +1351,7 @@ mod tests {
             observed.await.unwrap().sni.as_deref(),
             Some("resolver.example")
         );
+        drop(client);
         finish(server).await;
     }
 
@@ -1127,3 +1375,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod redirect_retry_tests;

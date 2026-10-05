@@ -34,26 +34,6 @@ pub fn to_core_config(config: &Config) -> Result<p::core::Config> {
     // Root keys whose apps the decoder refuses ("is not integrated") are
     // refused by name instead of emitting a config the runtime could not
     // read back.
-    if config.dns.is_some() {
-        bail!(
-            "the \"dns\" app has no representation in the protobuf decoder envelope (xray.app.dns.Config is not integrated)"
-        );
-    }
-    if config.reverse.is_some() {
-        bail!(
-            "\"reverse\" has no representation in the protobuf decoder envelope (the reverse app is not integrated)"
-        );
-    }
-    if config.burst_observatory.is_some() {
-        bail!(
-            "\"burstObservatory\" has no representation in the protobuf decoder envelope (the burst observatory app is not integrated)"
-        );
-    }
-    if config.fake_dns.is_some() {
-        bail!(
-            "\"fakeDns\" has no representation in the protobuf decoder envelope (the fakedns app is not integrated)"
-        );
-    }
     if config.metrics.is_some() {
         bail!(
             "\"metrics\" has no representation in the protobuf decoder envelope (the pprof app is not integrated)"
@@ -64,21 +44,12 @@ pub fn to_core_config(config: &Config) -> Result<p::core::Config> {
             "\"version\" has no representation in the protobuf decoder envelope (the version app is not integrated)"
         );
     }
-    if config.geodata.is_some() {
-        bail!(
-            "\"geodata\" has no representation in the protobuf decoder envelope (the geodata scheduler app is not integrated)"
-        );
-    }
     if let Some(env) = &config.env {
         ensure!(
             env.is_empty(),
             "the \"env\" map is consumed by the config loader before encoding; the protobuf carries no environment"
         );
     }
-    ensure!(
-        config.routing.balancers.is_empty(),
-        "routing \"balancers\" have no representation in the protobuf decoder envelope (balancing rules are not integrated)"
-    );
     // Go's Build always emits the logger first (DefaultLogConfig when the
     // JSON has no log object), then dispatcher/proxyman, then the optional
     // apps in infra/conf/xray.go's order.
@@ -94,7 +65,13 @@ pub fn to_core_config(config: &Config) -> Result<p::core::Config> {
     if config.stats.is_some() {
         app.push(TypedMessage::pack(&p::app::stats::Config::default()));
     }
-    if !config.routing.rules.is_empty() || !config.routing.domain_strategy.is_empty() {
+    if let Some(value) = &config.dns {
+        app.push(TypedMessage::pack(&dns_app(value)?));
+    }
+    if !config.routing.rules.is_empty()
+        || !config.routing.domain_strategy.is_empty()
+        || !config.routing.balancers.is_empty()
+    {
         app.push(TypedMessage::pack(&routing_app(&config.routing)?));
     }
     if let Some(policy) = &config.policy {
@@ -102,6 +79,74 @@ pub fn to_core_config(config: &Config) -> Result<p::core::Config> {
     }
     if let Some(observatory) = &config.observatory {
         app.push(TypedMessage::pack(&observatory_app(observatory)?));
+    }
+    if let Some(value) = &config.reverse {
+        let raw = crate::reverse::bridge::ReverseConfig::from_value(value)?;
+        app.push(TypedMessage::pack(&p::app::reverse::Config {
+            bridge_config: raw
+                .bridges
+                .into_iter()
+                .map(|bridge| p::app::reverse::BridgeConfig {
+                    tag: bridge.tag,
+                    domain: bridge.domain,
+                })
+                .collect(),
+            portal_config: raw
+                .portals
+                .into_iter()
+                .map(|portal| p::app::reverse::PortalConfig {
+                    tag: portal.tag,
+                    domain: portal.domain,
+                })
+                .collect(),
+        }));
+    }
+    if let Some(value) = &config.burst_observatory {
+        let raw = crate::features::observatory_burst::BurstObservatoryConfig::from_value(value)?;
+        let ping_config = raw
+            .ping_config
+            .map(|ping| -> Result<_> {
+                let duration = |value: Option<String>| -> Result<i64> {
+                    Ok(value
+                        .map(|text| crate::router::balancer::parse_duration(&text))
+                        .transpose()?
+                        .unwrap_or(0))
+                };
+                Ok(p::core::app::observatory::burst::HealthPingConfig {
+                    destination: ping.destination,
+                    connectivity: ping.connectivity,
+                    interval: duration(ping.interval)?,
+                    timeout: duration(ping.timeout)?,
+                    sampling_count: ping.sampling,
+                    http_method: ping.http_method,
+                })
+            })
+            .transpose()?;
+        app.push(TypedMessage::pack(
+            &p::core::app::observatory::burst::Config {
+                subject_selector: raw.subject_selector,
+                ping_config,
+            },
+        ));
+    }
+    if let Some(value) = &config.fake_dns {
+        app.push(TypedMessage::pack(
+            &p::app::dns::fakedns::FakeDnsPoolMulti {
+                pools: value
+                    .pools
+                    .iter()
+                    .map(|pool| p::app::dns::fakedns::FakeDnsPool {
+                        ip_pool: pool.ip_pool.clone(),
+                        lru_size: pool.pool_size,
+                    })
+                    .collect(),
+            },
+        ));
+    }
+    if let Some(geodata) = &config.geodata {
+        app.push(TypedMessage::pack(&crate::geodata::update::build_config(
+            geodata,
+        )?));
     }
     Ok(p::core::Config {
         app,
@@ -128,22 +173,31 @@ pub fn to_bytes(config: &Config) -> Result<Vec<u8>> {
 // Handler wrappers
 // ---------------------------------------------------------------------------
 
-fn inbound_handler(raw: &InboundConfig) -> Result<p::core::InboundHandlerConfig> {
+pub(crate) fn inbound_handler(raw: &InboundConfig) -> Result<p::core::InboundHandlerConfig> {
     let listen = match &raw.listen {
-        ListenAddress::Ip(ip) => *ip,
-        ListenAddress::Path(path) => bail!(
-            "the unix listen address {path:?} has no protobuf representation (the decoder integrates IP listeners only)"
-        ),
+        ListenAddress::Ip(ip) => ip_or_domain(&ip.to_string(), "inbound listen")?,
+        ListenAddress::Path(path) => {
+            crate::transport::unix_listener::UnixListenAddress::parse(path)?;
+            p::common::net::IpOrDomain {
+                address: Some(p::common::net::ip_or_domain::Address::Domain(path.clone())),
+            }
+        }
     };
-    let port = single_port(&raw.port, &raw.tag)?;
+    let ports = raw.port.ports();
+    let from = *ports.first().context("inbound port range is empty")?;
+    let to = *ports.last().unwrap();
+    ensure!(
+        ports.len() == usize::from(to) - usize::from(from) + 1,
+        "inbound port range is not contiguous"
+    );
     let receiver = p::app::proxyman::ReceiverConfig {
         port_list: Some(p::common::net::PortList {
             range: vec![p::common::net::PortRange {
-                from: u32::from(port),
-                to: u32::from(port),
+                from: u32::from(from),
+                to: u32::from(to),
             }],
         }),
-        listen: Some(ip_or_domain(&listen.to_string(), "inbound listen")?),
+        listen: Some(listen),
         stream_settings: stream_config(&raw.stream_settings)?,
         receive_original_destination: false,
         sniffing_settings: raw.sniffing.as_ref().map(sniffing_config).transpose()?,
@@ -151,19 +205,45 @@ fn inbound_handler(raw: &InboundConfig) -> Result<p::core::InboundHandlerConfig>
     Ok(p::core::InboundHandlerConfig {
         tag: raw.tag.clone(),
         receiver_settings: Some(TypedMessage::pack(&receiver)),
-        proxy_settings: Some(inbound_proxy(&raw.protocol, &raw.settings)?),
+        proxy_settings: Some(if raw.wire_fallbacks && raw.protocol == "vless" {
+            TypedMessage::pack(&vless_inbound_with_origin(&raw.settings, true)?)
+        } else if raw.wire_fallbacks && raw.protocol == "trojan" {
+            TypedMessage::pack(&trojan_inbound_with_origin(&raw.settings, true)?)
+        } else if let Some(value) = &raw.wire_shadowsocks2022_relay {
+            super::proxies::shadowsocks2022_relay_wire(value)?;
+            TypedMessage::pack(value)
+        } else if let Some(value) = &raw.wire_shadowsocks2022_multi {
+            super::proxies::shadowsocks2022_multi_wire(value)?;
+            TypedMessage::pack(value)
+        } else if let Some(level) = raw.wire_shadowsocks2022_level {
+            let mut value: p::proxy::shadowsocks_2022::ServerConfig =
+                shadowsocks_inbound(&raw.settings)?.unpack()?;
+            value.level = level;
+            TypedMessage::pack(&value)
+        } else if let Some(users) = &raw.wire_shadowsocks_users {
+            ensure!(
+                raw.protocol == "shadowsocks",
+                "legacy wire accounts require Shadowsocks inbound"
+            );
+            let settings: ShadowsocksInbound = serde_json::from_value(raw.settings.clone())?;
+            TypedMessage::pack(&p::proxy::shadowsocks::ServerConfig {
+                users: users
+                    .iter()
+                    .map(canonical_shadowsocks_user)
+                    .collect::<Result<_>>()?,
+                network: super::proxies::shadowsocks_wire_networks(settings.network.as_ref()),
+            })
+        } else {
+            inbound_proxy(&raw.protocol, &raw.settings)?
+        }),
     })
 }
 
-fn outbound_handler(raw: &OutboundConfig) -> Result<p::core::OutboundHandlerConfig> {
-    // A disabled mux message is tolerated (and dropped) by the decoder, like
-    // the unused defaults Go carries in configs from its builder; an enabled
-    // mux is refused because the decoder's sender envelope has no place for
-    // it.
+pub(crate) fn outbound_handler(raw: &OutboundConfig) -> Result<p::core::OutboundHandlerConfig> {
     let mux = match &raw.mux {
         None => None,
-        Some(mux) if !mux.enabled => Some(p::app::proxyman::MultiplexingConfig {
-            enabled: false,
+        Some(mux) => Some(p::app::proxyman::MultiplexingConfig {
+            enabled: mux.enabled,
             concurrency: i32::from(mux.concurrency),
             xudp_concurrency: i32::from(mux.xudp_concurrency),
             xudp_proxy_udp443: match mux.xudp_proxy_udp443.as_str() {
@@ -172,9 +252,6 @@ fn outbound_handler(raw: &OutboundConfig) -> Result<p::core::OutboundHandlerConf
                 other => bail!("unknown \"xudpProxyUDP443\": {other}"),
             },
         }),
-        Some(_) => bail!(
-            "outbound \"mux\" has no representation in the protobuf decoder envelope (multiplexing settings are not integrated)"
-        ),
     };
     let sender = p::app::proxyman::SenderConfig {
         stream_settings: stream_config(&raw.stream_settings)?,
@@ -183,25 +260,15 @@ fn outbound_handler(raw: &OutboundConfig) -> Result<p::core::OutboundHandlerConf
     };
     Ok(p::core::OutboundHandlerConfig {
         tag: raw.tag.clone(),
-        sender_settings: Some(TypedMessage::pack(&sender)),
-        proxy_settings: Some(outbound_proxy(&raw.protocol, &raw.settings)?),
+        sender_settings: (!raw.wire_sender_settings_absent).then(|| TypedMessage::pack(&sender)),
+        proxy_settings: Some(outbound_proxy(
+            &raw.protocol,
+            &raw.settings,
+            raw.wire_loopback_sniffing.as_ref(),
+            raw.wire_shadowsocks_user.as_ref(),
+        )?),
         ..Default::default()
     })
-}
-
-fn single_port(spec: &super::PortSpec, tag: &str) -> Result<u16> {
-    let ports = spec.ports();
-    if let [port] = ports {
-        return Ok(*port);
-    }
-    let shown = match (ports.first(), ports.last()) {
-        (Some(first), Some(last)) if first == last => first.to_string(),
-        (Some(first), Some(last)) => format!("{first}-{last}"),
-        _ => "list".to_owned(),
-    };
-    bail!(
-        "inbound {tag:?} port {shown} cannot be represented: the protobuf decoder integrates exactly one port per listener"
-    );
 }
 
 /// An address string: an IP becomes the `ip` oneof arm (IPv4-mapped IPv6
@@ -263,18 +330,43 @@ fn inbound_proxy(protocol: &str, settings: &Value) -> Result<TypedMessage> {
         // shadowsocks_inbound already returns the packed TypedMessage: the
         // legacy and 2022 shapes are different message types.
         "shadowsocks" => shadowsocks_inbound(settings),
-        "hysteria" => bail!(
-            "the hysteria inbound has no representation in the protobuf decoder envelope (xray.proxy.hysteria.Config is not integrated)"
-        ),
-        "tun" => bail!(
-            "the tun inbound has no representation in the protobuf decoder envelope (xray.proxy.tun.Config is not integrated)"
-        ),
-        "wireguard" => bail!(
-            "the wireguard inbound has no representation in the protobuf decoder envelope (xray.proxy.wireguard.Config is not integrated)"
-        ),
-        "dns" => bail!(
-            "the dns inbound has no representation in the protobuf decoder envelope (xray.proxy.dns.Config is not integrated)"
-        ),
+        "hysteria" => {
+            let raw =
+                crate::protocol::hysteria_runtime::HysteriaInboundSettings::from_value(settings)?;
+            raw.validate()?;
+            Ok(TypedMessage::pack(&p::proxy::hysteria::ServerConfig {
+                users: raw
+                    .effective_users()
+                    .iter()
+                    .map(|user| {
+                        user_message(
+                            &user.email,
+                            user.level,
+                            TypedMessage::pack(&p::proxy::hysteria::account::Account {
+                                auth: user.auth.clone(),
+                            }),
+                        )
+                    })
+                    .collect(),
+            }))
+        }
+        "tun" => {
+            let entry = crate::runtime::tun_inbound::compile_inbound(settings)?;
+            Ok(TypedMessage::pack(&p::proxy::tun::Config {
+                name: entry.config.name,
+                mtu: u32::from(entry.config.mtu),
+                gateway: entry
+                    .config
+                    .gateway
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                user_level: entry.user_level,
+                ..Default::default()
+            }))
+        }
+        "wireguard" => Ok(TypedMessage::pack(&wireguard_config(settings, false)?)),
+        "dns" => Ok(TypedMessage::pack(&dns_proxy_config(settings)?)),
         "loopback" => {
             bail!("loopback is an outbound protocol only; Go registers no loopback inbound")
         }
@@ -408,7 +500,7 @@ struct VlessInbound {
     users: Vec<VlessUser>,
     decryption: String,
     flow: String,
-    fallbacks: Vec<Value>,
+    fallbacks: Option<Vec<Value>>,
 }
 
 /// One VLESS user → `protocol.User` with a `vless.Account`. The account's
@@ -449,6 +541,12 @@ fn vless_user(raw: &VlessUser, outbound: bool) -> Result<p::common::protocol::Us
 }
 
 fn vless_inbound(settings: &Value) -> Result<p::proxy::vless::inbound::Config> {
+    vless_inbound_with_origin(settings, false)
+}
+fn vless_inbound_with_origin(
+    settings: &Value,
+    wire: bool,
+) -> Result<p::proxy::vless::inbound::Config> {
     let raw: VlessInbound =
         serde_json::from_value(settings.clone()).context("VLESS inbound settings")?;
     ensure!(
@@ -456,15 +554,27 @@ fn vless_inbound(settings: &Value) -> Result<p::proxy::vless::inbound::Config> {
         "VLESS inbound settings have no \"flow\" field; set flow per client"
     );
     ensure!(
-        raw.fallbacks.is_empty(),
-        "VLESS fallbacks are not migrated yet"
+        wire || raw.decryption == "none" || raw.fallbacks.is_none(),
+        "VLESS fallbacks require decryption none"
     );
+    let fallbacks = fallback_values(raw.fallbacks.as_deref().unwrap_or_default(), wire)?
+        .into_iter()
+        .map(|f| p::proxy::vless::inbound::Fallback {
+            name: f.name,
+            alpn: f.alpn,
+            path: f.path,
+            r#type: f.network,
+            dest: f.dest,
+            xver: f.xver,
+        })
+        .collect();
     let users = raw.clients.unwrap_or(raw.users);
     Ok(p::proxy::vless::inbound::Config {
         users: users
             .iter()
             .map(|user| vless_user(user, false))
             .collect::<Result<_>>()?,
+        fallbacks,
         decryption: if raw.decryption == "none" {
             String::new()
         } else {
@@ -510,7 +620,6 @@ fn vmess_security(security: &str) -> Result<i32> {
 }
 
 fn vmess_user(raw: &VmessUser) -> Result<p::common::protocol::User> {
-    ensure!(raw.level == 0, "VMess policy levels are not migrated yet");
     ensure!(
         raw.alter_id == 0,
         "legacy VMess alterId authentication is not supported"
@@ -567,7 +676,7 @@ struct TrojanUser {
 struct TrojanInbound {
     clients: Option<Vec<TrojanUser>>,
     users: Vec<TrojanUser>,
-    fallbacks: Vec<Value>,
+    fallbacks: Option<Vec<Value>>,
 }
 
 fn trojan_user(raw: &TrojanUser) -> Result<p::common::protocol::User> {
@@ -585,17 +694,45 @@ fn trojan_user(raw: &TrojanUser) -> Result<p::common::protocol::User> {
     ))
 }
 
+fn fallback_values(
+    values: &[Value],
+    wire: bool,
+) -> Result<Vec<crate::runtime::fallback::Fallback>> {
+    if wire {
+        values
+            .iter()
+            .cloned()
+            .map(|value| Ok(serde_json::from_value(value)?))
+            .collect()
+    } else {
+        crate::runtime::fallback::build_json(values)
+    }
+}
+
 fn trojan_inbound(settings: &Value) -> Result<p::proxy::trojan::ServerConfig> {
+    trojan_inbound_with_origin(settings, false)
+}
+fn trojan_inbound_with_origin(
+    settings: &Value,
+    wire: bool,
+) -> Result<p::proxy::trojan::ServerConfig> {
     let raw: TrojanInbound =
         serde_json::from_value(settings.clone()).context("Trojan inbound settings")?;
-    ensure!(
-        raw.fallbacks.is_empty(),
-        "Trojan fallbacks are not migrated yet"
-    );
+    let fallbacks = fallback_values(raw.fallbacks.as_deref().unwrap_or_default(), wire)?
+        .into_iter()
+        .map(|f| p::proxy::trojan::Fallback {
+            name: f.name,
+            alpn: f.alpn,
+            path: f.path,
+            r#type: f.network,
+            dest: f.dest,
+            xver: f.xver,
+        })
+        .collect();
     let users = raw.clients.unwrap_or(raw.users);
     Ok(p::proxy::trojan::ServerConfig {
         users: users.iter().map(trojan_user).collect::<Result<_>>()?,
-        ..Default::default()
+        fallbacks,
     })
 }
 
@@ -606,6 +743,9 @@ struct ShadowsocksUser {
     password: String,
     email: String,
     level: u32,
+    address: Option<String>,
+    #[serde(rename = "port")]
+    _port: u16,
 }
 
 #[derive(Default, Deserialize)]
@@ -615,80 +755,147 @@ struct ShadowsocksInbound {
     password: String,
     email: String,
     level: u32,
-    network: String,
+    network: Option<super::proxies::ShadowsocksNetworks>,
     clients: Option<Vec<ShadowsocksUser>>,
     users: Option<Vec<ShadowsocksUser>>,
 }
 
-/// The legacy AEAD cipher numbers; XCHACHA20_POLY1305 (8) is refused because
-/// the decoder's account mapping does not carry it.
+/// The legacy AEAD cipher numbers.
 fn shadowsocks_cipher(method: &str) -> Result<i32> {
     Ok(match method.to_ascii_lowercase().as_str() {
         "aes-128-gcm" | "aead_aes_128_gcm" => 5,
         "aes-256-gcm" | "aead_aes_256_gcm" => 6,
         "chacha20-poly1305" | "aead_chacha20_poly1305" | "chacha20-ietf-poly1305" => 7,
-        "xchacha20-poly1305" | "aead_xchacha20_poly1305" | "xchacha20-ietf-poly1305" => bail!(
-            "Shadowsocks method {method:?} is not carried by the protobuf decoder envelope (XCHACHA20_POLY1305 accounts are rejected)"
-        ),
+        "xchacha20-poly1305" | "aead_xchacha20_poly1305" | "xchacha20-ietf-poly1305" => 8,
         other => bail!("unknown Shadowsocks cipher {other:?}"),
     })
 }
 
-/// The inbound `network` list: `""`/`"tcp"` bind TCP only, `"tcp,udp"` opts
-/// into UDP, and anything else is refused exactly like `compile_inbound`.
-fn shadowsocks_network(network: &str) -> Result<Vec<i32>> {
-    Ok(match network {
-        "" | "tcp" => vec![2],
-        "tcp,udp" => vec![2, 3],
-        "udp" => bail!("udp-only Shadowsocks inbound is not supported; use tcp,udp"),
-        other => bail!("unknown Shadowsocks network {other:?}"),
-    })
+fn canonical_shadowsocks_user(
+    user: &p::common::protocol::User,
+) -> Result<p::common::protocol::User> {
+    crate::protocol::shadowsocks_session::Account::from_wire(user)?;
+    let mut account: p::proxy::shadowsocks::Account = user
+        .account
+        .as_ref()
+        .context("Shadowsocks wire account is absent")?
+        .unpack()?;
+    account.iv_check = false;
+    let mut canonical = user.clone();
+    canonical.account = Some(TypedMessage::pack(&account));
+    Ok(canonical)
 }
 
 fn shadowsocks_inbound(settings: &Value) -> Result<TypedMessage> {
     let raw: ShadowsocksInbound =
         serde_json::from_value(settings.clone()).context("Shadowsocks inbound settings")?;
-    let network = shadowsocks_network(&raw.network)?;
-    if let Some(users) = raw.clients.or(raw.users) {
-        // Multi-user admission (including every 2022 multi-user shape) has no
-        // proto message in the decoder's envelope.
+    let network = super::proxies::shadowsocks_wire_networks(raw.network.as_ref());
+    let users = raw.clients.or(raw.users);
+    if matches!(
+        raw.method.as_str(),
+        "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305"
+    ) {
         ensure!(
-            users.len() == 1,
-            "Shadowsocks multi-user admission is not migrated yet (the protobuf decoder carries neither the legacy multi-user list nor the 2022 multi-user/relay server configs)"
+            raw.level <= 255,
+            "Shadowsocks JSON user level exceeds byte range"
         );
-        let user = &users[0];
-        ensure!(
-            !user.method.starts_with("2022-"),
-            "Shadowsocks 2022 multi-user inbound settings are not carried by the protobuf decoder envelope (xray.proxy.shadowsocks_2022.MultiUserServerConfig is not integrated)"
-        );
-        ensure!(
-            !user.password.is_empty(),
-            "Shadowsocks password is not specified."
-        );
-        return Ok(TypedMessage::pack(&p::proxy::shadowsocks::ServerConfig {
-            users: vec![user_message(
-                &user.email,
-                user.level,
-                TypedMessage::pack(&p::proxy::shadowsocks::Account {
-                    password: user.password.clone(),
-                    cipher_type: shadowsocks_cipher(&user.method)?,
-                    iv_check: false,
-                }),
-            )],
-            network,
-        }));
-    }
-    if raw.method.starts_with("2022-") {
+        if let Some(users) = users.filter(|users| !users.is_empty()) {
+            if users[0].address.is_some() {
+                let destinations = users
+                    .into_iter()
+                    .map(|user| {
+                        ensure!(
+                            user.method.is_empty(),
+                            "Shadowsocks2022 relay accounts must have an empty method"
+                        );
+                        ensure!(
+                            user.level <= 255,
+                            "Shadowsocks JSON user level exceeds byte range"
+                        );
+                        Ok(p::proxy::shadowsocks_2022::RelayDestination {
+                            key: user.password,
+                            address: Some(ip_or_domain(
+                                &user.address.context(
+                                    "all Shadowsocks2022 relay users require an address",
+                                )?,
+                                "Shadowsocks2022 relay address",
+                            )?),
+                            port: u32::from(user._port),
+                            email: user.email,
+                            level: 0,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok(TypedMessage::pack(
+                    &p::proxy::shadowsocks_2022::RelayServerConfig {
+                        method: raw.method,
+                        key: raw.password,
+                        destinations,
+                        network,
+                    },
+                ));
+            }
+            let users = users
+                .into_iter()
+                .map(|user| {
+                    ensure!(
+                        user.method.is_empty(),
+                        "Shadowsocks2022 multi-user accounts must have an empty method"
+                    );
+                    ensure!(
+                        user.level <= 255,
+                        "Shadowsocks JSON user level exceeds byte range"
+                    );
+                    Ok(user_message(
+                        &user.email,
+                        user.level,
+                        TypedMessage::pack(&p::proxy::shadowsocks_2022::Account {
+                            key: user.password,
+                        }),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(TypedMessage::pack(
+                &p::proxy::shadowsocks_2022::MultiUserServerConfig {
+                    method: raw.method,
+                    key: raw.password,
+                    users,
+                    network,
+                },
+            ));
+        }
         return Ok(TypedMessage::pack(
             &p::proxy::shadowsocks_2022::ServerConfig {
                 method: raw.method,
                 key: raw.password,
                 email: raw.email,
-                level: i32::try_from(raw.level)
-                    .context("Shadowsocks 2022 level exceeds the protobuf int32")?,
+                level: 0, // Go's modern JSON builder leaves this field unset.
                 network,
             },
         ));
+    }
+    if let Some(users) = users {
+        return Ok(TypedMessage::pack(&p::proxy::shadowsocks::ServerConfig {
+            users: users
+                .iter()
+                .map(|user| {
+                    ensure!(
+                        !user.password.is_empty(),
+                        "Shadowsocks password is not specified."
+                    );
+                    Ok(user_message(
+                        &user.email,
+                        user.level,
+                        TypedMessage::pack(&p::proxy::shadowsocks::Account {
+                            password: user.password.clone(),
+                            cipher_type: shadowsocks_cipher(&user.method)?,
+                            iv_check: false,
+                        }),
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            network,
+        }));
     }
     ensure!(
         !raw.password.is_empty(),
@@ -712,7 +919,12 @@ fn shadowsocks_inbound(settings: &Value) -> Result<TypedMessage> {
 // Outbound proxy settings
 // ---------------------------------------------------------------------------
 
-fn outbound_proxy(protocol: &str, settings: &Value) -> Result<TypedMessage> {
+fn outbound_proxy(
+    protocol: &str,
+    settings: &Value,
+    wire_loopback_sniffing: Option<&super::SniffingConfig>,
+    wire_shadowsocks_user: Option<&p::common::protocol::User>,
+) -> Result<TypedMessage> {
     match protocol {
         "freedom" | "direct" => Ok(TypedMessage::pack(&freedom_outbound(settings)?)),
         "blackhole" | "block" => Ok(TypedMessage::pack(&blackhole_outbound(settings)?)),
@@ -723,26 +935,209 @@ fn outbound_proxy(protocol: &str, settings: &Value) -> Result<TypedMessage> {
         "trojan" => Ok(TypedMessage::pack(&trojan_outbound(settings)?)),
         // shadowsocks_outbound already returns the packed TypedMessage: the
         // legacy and 2022 shapes are different message types.
-        "shadowsocks" => shadowsocks_outbound(settings),
-        "masque" => bail!(
-            "the masque outbound has no representation in the protobuf decoder envelope (xray.proxy.masque.ClientConfig is not integrated)"
-        ),
-        "dns" => bail!(
-            "the dns outbound has no representation in the protobuf decoder envelope (xray.proxy.dns.Config is not integrated)"
-        ),
-        "loopback" => bail!(
-            "the loopback outbound has no representation in the protobuf decoder envelope (xray.proxy.loopback.Config is not integrated)"
-        ),
-        "wireguard" => bail!(
-            "the wireguard outbound has no representation in the protobuf decoder envelope (xray.proxy.wireguard.Config is not integrated)"
-        ),
-        "hysteria" => bail!(
-            "the hysteria outbound has no representation in the protobuf decoder envelope (xray.proxy.hysteria.Config is not integrated)"
-        ),
+        "shadowsocks" => shadowsocks_outbound(settings, wire_shadowsocks_user),
+        "masque" => {
+            let raw = crate::protocol::masque::Settings::from_value(settings)?;
+            Ok(TypedMessage::pack(&p::proxy::masque::ClientConfig {
+                server: Some(server_endpoint(
+                    raw.address.as_deref().context("MASQUE address")?,
+                    raw.port,
+                    None,
+                    "MASQUE",
+                )?),
+                remote_dns: raw.remote_dns,
+            }))
+        }
+        "dns" => Ok(TypedMessage::pack(&dns_proxy_config(settings)?)),
+        "loopback" => {
+            let raw = crate::protocol::loopback::LoopbackSettings::from_value(settings)?;
+            Ok(TypedMessage::pack(&p::proxy::loopback::Config {
+                inbound_tag: raw.inbound_tag,
+                sniffing: wire_loopback_sniffing
+                    .or(raw.sniffing.as_ref())
+                    .map(sniffing_config)
+                    .transpose()?,
+            }))
+        }
+        "wireguard" => Ok(TypedMessage::pack(&wireguard_config(settings, true)?)),
+        "hysteria" => {
+            let raw =
+                crate::protocol::hysteria_runtime::HysteriaOutboundSettings::from_value(settings)?;
+            raw.validate()?;
+            Ok(TypedMessage::pack(&p::proxy::hysteria::ClientConfig {
+                server: Some(server_endpoint(&raw.address, raw.port, None, "Hysteria")?),
+            }))
+        }
         other => {
             bail!("outbound protocol {other:?} is not integrated in the protobuf decoder envelope")
         }
     }
+}
+
+/// Materialize the exact account/default shape used by Go's directional
+/// WireGuard builder. The runtime validates keys and peer routes first.
+fn wireguard_config(settings: &Value, client: bool) -> Result<p::proxy::wireguard::DeviceConfig> {
+    use crate::protocol::wireguard::{Role, WireGuardConfig, parse_key};
+    let raw: WireGuardConfig =
+        serde_json::from_value(settings.clone()).context("WireGuard settings")?;
+    raw.build(if client { Role::Client } else { Role::Server })?;
+    ensure!(
+        raw.domain_strategy.is_empty() || raw.domain_strategy.eq_ignore_ascii_case("ForceIP"),
+        "WireGuard domainStrategy has no field in the pinned protobuf; only the source default ForceIP is representable"
+    );
+    let key = |value: &str| -> Result<String> {
+        Ok(parse_key(value)?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
+    };
+    let mut peers = Vec::new();
+    let mut users = Vec::new();
+    for peer in &raw.peers {
+        let account = p::proxy::wireguard::PeerConfig {
+            public_key: key(&peer.public_key)?,
+            pre_shared_key: if peer.pre_shared_key.is_empty() {
+                String::new()
+            } else {
+                key(&peer.pre_shared_key)?
+            },
+            endpoint: peer.endpoint.clone(),
+            keep_alive: if peer.keep_alive == 0 {
+                String::new()
+            } else {
+                peer.keep_alive.to_string()
+            },
+            allowed_ips: peer
+                .allowed_ips
+                .clone()
+                .unwrap_or_else(|| vec!["0.0.0.0/0".into(), "::0/0".into()]),
+        };
+        if client {
+            peers.push(account);
+        } else {
+            users.push(user_message(
+                &peer.email,
+                peer.level,
+                TypedMessage::pack(&account),
+            ));
+        }
+    }
+    Ok(p::proxy::wireguard::DeviceConfig {
+        secret_key: key(&raw.secret_key)?,
+        endpoint: raw
+            .address
+            .unwrap_or_else(|| vec!["10.0.0.1".into(), "fd59:7153:2388:b5fd::1".into()]),
+        peers,
+        users,
+        mtu: if raw.mtu == 0 { 1420 } else { raw.mtu },
+        reserved: raw.reserved,
+        is_client: client,
+        no_kernel_tun: raw.no_kernel_tun,
+        dns: raw.remote_dns,
+    })
+}
+
+fn dns_proxy_config(settings: &Value) -> Result<p::proxy::dns::Config> {
+    let raw = crate::protocol::dns_proxy::DnsProxySettings::from_value(settings)?;
+    ensure!(
+        !raw.non_dns_query,
+        "native DNS nonDNSQuery raw-stream forwarding has no field in the pinned protobuf; use source nonIPQuery rules for DNS traffic"
+    );
+    let network = raw
+        .network
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or(raw.rewrite_network.as_deref())
+        .unwrap_or("");
+    let network = match network.to_ascii_lowercase().as_str() {
+        "" => 0,
+        "tcp" => 2,
+        "udp" => 3,
+        other => bail!("invalid DNS rewrite network {other:?}"),
+    };
+    let addr = raw.address.as_ref().or(raw.rewrite_address.as_ref());
+    let mut rules = Vec::new();
+    if raw.non_ip_query.is_some() || raw.block_types.is_some() || raw.non_dns_query {
+        ensure!(
+            raw.rules.is_empty(),
+            "legacy nonIPQuery and blockTypes cannot be mixed with rules"
+        );
+        let mode = raw
+            .non_ip_query
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(if raw.non_dns_query { "skip" } else { "reject" });
+        let action = match mode {
+            "reject" => 2,
+            "drop" => 1,
+            "skip" => 0,
+            other => bail!("unknown nonIPQuery: {other}"),
+        };
+        let r_code = if mode == "reject" { 5 } else { 0 };
+        if let Some(types) = raw.block_types.filter(|types| !types.is_empty()) {
+            ensure!(
+                types.iter().all(|value| (0..=65535).contains(value)),
+                "legacy blockTypes qType out of range"
+            );
+            rules.push(p::proxy::dns::DnsRuleConfig {
+                action: if mode == "reject" { 2 } else { 1 },
+                q_type: types,
+                r_code,
+                ..Default::default()
+            });
+        }
+        rules.push(p::proxy::dns::DnsRuleConfig {
+            action: 3,
+            q_type: vec![1, 28],
+            ..Default::default()
+        });
+        rules.push(p::proxy::dns::DnsRuleConfig {
+            action,
+            r_code,
+            ..Default::default()
+        });
+    } else {
+        for rule in raw.rules {
+            let action = match rule.action.to_ascii_lowercase().as_str() {
+                "direct" => 0,
+                "drop" => 1,
+                "return" => 2,
+                "hijack" => 3,
+                other => bail!("unknown DNS action {other:?}"),
+            };
+            ensure!(rule.r_code <= 65535, "DNS rCode out of range");
+            rules.push(p::proxy::dns::DnsRuleConfig {
+                action,
+                q_type: rule
+                    .wire_q_types
+                    .unwrap_or(rule.q_type)
+                    .into_iter()
+                    .map(i32::from)
+                    .collect(),
+                domain: rule
+                    .domain
+                    .iter()
+                    .map(|rule| domain_rule(rule))
+                    .collect::<Result<_>>()?,
+                r_code: rule.r_code,
+            });
+        }
+    }
+    Ok(p::proxy::dns::Config {
+        user_level: raw.user_level,
+        rule: rules,
+        rewrite_server: Some(p::common::net::Endpoint {
+            network,
+            address: addr
+                .map(|address| ip_or_domain(address, "DNS rewrite"))
+                .transpose()?,
+            port: u32::from(if raw.port == 0 {
+                raw.rewrite_port
+            } else {
+                raw.port
+            }),
+        }),
+    })
 }
 
 fn freedom_outbound(settings: &Value) -> Result<p::proxy::freedom::Config> {
@@ -1243,7 +1638,10 @@ struct ShadowsocksOutbound {
     servers: Vec<ShadowsocksServer>,
 }
 
-fn shadowsocks_outbound(settings: &Value) -> Result<TypedMessage> {
+fn shadowsocks_outbound(
+    settings: &Value,
+    wire_user: Option<&p::common::protocol::User>,
+) -> Result<TypedMessage> {
     let raw: ShadowsocksOutbound =
         serde_json::from_value(settings.clone()).context("Shadowsocks outbound settings")?;
     let server = match raw.address {
@@ -1263,7 +1661,10 @@ fn shadowsocks_outbound(settings: &Value) -> Result<TypedMessage> {
             raw.servers.into_iter().next().unwrap()
         }
     };
-    if server.method.starts_with("2022-") {
+    if matches!(
+        server.method.as_str(),
+        "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305"
+    ) {
         // The 2022 client message carries address/port/method/key only; the
         // account identity fields have no place in it.
         ensure!(
@@ -1286,23 +1687,28 @@ fn shadowsocks_outbound(settings: &Value) -> Result<TypedMessage> {
             },
         ));
     }
-    ensure!(
-        !server.password.is_empty(),
-        "Shadowsocks password is not specified."
-    );
+    let user = if let Some(user) = wire_user {
+        canonical_shadowsocks_user(user)?
+    } else {
+        ensure!(
+            !server.password.is_empty(),
+            "Shadowsocks password is not specified."
+        );
+        user_message(
+            &server.email,
+            server.level,
+            TypedMessage::pack(&p::proxy::shadowsocks::Account {
+                password: server.password,
+                cipher_type: shadowsocks_cipher(&server.method)?,
+                iv_check: false,
+            }),
+        )
+    };
     Ok(TypedMessage::pack(&p::proxy::shadowsocks::ClientConfig {
         server: Some(server_endpoint(
             &server.address,
             server.port,
-            Some(user_message(
-                &server.email,
-                server.level,
-                TypedMessage::pack(&p::proxy::shadowsocks::Account {
-                    password: server.password,
-                    cipher_type: shadowsocks_cipher(&server.method)?,
-                    iv_check: false,
-                }),
-            )),
+            Some(user),
             "Shadowsocks server",
         )?),
     }))
@@ -1313,19 +1719,6 @@ fn shadowsocks_outbound(settings: &Value) -> Result<TypedMessage> {
 // ---------------------------------------------------------------------------
 
 fn stream_config(stream: &StreamSettings) -> Result<Option<p::transport::internet::StreamConfig>> {
-    // Keys and transports outside the decoder's envelope fail by name.
-    ensure!(
-        stream.masque_settings.is_none(),
-        "masque transport settings are not carried by the protobuf decoder envelope (the masque transport is not integrated)"
-    );
-    ensure!(
-        stream.hysteria_settings.is_none(),
-        "hysteria transport settings are not carried by the protobuf decoder envelope (the hysteria transport is not integrated)"
-    );
-    ensure!(
-        stream.finalmask.is_none(),
-        "\"finalmask\" is not carried by the protobuf decoder envelope (the decoder rejects masks and QUIC parameters)"
-    );
     let network = stream.network.as_str();
     let protocol = match network {
         "" | "tcp" | "raw" => "tcp",
@@ -1334,12 +1727,8 @@ fn stream_config(stream: &StreamSettings) -> Result<Option<p::transport::interne
         "grpc" => "grpc",
         "kcp" | "mkcp" => "mkcp",
         "xhttp" | "splithttp" => "splithttp",
-        "masque" => bail!(
-            "the masque transport is not carried by the protobuf decoder envelope (it is not integrated)"
-        ),
-        "hysteria" => bail!(
-            "the hysteria transport is not carried by the protobuf decoder envelope (it is not integrated)"
-        ),
+        "masque" => "masque",
+        "hysteria" => "hysteria",
         other => bail!("unknown transport {other:?}"),
     };
     // Consistency between each settings object and the selected transport,
@@ -1366,6 +1755,14 @@ fn stream_config(stream: &StreamSettings) -> Result<Option<p::transport::interne
         "xhttpSettings requires the xhttp transport"
     );
     ensure!(
+        stream.masque_settings.is_none() || network == "masque",
+        "masqueSettings requires the MASQUE transport"
+    );
+    ensure!(
+        stream.hysteria_settings.is_none() || network == "hysteria",
+        "hysteriaSettings requires the Hysteria transport"
+    );
+    ensure!(
         stream.tls_settings.is_none() || stream.security == "tls",
         "tlsSettings requires security \"tls\""
     );
@@ -1383,6 +1780,11 @@ fn stream_config(stream: &StreamSettings) -> Result<Option<p::transport::interne
         && stream.grpc_settings.is_none()
         && stream.kcp_settings.is_none()
         && stream.tcp_settings.is_none()
+        && stream.masque_settings.is_none()
+        && stream.hysteria_settings.is_none()
+        && stream.finalmask.is_none()
+        && stream.sockopt.is_none()
+        && !stream.wire_http_header_identity
     {
         // An all-default streamSettings is absent from the proto, exactly like
         // Go's builder when the JSON key is missing.
@@ -1390,20 +1792,11 @@ fn stream_config(stream: &StreamSettings) -> Result<Option<p::transport::interne
     }
     let mut config = p::transport::internet::StreamConfig {
         protocol_name: protocol.to_owned(),
+        socket_settings: stream.sockopt.as_ref().map(socket_settings).transpose()?,
         ..Default::default()
     };
-    let transport = match protocol {
-        "tcp" => {
-            // The decoder's TCP arm accepts only the default settings
-            // message (it rejects header settings and PROXY protocol), and
-            // the native runtime requires tcpSettings.header — so any
-            // tcpSettings object is outside the envelope.
-            ensure!(
-                stream.tcp_settings.is_none(),
-                "tcpSettings are not carried by the protobuf decoder envelope (the decoder rejects the TCP header settings)"
-            );
-            None
-        }
+    let mut transport = match protocol {
+        "tcp" => stream.tcp_settings.as_ref().map(tcp_settings).transpose()?,
         "websocket" => stream
             .ws_settings
             .as_ref()
@@ -1420,12 +1813,42 @@ fn stream_config(stream: &StreamSettings) -> Result<Option<p::transport::interne
             .map(grpc_settings)
             .transpose()?,
         "mkcp" => stream.kcp_settings.as_ref().map(kcp_settings).transpose()?,
+        "masque" => stream
+            .masque_settings
+            .as_ref()
+            .map(masque_settings)
+            .transpose()?,
+        "hysteria" => stream
+            .hysteria_settings
+            .as_ref()
+            .map(hysteria_settings)
+            .transpose()?,
         _ => stream
             .xhttp_settings
             .as_ref()
             .map(xhttp_settings)
             .transpose()?,
     };
+    if stream.wire_http_header_identity {
+        ensure!(
+            protocol == "tcp",
+            "protobuf HTTP identity header requires TCP"
+        );
+        let mut tcp: p::transport::internet::tcp::Config = transport
+            .as_ref()
+            .map(|typed| typed.unpack())
+            .transpose()?
+            .unwrap_or_default();
+        tcp.header_settings = Some(TypedMessage::pack(
+            &p::transport::internet::headers::http::Config::default(),
+        ));
+        transport = Some(TypedMessage::pack(&tcp));
+    }
+    if let Some(value) = &stream.finalmask {
+        let mask = crate::transport::finalmask::FinalMaskSettings::from_value(value)?;
+        mask.validate()?;
+        config.quic_params = mask.quic_params.as_ref().map(quic_params).transpose()?;
+    }
     if let Some(settings) = transport {
         config.transport_settings = vec![p::transport::internet::TransportConfig {
             protocol_name: protocol.to_owned(),
@@ -1457,6 +1880,148 @@ fn stream_config(stream: &StreamSettings) -> Result<Option<p::transport::interne
         other => bail!("unknown security {other:?}"),
     }
     Ok(Some(config))
+}
+
+fn socket_settings(value: &Value) -> Result<p::transport::internet::SocketConfig> {
+    use crate::transport::sockopt::{
+        AddressPortStrategy, DomainStrategy, SockoptSettings, TProxyMode, TfoSetting,
+    };
+    let raw = SockoptSettings::from_value(value)?;
+    // Validation of application/backend support belongs to StreamSettings;
+    // conversion retains every socket field and materializes Go defaults.
+    let happy = raw.happy_eyeballs.unwrap_or_default();
+    Ok(p::transport::internet::SocketConfig {
+        mark: raw.mark,
+        tfo: match raw.tcp_fast_open.unwrap_or(TfoSetting::Skip) {
+            TfoSetting::Skip => 0,
+            TfoSetting::Disable => -1,
+            TfoSetting::Enable(queue) => queue,
+        },
+        tproxy: TProxyMode::parse(&raw.tproxy) as i32,
+        receive_original_dest_address: raw.receive_original_dest_address,
+        accept_proxy_protocol: raw.accept_proxy_protocol,
+        domain_strategy: DomainStrategy::parse(&raw.domain_strategy)? as i32,
+        dialer_proxy: raw.dialer_proxy,
+        tcp_keep_alive_interval: raw.tcp_keep_alive_interval,
+        tcp_keep_alive_idle: raw.tcp_keep_alive_idle,
+        tcp_congestion: raw.tcp_congestion,
+        interface: raw.interface,
+        v6only: raw.v6only,
+        tcp_window_clamp: raw.tcp_window_clamp,
+        tcp_user_timeout: raw.tcp_user_timeout,
+        tcp_max_seg: raw.tcp_max_seg,
+        penetrate: raw.penetrate,
+        tcp_mptcp: raw.tcp_mptcp,
+        custom_sockopt: raw
+            .custom_sockopt
+            .into_iter()
+            .map(|entry| p::transport::internet::CustomSockopt {
+                system: entry.system,
+                network: entry.network,
+                level: entry.level,
+                opt: entry.opt,
+                value: entry.value,
+                r#type: entry.kind,
+            })
+            .collect(),
+        address_port_strategy: AddressPortStrategy::parse(&raw.address_port_strategy)? as i32,
+        happy_eyeballs: Some(p::transport::internet::HappyEyeballsConfig {
+            prioritize_ipv6: happy.prioritize_ipv6,
+            interleave: happy.interleave,
+            try_delay_ms: happy.try_delay_ms,
+            max_concurrent_try: happy.max_concurrent_try,
+        }),
+        trusted_x_forwarded_for: raw.trusted_x_forwarded_for,
+    })
+}
+
+fn tcp_settings(value: &Value) -> Result<TypedMessage> {
+    let parsed = crate::transport::headers::HeaderSettings::from_value(
+        value
+            .get("header")
+            .context("tcpSettings.header is absent")?,
+    )?;
+    Ok(TypedMessage::pack(&p::transport::internet::tcp::Config {
+        header_settings: Some(parsed.to_protobuf()?),
+        accept_proxy_protocol: value
+            .get("acceptProxyProtocol")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }))
+}
+
+fn masque_settings(value: &Value) -> Result<TypedMessage> {
+    let raw = crate::transport::masque::Settings::from_value(value)?;
+    let mut path = raw.path;
+    for (from, to) in [
+        ("{target}", "*"),
+        ("{ipproto}", "*"),
+        ("{?target,ipproto}", "?target=*&ipproto=*"),
+        ("{?ipproto,target}", "?ipproto=*&target=*"),
+        ("{&target,ipproto}", "&target=*&ipproto=*"),
+        ("{&ipproto,target}", "&ipproto=*&target=*"),
+    ] {
+        path = path.replace(from, to);
+    }
+    ensure!(
+        !path.contains(['{', '}']),
+        "MASQUE path has an unsupported URI template expression"
+    );
+    Ok(TypedMessage::pack(
+        &p::transport::internet::masque::Config {
+            host: raw.host,
+            path,
+            headers: raw.headers.into_iter().collect(),
+        },
+    ))
+}
+
+fn hysteria_settings(value: &Value) -> Result<TypedMessage> {
+    let raw = crate::transport::hysteria_endpoint::HysteriaTransportSettings::from_value(value)?;
+    raw.validate()?;
+    Ok(TypedMessage::pack(
+        &p::transport::internet::hysteria::Config {
+            auth: raw.auth,
+            udp_idle_timeout: if raw.udp_idle_timeout == 0 {
+                60
+            } else {
+                raw.udp_idle_timeout
+            },
+            masq_type: raw.masquerade.kind,
+            masq_file: raw.masquerade.dir,
+            masq_url: raw.masquerade.url,
+            masq_url_rewrite_host: raw.masquerade.rewrite_host,
+            masq_url_x_forwarded: raw.masquerade.x_forwarded,
+            masq_url_insecure: raw.masquerade.insecure,
+            masq_string: raw.masquerade.content,
+            masq_string_headers: raw.masquerade.headers.into_iter().collect(),
+            masq_string_status_code: raw.masquerade.status_code,
+        },
+    ))
+}
+
+fn quic_params(
+    raw: &crate::transport::finalmask::QuicParamsSettings,
+) -> Result<p::transport::internet::QuicParams> {
+    raw.validate()?;
+    Ok(p::transport::internet::QuicParams {
+        congestion: raw.congestion.to_ascii_lowercase(),
+        bbr_profile: raw.bbr_profile.to_ascii_lowercase(),
+        brutal_up: crate::transport::finalmask::parse_bandwidth(&raw.brutal_up)?,
+        brutal_down: crate::transport::finalmask::parse_bandwidth(&raw.brutal_down)?,
+        brutal_disable_loss_compensation: raw.brutal_disable_loss_compensation,
+        init_stream_receive_window: raw.init_stream_receive_window,
+        max_stream_receive_window: raw.max_stream_receive_window,
+        init_conn_receive_window: raw.init_connection_receive_window,
+        max_conn_receive_window: raw.max_connection_receive_window,
+        max_idle_timeout: raw.max_idle_timeout,
+        keep_alive_period: raw.keep_alive_period,
+        disable_path_mtu_discovery: raw.disable_path_mtu_discovery,
+        disable_chrome_parrot: raw.disable_chrome_parrot,
+        disable_gso: raw.disable_gso,
+        max_incoming_streams: raw.max_incoming_streams,
+        disable_stateless_reset: raw.disable_stateless_reset,
+    })
 }
 
 /// `wsSettings` → the websocket message, through the native parser so the
@@ -1663,11 +2228,6 @@ fn xhttp_settings(value: &Value) -> Result<TypedMessage> {
     let raw: XhttpJson =
         serde_json::from_value(Value::Object(merged)).context("invalid XHTTP settings")?;
     ensure!(
-        raw.x_padding_method.is_empty() || raw.x_padding_method == "repeat-x",
-        "xPaddingMethod {:?} is not carried by the protobuf decoder envelope (native XHTTP tokenish HPACK padding is not implemented)",
-        raw.x_padding_method
-    );
-    ensure!(
         raw.sc_max_buffered_posts >= 0,
         "scMaxBufferedPosts cannot be negative"
     );
@@ -1761,6 +2321,10 @@ struct TlsJson {
     curve_preferences: Option<StringListJson>,
     #[serde(rename = "masterKeyLog")]
     master_key_log: String,
+    #[serde(rename = "pinnedPeerCertSha256")]
+    pinned_peer_cert_sha256: String,
+    #[serde(rename = "verifyPeerCertByName")]
+    verify_peer_cert_by_name: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -1787,6 +2351,34 @@ fn tls_config(value: &Value) -> Result<p::transport::internet::tls::Config> {
         !raw.allow_insecure,
         "TLS allowInsecure has been removed; configure a trusted certificate instead"
     );
+    let pinned_peer_cert_sha256 = raw
+        .pinned_peer_cert_sha256
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|pin| {
+            let pin = pin.replace(':', "");
+            ensure!(
+                pin.len() == 64,
+                "TLS pinnedPeerCertSha256 must contain 32-byte SHA256 hashes"
+            );
+            pin.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| {
+                    let digit = |byte: u8| match byte {
+                        b'0'..=b'9' => Some(byte - b'0'),
+                        b'a'..=b'f' => Some(byte - b'a' + 10),
+                        b'A'..=b'F' => Some(byte - b'A' + 10),
+                        _ => None,
+                    };
+                    Ok(
+                        (digit(pair[0]).context("invalid TLS certificate pin hex")? << 4)
+                            | digit(pair[1]).context("invalid TLS certificate pin hex")?,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<_>>()?;
     Ok(p::transport::internet::tls::Config {
         server_name: raw.server_name,
         next_protocol: string_list(raw.alpn),
@@ -1798,6 +2390,14 @@ fn tls_config(value: &Value) -> Result<p::transport::internet::tls::Config> {
         fingerprint: raw.fingerprint.to_ascii_lowercase(),
         reject_unknown_sni: raw.reject_unknown_sni,
         master_key_log: raw.master_key_log,
+        pinned_peer_cert_sha256,
+        verify_peer_cert_by_name: raw
+            .verify_peer_cert_by_name
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect(),
         curve_preferences: string_list(raw.curve_preferences),
         certificate: raw
             .certificates
@@ -1814,7 +2414,10 @@ fn tls_config(value: &Value) -> Result<p::transport::internet::tls::Config> {
 /// `oneTimeLoading` defaults to true when no paths are given.
 fn tls_certificate(cert: &TlsCertJson) -> Result<p::transport::internet::tls::Certificate> {
     let certificate = if !cert.certificate_file.is_empty() {
-        std::fs::read(&cert.certificate_file).with_context(|| {
+        std::fs::read(crate::transport::tls::certificate_path(
+            &cert.certificate_file,
+        ))
+        .with_context(|| {
             format!(
                 "cannot read the TLS certificate file {:?}",
                 cert.certificate_file
@@ -1829,7 +2432,7 @@ fn tls_certificate(cert: &TlsCertJson) -> Result<p::transport::internet::tls::Ce
     };
     let key = if !cert.key_file.is_empty() {
         Some(
-            std::fs::read(&cert.key_file)
+            std::fs::read(crate::transport::tls::certificate_path(&cert.key_file))
                 .with_context(|| format!("cannot read the TLS key file {:?}", cert.key_file))?,
         )
     } else if !cert.key.is_empty() {
@@ -1840,9 +2443,7 @@ fn tls_certificate(cert: &TlsCertJson) -> Result<p::transport::internet::tls::Ce
     let usage = match cert.usage.to_ascii_lowercase().as_str() {
         "" | "encipherment" => 0,
         "verify" => 1,
-        "issue" => bail!(
-            "TLS certificate usage \"issue\" is not implemented in the native TLS transport; the decoder carries it but the round trip would not re-validate"
-        ),
+        "issue" => 2,
         other => bail!("TLS certificate usage {other:?} is not supported"),
     };
     ensure!(
@@ -1880,6 +2481,32 @@ struct RealityClientJson {
 }
 
 fn reality_config(value: &Value) -> Result<p::transport::internet::reality::Config> {
+    if value.get("target").is_some() || value.get("dest").is_some() {
+        let config = crate::transport::reality_inbound::InboundConfig::from_value(value)?;
+        let private_key = URL_SAFE_NO_PAD.decode(
+            value
+                .get("privateKey")
+                .and_then(Value::as_str)
+                .context("REALITY privateKey is required")?,
+        )?;
+        return Ok(p::transport::internet::reality::Config {
+            dest: config.dest,
+            r#type: config.dest_type,
+            xver: u64::from(config.xver),
+            server_names: config.server_names,
+            private_key,
+            min_client_ver: config.min_client_ver.map(Vec::from).unwrap_or_default(),
+            max_client_ver: config.max_client_ver.map(Vec::from).unwrap_or_default(),
+            max_time_diff: u64::try_from(config.max_time_diff.as_millis())?,
+            short_ids: config.short_ids.into_iter().map(Vec::from).collect(),
+            master_key_log: value
+                .get("masterKeyLog")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            ..Default::default()
+        });
+    }
     let raw: RealityClientJson =
         serde_json::from_value(value.clone()).context("invalid REALITY client settings")?;
     let key_input = if raw.password.is_empty() {
@@ -2040,15 +2667,15 @@ fn api_app(api: &ApiConfig) -> Result<p::app::commander::Config> {
             "observatoryservice" => services.push(TypedMessage::pack(
                 &p::core::app::observatory::command::Config::default(),
             )),
-            "handlerservice" => bail!(
-                "API service \"HandlerService\" is not carried by the protobuf decoder envelope (xray.app.proxyman.command.Config is not integrated)"
-            ),
-            "routingservice" => bail!(
-                "API service \"RoutingService\" is not carried by the protobuf decoder envelope (xray.app.router.command.Config is not integrated)"
-            ),
-            "reflectionservice" => bail!(
-                "API service \"ReflectionService\" is not carried by the protobuf decoder envelope (xray.app.commander.ReflectionConfig is not integrated)"
-            ),
+            "handlerservice" => services.push(TypedMessage::pack(
+                &p::app::proxyman::command::Config::default(),
+            )),
+            "routingservice" => services.push(TypedMessage::pack(
+                &p::app::router::command::Config::default(),
+            )),
+            "reflectionservice" => services.push(TypedMessage::pack(
+                &p::app::commander::ReflectionConfig::default(),
+            )),
             other => bail!("unknown API service {other:?}"),
         }
     }
@@ -2075,11 +2702,9 @@ fn observatory_app(
 fn routing_app(routing: &RoutingConfig) -> Result<p::app::router::Config> {
     let strategy = match routing.domain_strategy.to_lowercase().as_str() {
         "" | "asis" => 0,
-        "ipifnonmatch" | "ipondemand" => bail!(
-            "routing domainStrategy {:?} is not migrated in the native router; the decoder carries it but the round trip would not re-validate",
-            routing.domain_strategy
-        ),
-        other => bail!("unknown routing domainStrategy {other:?}"),
+        "ipifnonmatch" => 2,
+        "ipondemand" => 3,
+        _ => 0,
     };
     Ok(p::app::router::Config {
         domain_strategy: strategy,
@@ -2088,7 +2713,29 @@ fn routing_app(routing: &RoutingConfig) -> Result<p::app::router::Config> {
             .iter()
             .map(routing_rule)
             .collect::<Result<_>>()?,
-        balancing_rule: Vec::new(),
+        balancing_rule: routing
+            .balancers
+            .iter()
+            .map(|config| {
+                use crate::router::balancer::Strategy;
+                config.validate()?;
+                let (strategy, strategy_settings) = match &config.strategy {
+                    Strategy::Random => ("random", None),
+                    Strategy::RoundRobin => ("roundrobin", None),
+                    Strategy::LeastPing => ("leastping", None),
+                    Strategy::LeastLoad(settings) => {
+                        ("leastload", Some(TypedMessage::pack(settings)))
+                    }
+                };
+                Ok(p::app::router::BalancingRule {
+                    tag: config.tag.clone(),
+                    outbound_selector: config.selectors.clone(),
+                    fallback_tag: config.fallback_tag.clone(),
+                    strategy: strategy.into(),
+                    strategy_settings,
+                })
+            })
+            .collect::<Result<_>>()?,
     })
 }
 
@@ -2098,18 +2745,13 @@ fn routing_rule(rule: &RuleConfig) -> Result<p::app::router::RoutingRule> {
         "routing rule type {:?} is not carried by the protobuf decoder envelope",
         rule.r#type
     );
-    ensure!(
-        rule.balancer_tag.is_empty(),
-        "routing rule \"balancerTag\" is not carried by the protobuf decoder envelope (balancing routes are not integrated)"
-    );
-    ensure!(
-        !rule.outbound_tag.is_empty(),
-        "routing rule requires \"outboundTag\" (neither outboundTag nor balancerTag is specified)"
-    );
-    ensure!(
-        rule.protocol.is_empty(),
-        "routing rule \"protocol\" conditions are not carried by the protobuf decoder envelope (the routing rule's protocol field is rejected)"
-    );
+    let target_tag = match (rule.outbound_tag.is_empty(), rule.balancer_tag.is_empty()) {
+        (false, true) => p::app::router::routing_rule::TargetTag::Tag(rule.outbound_tag.clone()),
+        (true, false) => {
+            p::app::router::routing_rule::TargetTag::BalancingTag(rule.balancer_tag.clone())
+        }
+        _ => bail!("routing rule requires exactly one of outboundTag or balancerTag"),
+    };
     let mut networks = Vec::new();
     for entry in rule.network.split(',') {
         match entry {
@@ -2126,9 +2768,7 @@ fn routing_rule(rule: &RuleConfig) -> Result<p::app::router::RoutingRule> {
         &rule.source_ip
     };
     Ok(p::app::router::RoutingRule {
-        target_tag: Some(p::app::router::routing_rule::TargetTag::Tag(
-            rule.outbound_tag.clone(),
-        )),
+        target_tag: Some(target_tag),
         rule_tag: rule.rule_tag.clone(),
         domain: rule
             .domain
@@ -2159,6 +2799,17 @@ fn routing_rule(rule: &RuleConfig) -> Result<p::app::router::RoutingRule> {
             .map(|range| p::common::net::PortList { range }),
         user_email: rule.user.clone(),
         inbound_tag: rule.inbound_tag.clone(),
+        protocol: rule.protocol.clone(),
+        attributes: rule.attrs.clone(),
+        webhook: rule
+            .webhook
+            .as_ref()
+            .filter(|webhook| !webhook.url.is_empty())
+            .map(|webhook| p::app::router::WebhookConfig {
+                url: webhook.url.clone(),
+                deduplication: webhook.deduplication,
+                headers: webhook.headers.clone().into_iter().collect(),
+            }),
         ..Default::default()
     })
 }
@@ -2346,29 +2997,164 @@ fn ip_rule(rule: &str) -> Result<p::common::geodata::IpRule> {
 
 fn sniffing_config(sniffing: &super::SniffingConfig) -> Result<p::app::proxyman::SniffingConfig> {
     let mut dest_override = Vec::new();
-    for protocol in &sniffing.dest_override {
+    for protocol in sniffing
+        .dest_override
+        .iter()
+        .filter(|_| sniffing.wire_dest_override.is_none())
+    {
         match protocol.to_ascii_lowercase().as_str() {
             "http" => dest_override.push("http".to_owned()),
             "tls" | "https" | "ssl" => dest_override.push("tls".to_owned()),
             "quic" => dest_override.push("quic".to_owned()),
-            "fakedns" | "fakedns+others" => bail!("fakedns sniffing is not migrated yet"),
+            "fakedns" => dest_override.push("fakedns".into()),
+            "fakedns+others" => dest_override.push("fakedns".into()),
             other => bail!("unknown sniffing protocol {other:?}"),
         }
     }
-    ensure!(
-        sniffing.domains_excluded.is_empty(),
-        "sniffing \"domainsExcluded\" rules are not carried by the protobuf decoder envelope (the decoder rejects them)"
-    );
-    ensure!(
-        sniffing.ips_excluded.is_empty(),
-        "sniffing \"ipsExcluded\" rules are not carried by the protobuf decoder envelope (the decoder rejects them)"
-    );
     Ok(p::app::proxyman::SniffingConfig {
         enabled: sniffing.enabled,
-        destination_override: dest_override,
+        destination_override: sniffing.wire_dest_override.clone().unwrap_or(dest_override),
         metadata_only: sniffing.metadata_only,
         route_only: sniffing.route_only,
-        ..Default::default()
+        domains_excluded: sniffing
+            .domains_excluded
+            .iter()
+            .map(|value| domain_rule(value))
+            .collect::<Result<_>>()?,
+        ips_excluded: sniffing
+            .ips_excluded
+            .iter()
+            .map(|value| ip_rule(value))
+            .collect::<Result<_>>()?,
+    })
+}
+
+fn dns_app(value: &Value) -> Result<p::app::dns::Config> {
+    use crate::dns::app::{DnsAppConfig, HostValue, NameServerConfig, NameServerOptions};
+    let raw: DnsAppConfig =
+        serde_json::from_value(value.clone()).context("DNS app configuration")?;
+    let bytes = |value: Option<IpAddr>| -> Vec<u8> {
+        match value {
+            None => vec![],
+            Some(IpAddr::V4(ip)) => ip.octets().to_vec(),
+            Some(IpAddr::V6(ip)) => ip
+                .to_ipv4_mapped()
+                .map(|ip| ip.octets().to_vec())
+                .unwrap_or_else(|| ip.octets().to_vec()),
+        }
+    };
+    let strategy = |value: &str| -> i32 {
+        match value.to_ascii_lowercase().as_str() {
+            "useip4" | "useipv4" | "use_ip4" | "use_ipv4" | "use_ip_v4" | "use-ip4"
+            | "use-ipv4" | "use-ip-v4" => 1,
+            "useip6" | "useipv6" | "use_ip6" | "use_ipv6" | "use_ip_v6" | "use-ip6"
+            | "use-ipv6" | "use-ip-v6" => 2,
+            "usesys" | "usesystem" | "use_sys" | "use_system" | "use-sys" | "use-system" => 3,
+            _ => 0,
+        }
+    };
+    let mut name_server = Vec::new();
+    let policy_ids = crate::dns::app::assign_policy_ids(&raw.servers);
+    for (entry, policy_id) in raw.servers.into_iter().zip(policy_ids) {
+        let entry = match entry {
+            NameServerConfig::Address(address) => NameServerOptions {
+                address,
+                ..Default::default()
+            },
+            NameServerConfig::Options(options) => options,
+        };
+        let expected = if entry.expected_ips.is_empty() {
+            entry.expect_ips
+        } else {
+            entry.expected_ips
+        };
+        let filter = |rules: Vec<String>| -> Result<(bool, Vec<p::common::geodata::IpRule>)> {
+            let prior = rules.iter().any(|value| value == "*");
+            Ok((
+                prior,
+                rules
+                    .iter()
+                    .filter(|value| *value != "*")
+                    .map(|value| ip_rule(value))
+                    .collect::<Result<_>>()?,
+            ))
+        };
+        let (act_prior, expected_ip) = filter(expected)?;
+        let (act_unprior, unexpected_ip) = filter(entry.unexpected_ips)?;
+        name_server.push(p::app::dns::NameServer {
+            address: Some(p::common::net::Endpoint {
+                network: 3,
+                address: Some(ip_or_domain(&entry.address, "DNS server address")?),
+                port: u32::from(entry.port),
+            }),
+            client_ip: bytes(entry.client_ip),
+            skip_fallback: entry.skip_fallback,
+            domain: entry
+                .domains
+                .iter()
+                .map(|value| domain_rule(value))
+                .collect::<Result<_>>()?,
+            expected_ip,
+            unexpected_ip,
+            act_prior,
+            act_unprior,
+            query_strategy: strategy(&entry.query_strategy),
+            tag: entry.tag,
+            timeout_ms: entry.timeout_ms,
+            disable_cache: entry.disable_cache,
+            serve_stale: entry.serve_stale,
+            serve_expired_ttl: entry.serve_expired_ttl,
+            final_query: entry.final_query,
+            policy_id,
+        });
+    }
+    let mut static_hosts = Vec::new();
+    let mut hosts: Vec<_> = raw.hosts.unwrap_or_default().into_iter().collect();
+    hosts.extend(raw.host_entries);
+    if raw.use_system_hosts {
+        hosts.extend(crate::dns::system::read_hosts()?);
+    }
+    for (name, values) in hosts {
+        let values = match values {
+            HostValue::Address(value) => vec![value],
+            HostValue::Addresses(values) => values,
+        };
+        let mut addresses = Vec::new();
+        let mut proxied_domain = String::new();
+        for value in values {
+            match value.parse::<IpAddr>() {
+                Ok(ip) => addresses.push(bytes(Some(ip))),
+                Err(_) => {
+                    proxied_domain = value;
+                    addresses.clear();
+                    break;
+                }
+            }
+        }
+        // Hosts use full matching for unprefixed keys, unlike route rules.
+        let domain = domain_rule(&if name.contains(':') {
+            name
+        } else {
+            format!("full:{name}")
+        })?;
+        static_hosts.push(p::app::dns::config::HostMapping {
+            domain: Some(domain),
+            ip: addresses,
+            proxied_domain,
+        });
+    }
+    Ok(p::app::dns::Config {
+        name_server,
+        static_hosts,
+        client_ip: bytes(raw.client_ip),
+        tag: raw.tag,
+        disable_cache: raw.disable_cache,
+        serve_stale: raw.serve_stale,
+        serve_expired_ttl: raw.serve_expired_ttl,
+        query_strategy: strategy(&raw.query_strategy),
+        disable_fallback: raw.disable_fallback,
+        disable_fallback_if_match: raw.disable_fallback_if_match,
+        enable_parallel_query: raw.enable_parallel_query,
     })
 }
 
@@ -2399,6 +3185,442 @@ mod tests {
     }
 
     const ID: &str = "407b5891-80b8-4f87-b899-6f82e3a17025";
+
+    #[test]
+    fn raw_http_both_absent_headers_keep_identity_semantics_and_wire_shape() {
+        let raw = Config::from_json(r#"{"inbounds":[{"protocol":"socks","port":10800}],"outbounds":[{"protocol":"freedom"}]}"#).unwrap();
+        let mut wire = to_core_config(&raw).unwrap();
+        let stream = p::transport::internet::StreamConfig {
+            protocol_name: "tcp".into(),
+            transport_settings: vec![p::transport::internet::TransportConfig {
+                protocol_name: "tcp".into(),
+                settings: Some(TypedMessage::pack(&p::transport::internet::tcp::Config {
+                    header_settings: Some(TypedMessage::pack(
+                        &p::transport::internet::headers::http::Config::default(),
+                    )),
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+        let mut receiver: p::app::proxyman::ReceiverConfig = wire.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        receiver.stream_settings = Some(stream.clone());
+        wire.inbound[0].receiver_settings = Some(TypedMessage::pack(&receiver));
+        let mut sender: p::app::proxyman::SenderConfig = wire.outbound[0]
+            .sender_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        sender.stream_settings = Some(stream.clone());
+        wire.outbound[0].sender_settings = Some(TypedMessage::pack(&sender));
+        let decoded = crate::config::protobuf::from_bytes(&wire.encode_to_vec()).unwrap();
+        decoded.validate().unwrap();
+        assert!(
+            decoded.inbounds[0]
+                .stream_settings
+                .wire_http_header_identity
+        );
+        assert!(
+            decoded.outbounds[0]
+                .stream_settings
+                .wire_http_header_identity
+        );
+        let encoded = to_core_config(&decoded).unwrap();
+        let receiver: p::app::proxyman::ReceiverConfig = encoded.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let sender: p::app::proxyman::SenderConfig = encoded.outbound[0]
+            .sender_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        assert_eq!(receiver.stream_settings.unwrap(), stream);
+        assert_eq!(sender.stream_settings.unwrap(), stream);
+    }
+
+    #[test]
+    fn legacy_shadowsocks_empty_and_mixed_users_and_wire_network_defaults_are_supported() {
+        let config = roundtrip(
+            r#"{"inbounds":[{"protocol":"shadowsocks","port":10800,"settings":{"clients":[]}},
+            {"protocol":"shadowsocks","port":10801,"settings":{"clients":[
+                {"method":"aes-128-gcm","password":"first","email":"first@example.test","level":2},
+                {"method":"xchacha20-poly1305","password":"second","email":"second@example.test","level":3}]}}],
+            "outbounds":[{"protocol":"freedom"}]}"#,
+        );
+        assert_eq!(config.inbounds[0].settings["clients"], json!([]));
+        assert_eq!(
+            config.inbounds[1].settings["clients"][1]["method"],
+            "xchacha20-ietf-poly1305"
+        );
+        assert_eq!(config.inbounds[1].settings["clients"][1]["level"], 3);
+        let proxies = [
+            TypedMessage::pack(&p::proxy::shadowsocks::ServerConfig::default()),
+            TypedMessage::pack(&p::proxy::shadowsocks_2022::ServerConfig {
+                method: "2022-blake3-aes-128-gcm".into(),
+                key: STANDARD.encode([9u8; 16]),
+                ..Default::default()
+            }),
+        ];
+        for proxy in proxies {
+            let wire = p::core::Config {
+                inbound: vec![p::core::InboundHandlerConfig {
+                    receiver_settings: Some(TypedMessage::pack(
+                        &p::app::proxyman::ReceiverConfig {
+                            port_list: Some(p::common::net::PortList {
+                                range: vec![p::common::net::PortRange {
+                                    from: 10800,
+                                    to: 10800,
+                                }],
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                    proxy_settings: Some(proxy),
+                    ..Default::default()
+                }],
+                outbound: vec![p::core::OutboundHandlerConfig {
+                    proxy_settings: Some(TypedMessage::pack(&p::proxy::freedom::Config::default())),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let decoded = crate::config::protobuf::from_bytes(&wire.encode_to_vec()).unwrap();
+            assert_eq!(decoded.inbounds[0].settings["network"], json!([]));
+            decoded.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn sniffing_json_aliases_canonicalize_but_raw_wire_selectors_survive() {
+        let raw = Config::from_json(
+            r#"{
+            "inbounds":[{"tag":"entry","protocol":"socks","port":10800,
+                "sniffing":{"enabled":false,"destOverride":["fakedns+others"]}}],
+            "outbounds":[{"protocol":"loopback","settings":{"inboundTag":"entry",
+                "sniffing":{"enabled":false,"destOverride":["fakedns+others"]}}}]
+        }"#,
+        )
+        .unwrap();
+        let mut wire = to_core_config(&raw).unwrap();
+        let mut receiver: p::app::proxyman::ReceiverConfig = wire.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        assert_eq!(
+            receiver
+                .sniffing_settings
+                .as_ref()
+                .unwrap()
+                .destination_override,
+            ["fakedns"]
+        );
+        let mut loopback: p::proxy::loopback::Config = wire.outbound[0]
+            .proxy_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        assert_eq!(
+            loopback.sniffing.as_ref().unwrap().destination_override,
+            ["fakedns"]
+        );
+        let literal = vec![
+            "fakedns+others".to_owned(),
+            "HTTP".to_owned(),
+            "custom-prefix".to_owned(),
+        ];
+        receiver
+            .sniffing_settings
+            .as_mut()
+            .unwrap()
+            .destination_override = literal.clone();
+        loopback.sniffing.as_mut().unwrap().destination_override = literal.clone();
+        wire.inbound[0].receiver_settings = Some(TypedMessage::pack(&receiver));
+        wire.outbound[0].proxy_settings = Some(TypedMessage::pack(&loopback));
+        let decoded = crate::config::protobuf::from_bytes(&wire.encode_to_vec()).unwrap();
+        assert_eq!(
+            decoded.inbounds[0]
+                .sniffing
+                .as_ref()
+                .unwrap()
+                .wire_dest_override
+                .as_ref(),
+            Some(&literal)
+        );
+        assert_eq!(
+            decoded.outbounds[0]
+                .wire_loopback_sniffing
+                .as_ref()
+                .unwrap()
+                .wire_dest_override
+                .as_ref(),
+            Some(&literal)
+        );
+        decoded.validate().unwrap();
+        let reencoded = to_core_config(&decoded).unwrap();
+        let receiver: p::app::proxyman::ReceiverConfig = reencoded.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let loopback: p::proxy::loopback::Config = reencoded.outbound[0]
+            .proxy_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        assert_eq!(
+            receiver.sniffing_settings.unwrap().destination_override,
+            literal
+        );
+        assert_eq!(loopback.sniffing.unwrap().destination_override, literal);
+        let api = crate::config::protobuf::inbound_handler_config(wire.inbound.remove(0)).unwrap();
+        assert_eq!(api.sniffing.unwrap().wire_dest_override, Some(literal));
+    }
+
+    #[test]
+    fn every_socket_proto_field_is_retained_before_named_runtime_guards() {
+        let socket = p::transport::internet::SocketConfig {
+            mark: 7,
+            tfo: 19,
+            tproxy: 2,
+            receive_original_dest_address: true,
+            accept_proxy_protocol: true,
+            domain_strategy: 9,
+            dialer_proxy: "upstream".into(),
+            tcp_keep_alive_interval: 11,
+            tcp_keep_alive_idle: 17,
+            tcp_congestion: "cubic".into(),
+            interface: "ethernet".into(),
+            v6only: true,
+            tcp_window_clamp: 4096,
+            tcp_user_timeout: 30,
+            tcp_max_seg: 1200,
+            penetrate: true,
+            tcp_mptcp: true,
+            custom_sockopt: vec![p::transport::internet::CustomSockopt {
+                system: "linux".into(),
+                network: "tcp".into(),
+                level: "6".into(),
+                opt: "13".into(),
+                value: "23".into(),
+                r#type: "int".into(),
+            }],
+            address_port_strategy: 6,
+            happy_eyeballs: Some(p::transport::internet::HappyEyeballsConfig {
+                prioritize_ipv6: true,
+                interleave: 2,
+                try_delay_ms: 17,
+                max_concurrent_try: 3,
+            }),
+            trusted_x_forwarded_for: vec!["192.0.2.0/24".into()],
+        };
+        let config = p::core::Config {
+            outbound: vec![p::core::OutboundHandlerConfig {
+                sender_settings: Some(TypedMessage::pack(&p::app::proxyman::SenderConfig {
+                    stream_settings: Some(p::transport::internet::StreamConfig {
+                        protocol_name: "tcp".into(),
+                        socket_settings: Some(socket.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                proxy_settings: Some(TypedMessage::pack(&p::proxy::freedom::Config::default())),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let native = crate::config::protobuf::from_bytes(&config.encode_to_vec()).unwrap();
+        assert!(
+            native.validate().is_err(),
+            "unwired socket options must fail native validation"
+        );
+        let encoded = to_core_config(&native).unwrap();
+        let sender: p::app::proxyman::SenderConfig = encoded.outbound[0]
+            .sender_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        assert_eq!(
+            sender.stream_settings.unwrap().socket_settings.unwrap(),
+            socket
+        );
+    }
+
+    #[test]
+    fn tcp_http_wire_headers_order_and_socket_fields_survive_projection() {
+        use p::transport::internet::headers::http as h;
+        let header = h::Config {
+            request: Some(h::RequestConfig {
+                version: Some(h::Version {
+                    value: "1.1".into(),
+                }),
+                method: Some(h::Method {
+                    value: "POST".into(),
+                }),
+                uri: vec!["/wire".into()],
+                header: vec![
+                    h::Header {
+                        name: "Z-Last".into(),
+                        value: vec!["one".into(), "two".into()],
+                    },
+                    h::Header {
+                        name: "A-First".into(),
+                        value: vec!["three".into()],
+                    },
+                ],
+            }),
+            response: Some(h::ResponseConfig {
+                version: Some(h::Version {
+                    value: "1.1".into(),
+                }),
+                status: Some(h::Status {
+                    code: "201".into(),
+                    reason: "Created".into(),
+                }),
+                header: vec![],
+            }),
+        };
+        let tcp = p::transport::internet::tcp::Config {
+            header_settings: Some(TypedMessage::pack(&header)),
+            accept_proxy_protocol: true,
+        };
+        let stream = p::transport::internet::StreamConfig {
+            protocol_name: "tcp".into(),
+            transport_settings: vec![p::transport::internet::TransportConfig {
+                protocol_name: "tcp".into(),
+                settings: Some(TypedMessage::pack(&tcp)),
+            }],
+            socket_settings: Some(p::transport::internet::SocketConfig {
+                tcp_keep_alive_idle: 17,
+                tcp_keep_alive_interval: 13,
+                happy_eyeballs: Some(p::transport::internet::HappyEyeballsConfig {
+                    interleave: 1,
+                    max_concurrent_try: 4,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = p::core::Config {
+            inbound: vec![p::core::InboundHandlerConfig {
+                receiver_settings: Some(TypedMessage::pack(&p::app::proxyman::ReceiverConfig {
+                    port_list: Some(p::common::net::PortList {
+                        range: vec![p::common::net::PortRange {
+                            from: 10800,
+                            to: 10800,
+                        }],
+                    }),
+                    stream_settings: Some(stream.clone()),
+                    ..Default::default()
+                })),
+                proxy_settings: Some(TypedMessage::pack(&p::proxy::socks::ServerConfig::default())),
+                ..Default::default()
+            }],
+            outbound: vec![p::core::OutboundHandlerConfig {
+                proxy_settings: Some(TypedMessage::pack(&p::proxy::freedom::Config::default())),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let native = crate::config::protobuf::from_bytes(&config.encode_to_vec()).unwrap();
+        native.validate().unwrap();
+        let encoded = to_core_config(&native).unwrap();
+        let receiver: p::app::proxyman::ReceiverConfig = encoded.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let roundtrip = receiver.stream_settings.unwrap();
+        assert_eq!(roundtrip, stream);
+    }
+
+    #[test]
+    fn source_wireguard_defaults_accounts_and_tun_projection() {
+        let secret = "11".repeat(32);
+        let public = "22".repeat(32);
+        let raw = json!({"secretKey":secret,"noKernelTun":true,"peers":[{
+            "publicKey":public,"endpoint":"127.0.0.1:51820","email":"peer@example.test","level":7
+        }]});
+        let client = wireguard_config(&raw, true).unwrap();
+        assert_eq!(client.mtu, 1420);
+        assert_eq!(client.endpoint, ["10.0.0.1", "fd59:7153:2388:b5fd::1"]);
+        assert_eq!(client.peers[0].allowed_ips, ["0.0.0.0/0", "::0/0"]);
+        assert!(client.users.is_empty());
+        let server = wireguard_config(&raw, false).unwrap();
+        assert!(server.peers.is_empty());
+        assert_eq!(server.users[0].email, "peer@example.test");
+        assert_eq!(server.users[0].level, 7);
+        assert_eq!(
+            server.users[0].account.as_ref().unwrap().r#type,
+            "xray.proxy.wireguard.PeerConfig"
+        );
+        let tun = roundtrip(
+            r#"{"inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"tun","settings":{
+            "name":"pb-fixture","mtu":1500,"gateway":["172.19.0.1/30"],"userLevel":3}}],
+            "outbounds":[{"protocol":"freedom"}]}"#,
+        );
+        assert_eq!(
+            tun.inbounds[0].settings["gateway"],
+            json!(["172.19.0.1/30"])
+        );
+        assert_eq!(tun.inbounds[0].settings["userLevel"], 3);
+    }
+
+    #[test]
+    fn dns_legacy_order_and_modern_qtype_projection_follow_source() {
+        let value =
+            dns_proxy_config(&json!({"nonIPQuery":"reject","blockTypes":[15,16],"userLevel":2}))
+                .unwrap();
+        assert_eq!(
+            value
+                .rule
+                .iter()
+                .map(|rule| rule.action)
+                .collect::<Vec<_>>(),
+            [2, 3, 2]
+        );
+        assert_eq!(value.rule[0].r_code, 5);
+        assert_eq!(value.rule[1].q_type, [1, 28]);
+        assert_eq!(value.rule[2].r_code, 5);
+        let legacy_zero = roundtrip(
+            r#"{"outbounds":[{"protocol":"dns","settings":{"nonIPQuery":"skip","blockTypes":[0,15]}}]}"#,
+        );
+        assert_eq!(
+            legacy_zero.outbounds[0].settings["rules"][0]["_qTypes"],
+            json!([0, 15])
+        );
+        let decoded = roundtrip(
+            r#"{"outbounds":[{"protocol":"dns","settings":{
+            "rules":[{"action":"return","qType":"15-16,255","domain":"domain:blocked.test","rCode":5},
+            {"action":"hijack","qType":"1,28"},{"action":"direct"}],"rewriteNetwork":"tcp","rewriteAddress":"127.0.0.1","rewritePort":5353}}]}"#,
+        );
+        assert_eq!(
+            decoded.outbounds[0].settings["rules"][0]["qType"],
+            "15,16,255"
+        );
+        assert_eq!(
+            decoded.outbounds[0].settings["rules"][0]["domain"],
+            json!(["domain:blocked.test"])
+        );
+        assert_eq!(decoded.outbounds[0].settings["rewritePort"], 5353);
+    }
 
     #[test]
     fn socks_inbound_and_freedom_outbound_roundtrip() {
@@ -2542,14 +3764,14 @@ mod tests {
         assert_eq!(legacy.protocol, "shadowsocks");
         assert_eq!(legacy.settings["clients"][0]["method"], "aes-256-gcm");
         assert_eq!(legacy.settings["clients"][0]["password"], "legacy-fixture");
-        assert_eq!(legacy.settings["network"], "tcp,udp");
+        assert_eq!(legacy.settings["network"], json!(["tcp", "udp"]));
         let ss2022 = &decoded.inbounds[3];
         assert_eq!(ss2022.protocol, "shadowsocks");
         assert_eq!(ss2022.settings["method"], "2022-blake3-aes-256-gcm");
         assert_eq!(ss2022.settings["password"], key2022);
         assert_eq!(ss2022.settings["email"], "ss22@example.test");
-        assert_eq!(ss2022.settings["level"], 2);
-        assert_eq!(ss2022.settings["network"], "tcp");
+        assert_eq!(ss2022.settings["level"], 0);
+        assert_eq!(ss2022.settings["network"], json!(["tcp"]));
         let out = &decoded.outbounds[0];
         assert_eq!(out.protocol, "vmess");
         assert_eq!(
@@ -2907,6 +4129,220 @@ mod tests {
 
     /// One named rejection per JSON surface the decoder envelope excludes.
     #[test]
+    fn runtime_features_roundtrip_through_protobuf() {
+        let decoded = roundtrip(
+            r#"{
+            "api":{"tag":"api","listen":"127.0.0.1:10085","services":["HandlerService","RoutingService","ReflectionService"]},
+            "inbounds":[{"listen":"127.0.0.1","port":"10800-10802","protocol":"socks",
+                "sniffing":{"enabled":true,"destOverride":["http","tls"],"domainsExcluded":["full:skip.example"],"ipsExcluded":["10.0.0.0/8"]}}],
+            "outbounds":[{"tag":"proxy","protocol":"socks","settings":{"address":"127.0.0.1","port":10808},
+                "mux":{"enabled":true,"concurrency":4,"xudpConcurrency":2,"xudpProxyUDP443":"allow"}}],
+            "routing":{"balancers":[{"tag":"pool","selector":["proxy"],"strategy":{"type":"roundrobin"}}],
+                "rules":[{"balancerTag":"pool","protocol":["http","tls"]}]}
+        }"#,
+        );
+        assert_eq!(
+            decoded.api.unwrap().services,
+            ["HandlerService", "RoutingService", "ReflectionService"]
+        );
+        assert_eq!(decoded.inbounds[0].port.ports(), [10800, 10801, 10802]);
+        let sniffing = decoded.inbounds[0].sniffing.as_ref().unwrap();
+        assert_eq!(sniffing.domains_excluded, ["full:skip.example"]);
+        assert_eq!(sniffing.ips_excluded, ["10.0.0.0/8"]);
+        let mux = decoded.outbounds[0].mux.as_ref().unwrap();
+        assert!(mux.enabled);
+        assert_eq!((mux.concurrency, mux.xudp_concurrency), (4, 2));
+        assert_eq!(mux.xudp_proxy_udp443, "allow");
+        assert_eq!(decoded.routing.rules[0].balancer_tag, "pool");
+        assert_eq!(decoded.routing.rules[0].protocol, ["http", "tls"]);
+        assert_eq!(
+            decoded.routing.balancers[0].strategy,
+            crate::router::balancer::Strategy::RoundRobin
+        );
+    }
+
+    #[test]
+    fn leastload_reverse_burst_and_fakedns_roundtrip() {
+        let decoded = roundtrip(
+            r#"{
+            "outbounds":[{"tag":"proxy","protocol":"freedom"}],
+            "reverse":{"portals":[{"tag":"portal","domain":"reverse.example"}]},
+            "burstObservatory":{"subjectSelector":["proxy"],"pingConfig":{"destination":"http://probe.example/","interval":"30s","sampling":3,"timeout":"4s","httpMethod":"GET"}},
+            "fakeDns":[{"ipPool":"198.18.0.0/15","poolSize":32768},{"ipPool":"2001:2::/48","poolSize":32768}],
+            "routing":{"balancers":[{"tag":"pool","selector":["proxy"],"strategy":{"type":"leastload","settings":{"expected":2,"baselines":["10ms","50ms"],"maxRTT":"1s","tolerance":0.25,"costs":[{"match":"proxy","value":2}]}}}],"rules":[{"balancerTag":"pool","network":"tcp,udp"}]}
+        }"#,
+        );
+        assert_eq!(
+            decoded.reverse.unwrap()["portals"][0]["domain"],
+            "reverse.example"
+        );
+        let burst = decoded.burst_observatory.unwrap();
+        assert_eq!(burst["pingConfig"]["interval"], "30000000000ns");
+        assert_eq!(burst["pingConfig"]["sampling"], 3);
+        let pools = decoded.fake_dns.unwrap();
+        assert_eq!(pools.pools.len(), 2);
+        let encoded = serde_json::to_value(&pools).unwrap();
+        let reloaded: crate::dns::fakedns::FakeDnsSettings =
+            serde_json::from_value(encoded).unwrap();
+        assert_eq!(reloaded.pools[1].ip_pool, "2001:2::/48");
+        let crate::router::balancer::Strategy::LeastLoad(settings) =
+            &decoded.routing.balancers[0].strategy
+        else {
+            panic!("leastload lost");
+        };
+        assert_eq!(settings.baselines, [10_000_000, 50_000_000]);
+        assert_eq!(settings.max_rtt, 1_000_000_000);
+        assert_eq!(settings.costs[0].value, 2.0);
+    }
+
+    #[test]
+    fn disabled_mux_preserves_configuration() {
+        let decoded = roundtrip(
+            r#"{"outbounds":[{"protocol":"freedom","mux":{"enabled":false,"concurrency":-1,"xudpConcurrency":-1,"xudpProxyUDP443":"skip"}}]}"#,
+        );
+        let mux = decoded.outbounds[0].mux.as_ref().unwrap();
+        assert!(!mux.enabled);
+        assert_eq!((mux.concurrency, mux.xudp_concurrency), (-1, -1));
+        assert_eq!(mux.xudp_proxy_udp443, "skip");
+    }
+
+    #[test]
+    fn unix_listener_protobuf_representation_is_lossless() {
+        // Encoding is platform-independent; runtime validation on Windows
+        // still reports that a Unix build is required.
+        let config = Config::from_json(r#"{"inbounds":[{"listen":"/tmp/xray-protobuf.sock,0600","port":0,"protocol":"dokodemo-door","settings":{"address":"example.test","port":443}}],"outbounds":[{"protocol":"freedom"}]}"#).unwrap();
+        let decoded = crate::config::protobuf::from_bytes(&to_bytes(&config).unwrap()).unwrap();
+        assert_eq!(
+            decoded.inbounds[0].listen.to_string(),
+            "/tmp/xray-protobuf.sock,0600"
+        );
+        assert_eq!(decoded.inbounds[0].port.ports(), [0]);
+    }
+
+    #[test]
+    fn dns_app_roundtrip_preserves_hosts_filters_and_optional_cache_overrides() {
+        let decoded = roundtrip(
+            r##"{
+            "dns":{"servers":[{"address":"1.1.1.1","port":5353,"domains":["domain:example.test"],
+                "expectedIPs":["*","1.0.0.0/8"],"unexpectedIPs":["10.0.0.0/8"],"clientIp":"192.0.2.1",
+                "queryStrategy":"UseIPv4","disableCache":false,"serveStale":true,"serveExpiredTTL":45,"timeoutMs":1200,"skipFallback":true},
+                "https+local://1.1.1.1/dns-query"],
+                "hosts":{"a.example.test":["192.0.2.2","2001:db8::2"],"domain:b.example.test":"alias.example.test","empty.example.test":[],"blocked.example.test":"#3"},
+                "tag":"dns","clientIp":"192.0.2.10","disableCache":true,"serveStale":true,"serveExpiredTTL":60,"queryStrategy":"UseIP"},
+            "outbounds":[{"protocol":"freedom"}]
+        }"##,
+        );
+        let dns = decoded.dns.unwrap();
+        let hosts: Vec<(String, Value)> =
+            serde_json::from_value(dns["_hostEntries"].clone()).unwrap();
+        let hosts: std::collections::BTreeMap<_, _> = hosts.into_iter().collect();
+        assert_eq!(dns["servers"][0]["expectedIPs"], json!(["1.0.0.0/8", "*"]));
+        assert_eq!(dns["servers"][0]["disableCache"], false);
+        assert!(dns["servers"][1]["disableCache"].is_null());
+        assert_eq!(dns["servers"][0]["clientIp"], "192.0.2.1");
+        assert_eq!(
+            hosts["full:a.example.test"],
+            json!(["192.0.2.2", "2001:db8::2"])
+        );
+        assert_eq!(hosts["domain:b.example.test"], "alias.example.test");
+        assert_eq!(hosts["full:blocked.example.test"], "#3");
+        assert_eq!(dns["serveExpiredTTL"], 60);
+        assert_eq!(dns["servers"][0]["port"], 5353);
+    }
+
+    #[test]
+    fn tls_verification_and_explicit_key_log_roundtrip() {
+        let pin = "ab".repeat(32);
+        let openssl_pin = std::iter::repeat_n("AB", 32).collect::<Vec<_>>().join(":");
+        let config = Config::from_json(&format!(r#"{{"outbounds":[{{"protocol":"socks","settings":{{"address":"127.0.0.1","port":443}},
+            "streamSettings":{{"security":"tls","tlsSettings":{{"pinnedPeerCertSha256":"{openssl_pin}","verifyPeerCertByName":"a.example.test,b.example.test","masterKeyLog":"none"}}}}}}]}}"#)).unwrap();
+        let bytes = to_bytes(&config).unwrap();
+        let proto = p::core::Config::decode(bytes.as_slice()).unwrap();
+        let sender: p::app::proxyman::SenderConfig = proto.outbound[0]
+            .sender_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let tls: p::transport::internet::tls::Config =
+            sender.stream_settings.unwrap().security_settings[0]
+                .unpack()
+                .unwrap();
+        assert_eq!(tls.pinned_peer_cert_sha256, vec![vec![0xab; 32]]);
+        assert_eq!(
+            tls.verify_peer_cert_by_name,
+            ["a.example.test", "b.example.test"]
+        );
+        let decoded = crate::config::protobuf::from_bytes(&bytes).unwrap();
+        let settings = decoded.outbounds[0]
+            .stream_settings
+            .tls_settings
+            .as_ref()
+            .unwrap();
+        assert_eq!(settings["pinnedPeerCertSha256"], pin);
+        assert_eq!(
+            settings["verifyPeerCertByName"],
+            "a.example.test,b.example.test"
+        );
+        decoded.validate().unwrap();
+    }
+
+    #[test]
+    fn reality_server_protobuf_preserves_authentication_policy() {
+        let private_key = URL_SAFE_NO_PAD.encode([7; 32]);
+        let decoded = roundtrip(&format!(
+            r#"{{
+            "inbounds":[{{"listen":"127.0.0.1","port":10800,"protocol":"vless","settings":{{"decryption":"none","clients":[{{"id":"{ID}"}}]}},
+            "streamSettings":{{"security":"reality","realitySettings":{{"target":"127.0.0.1:443","serverNames":["example.test"],"privateKey":"{private_key}","shortIds":["01","aabbccdd"],"maxTimeDiff":60000,"minClientVer":"1.2.3","maxClientVer":"26.9.9","xver":1}}}}}}],
+            "outbounds":[{{"protocol":"freedom"}}]
+        }}"#
+        ));
+        let reality = decoded.inbounds[0]
+            .stream_settings
+            .reality_settings
+            .as_ref()
+            .unwrap();
+        assert_eq!(reality["dest"], "127.0.0.1:443");
+        assert_eq!(reality["privateKey"], private_key);
+        assert_eq!(reality["minClientVer"], "1.2.3");
+        assert_eq!(reality["maxClientVer"], "26.9.9");
+        assert_eq!(
+            reality["shortIds"],
+            json!(["0100000000000000", "aabbccdd00000000"])
+        );
+        assert_eq!(reality["maxTimeDiff"], 60000);
+        assert_eq!(reality["xver"], 1);
+    }
+
+    #[test]
+    fn issuer_certificate_protobuf_preserves_usage_and_chain_policy() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let certificate = params.self_signed(&key).unwrap();
+        let config = Config::from_json(&serde_json::to_string(&json!({
+            "inbounds":[{"listen":"127.0.0.1","port":10800,"protocol":"socks",
+                "streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"usage":"issue","buildChain":true,
+                    "certificate":certificate.pem().lines().collect::<Vec<_>>(),"key":key.serialize_pem().lines().collect::<Vec<_>>()}]}}}],
+            "outbounds":[{"protocol":"freedom"}]
+        })).unwrap()).unwrap();
+        config.validate().unwrap();
+        let decoded = crate::config::protobuf::from_bytes(&to_bytes(&config).unwrap()).unwrap();
+        decoded.validate().unwrap();
+        let cert = &decoded.inbounds[0]
+            .stream_settings
+            .tls_settings
+            .as_ref()
+            .unwrap()["certificates"][0];
+        assert_eq!(cert["usage"], "issue");
+        assert_eq!(cert["buildChain"], true);
+    }
+
+    #[test]
     fn rejects_outside_the_decoder_envelope() {
         let cases: Vec<(&str, &str)> = vec![
             // Inbound shapes.
@@ -2919,28 +4355,8 @@ mod tests {
                 "followRedirect",
             ),
             (
-                r#"{"inbounds":[{"listen":"127.0.0.1","port":1,"protocol":"hysteria","settings":{},"streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{}}}],"outbounds":[{"protocol":"freedom"}]}"#,
-                "hysteria",
-            ),
-            (
-                r#"{"inbounds":[{"listen":"127.0.0.1","port":1,"protocol":"tun","settings":{"name":"x","gateway":["172.19.0.1/30"],"mtu":1500}}],"outbounds":[{"protocol":"freedom"}]}"#,
-                "tun",
-            ),
-            (
-                r#"{"inbounds":[{"listen":"127.0.0.1","port":1,"protocol":"wireguard","settings":{}}],"outbounds":[{"protocol":"freedom"}]}"#,
-                "wireguard",
-            ),
-            (
-                r#"{"inbounds":[{"listen":"127.0.0.1","port":1,"protocol":"dns","settings":{}}],"outbounds":[{"protocol":"freedom"}]}"#,
-                "dns inbound",
-            ),
-            (
-                r#"{"inbounds":[{"listen":"/tmp/x.sock","port":0,"protocol":"dokodemo-door","settings":{"address":"d","port":1}}],"outbounds":[{"protocol":"freedom"}]}"#,
-                "unix listen",
-            ),
-            (
-                r#"{"inbounds":[{"listen":"127.0.0.1","port":"3000-4000","protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}]}"#,
-                "exactly one port",
+                r#"{"inbounds":[{"listen":"127.0.0.1","port":1,"protocol":"tun","settings":{"name":"x","gateway":["172.19.0.1/30"],"mtu":1500,"dns":["1.1.1.1"]}}],"outbounds":[{"protocol":"freedom"}]}"#,
+                "not implemented",
             ),
             (
                 r#"{"inbounds":[{"listen":"127.0.0.1","port":1,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"407b5891-80b8-4f87-b899-6f82e3a17025","encryption":"x"}]}}],"outbounds":[{"protocol":"freedom"}]}"#,
@@ -2951,30 +4367,6 @@ mod tests {
                 "experiments",
             ),
             // Outbound shapes.
-            (
-                r#"{"outbounds":[{"protocol":"masque","settings":{"address":"m","port":1},"streamSettings":{"network":"masque","security":"tls","masqueSettings":{}}}]}"#,
-                "masque",
-            ),
-            (
-                r#"{"outbounds":[{"protocol":"dns","settings":{}}]}"#,
-                "dns outbound",
-            ),
-            (
-                r#"{"outbounds":[{"protocol":"loopback","settings":{}}]}"#,
-                "loopback",
-            ),
-            (
-                r#"{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":"x","address":["10.0.0.1"],"peers":[]}}]}"#,
-                "wireguard",
-            ),
-            (
-                r#"{"outbounds":[{"protocol":"freedom","mux":{"enabled":true}}]}"#,
-                "mux",
-            ),
-            (
-                r#"{"outbounds":[{"protocol":"shadowsocks","settings":{"address":"s","port":1,"method":"xchacha20-poly1305","password":"x"}}]}"#,
-                "XCHACHA20",
-            ),
             (
                 r#"{"outbounds":[{"protocol":"shadowsocks","settings":{"address":"s","port":1,"method":"2022-blake3-aes-256-gcm","password":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","email":"a@b"}}]}"#,
                 "email",
@@ -2988,18 +4380,6 @@ mod tests {
                 "fragment",
             ),
             // Stream settings.
-            (
-                r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{}}}]}"#,
-                "hysteria transport",
-            ),
-            (
-                r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"tcp","finalmask":{"quicParams":{}}}}]}"#,
-                "finalmask",
-            ),
-            (
-                r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"tcp","tcpSettings":{"header":{"type":"none"}}}}]}"#,
-                "tcpSettings",
-            ),
             (
                 r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"ws","security":"tls","wsSettings":{"acceptProxyProtocol":true}}}]}"#,
                 "acceptProxyProtocol",
@@ -3020,10 +4400,6 @@ mod tests {
                 r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"xhttp","xhttpSettings":{"xPaddingBytes":"100-0"}}}]}"#,
                 "zero upper bound",
             ),
-            (
-                r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"tcp","security":"reality","realitySettings":{"dest":"x:443","serverNames":["a"],"privateKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","shortIds":["01"]}}}]}"#,
-                "dest",
-            ),
             // TLS fields the decoder or the runtime does not carry.
             (
                 r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"security":"tls","tlsSettings":{"echServerKeys":"x"}}}]}"#,
@@ -3034,64 +4410,16 @@ mod tests {
                 "pinnedPeerCertSha256",
             ),
             (
-                r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"security":"tls","tlsSettings":{"verifyPeerCertByName":"x"}}}]}"#,
-                "verifyPeerCertByName",
-            ),
-            (
                 r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"security":"tls","tlsSettings":{"allowInsecure":true}}}]}"#,
                 "allowInsecure",
-            ),
-            (
-                r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificate":["x"],"usage":"issue"}]}}}]}"#,
-                "issue",
             ),
             (
                 r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificate":["x"],"ocspStapling":5}]}}}]}"#,
                 "ocspStapling",
             ),
             // Sniffing exclusions.
-            (
-                r#"{"inbounds":[{"listen":"127.0.0.1","port":1,"protocol":"socks","settings":{},"sniffing":{"enabled":true,"domainsExcluded":["a.com"]}}],"outbounds":[{"protocol":"freedom"}]}"#,
-                "domainsExcluded",
-            ),
-            (
-                r#"{"inbounds":[{"listen":"127.0.0.1","port":1,"protocol":"socks","settings":{},"sniffing":{"enabled":true,"ipsExcluded":["10.0.0.0/8"]}}],"outbounds":[{"protocol":"freedom"}]}"#,
-                "ipsExcluded",
-            ),
             // Routing surface.
-            (
-                r#"{"routing":{"domainStrategy":"IPIfNonMatch"},"outbounds":[{"protocol":"freedom"}]}"#,
-                "domainStrategy",
-            ),
-            (
-                r#"{"routing":{"balancers":[{"tag":"b","selector":["a"],"strategy":{"type":"random"}}]},"outbounds":[{"protocol":"freedom"}]}"#,
-                "balancers",
-            ),
-            (
-                r#"{"routing":{"rules":[{"type":"field","balancerTag":"b"}]},"outbounds":[{"protocol":"freedom"}]}"#,
-                "balancerTag",
-            ),
-            (
-                r#"{"routing":{"rules":[{"type":"field","outboundTag":"direct","protocol":["http"]}]},"outbounds":[{"protocol":"freedom"}]}"#,
-                "protocol",
-            ),
             // Root apps without a decoder arm.
-            (
-                r#"{"dns":{"servers":["1.1.1.1"]},"outbounds":[{"protocol":"freedom"}]}"#,
-                "dns",
-            ),
-            (
-                r#"{"reverse":{"portals":[{"tag":"p","domain":"d"}]},"outbounds":[{"protocol":"freedom"}]}"#,
-                "reverse",
-            ),
-            (
-                r#"{"burstObservatory":{"subjectSelector":["a"],"pingConfig":{}},"outbounds":[{"protocol":"freedom"}]}"#,
-                "burstObservatory",
-            ),
-            (
-                r#"{"fakeDns":{"ipPool":"198.18.0.0/15","poolSize":32768},"outbounds":[{"protocol":"freedom"}]}"#,
-                "fakeDns",
-            ),
             (
                 r#"{"metrics":{"tag":"m","listen":"127.0.0.1:1"},"outbounds":[{"protocol":"freedom"}]}"#,
                 "metrics",
@@ -3101,18 +4429,10 @@ mod tests {
                 "version",
             ),
             (
-                r#"{"geodata":{"cron":"0 0 * * *"},"outbounds":[{"protocol":"freedom"}]}"#,
-                "geodata",
-            ),
-            (
                 r#"{"env":{"XRAY_LOCATION_ASSET":"."},"outbounds":[{"protocol":"freedom"}]}"#,
                 "env",
             ),
             // API services without a decoder arm.
-            (
-                r#"{"api":{"tag":"api","listen":"127.0.0.1:1","services":["HandlerService"]},"outbounds":[{"protocol":"freedom"}]}"#,
-                "HandlerService",
-            ),
         ];
         for (json, expected) in cases {
             rejection(json, expected);

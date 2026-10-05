@@ -5,18 +5,19 @@
 //! shared authenticated QUIC session per hysteria outbound (Go's
 //! clientManager cache).
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc};
 
-use anyhow::{Context as _, Result};
-use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time::timeout};
+use anyhow::{Context as _, Result, ensure};
+use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Dispatcher, accounting::CountedStream, sniffing::SniffingRequest, udp, udp::DispatchAction,
+    Dispatcher, accounting::CountedStream, fixed_udp_runtime::Relay, sniffing::SniffingRequest, udp,
 };
 use crate::{
     address::Destination,
     config::{Inbound, Outbound},
+    mux::{Network, Target},
     protocol::{
         self,
         hysteria_runtime::{
@@ -29,57 +30,10 @@ use crate::{
     },
 };
 
-/// One connected relay socket toward an admitted UDP endpoint, with a pump
-/// that returns remote replies to the session loop (plain_udp's Peer shape;
-/// hysteria replies are bare payloads, so no client identity rides along).
-struct RelayPeer {
-    socket: Arc<UdpSocket>,
-    stop: CancellationToken,
-}
-
-impl RelayPeer {
-    fn new(replies: mpsc::Sender<Vec<u8>>) -> Self {
-        let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind a hysteria relay socket");
-        socket
-            .set_nonblocking(true)
-            .expect("non-blocking hysteria relay socket");
-        let socket = Arc::new(UdpSocket::from_std(socket).expect("register relay socket"));
-        let stop = CancellationToken::new();
-        let pump_socket = Arc::clone(&socket);
-        let pump_replies = replies.clone();
-        let pump_stop = stop.clone();
-        tokio::spawn(async move {
-            let mut buffer = vec![0u8; 65_535];
-            loop {
-                let received = tokio::select! {
-                    biased;
-                    _ = pump_stop.cancelled() => return,
-                    received = timeout(Duration::from_secs(300), pump_socket.recv_from(&mut buffer)) => received,
-                };
-                match received {
-                    Ok(Ok((size, _))) => {
-                        if pump_replies.send(buffer[..size].to_vec()).await.is_err() {
-                            return;
-                        }
-                    }
-                    _ => return,
-                }
-            }
-        });
-        Self { socket, stop }
-    }
-}
-
-impl Drop for RelayPeer {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
-
 /// The runtime's dispatch seam over one hysteria inbound: TCP streams run the
 /// same post-handshake dispatch as every other inbound (routing, sniffing,
-/// stats, relay), UDP sessions dispatch each datagram through the UDP routing
-/// dispatcher exactly like the legacy Shadowsocks and dokodemo listeners.
+/// stats, relay). Each UDP session retains its first selected link, as Go
+/// DispatchLink does, and owns its relay/accounting/cancellation lifetime.
 struct RuntimeSeam {
     dispatcher: Arc<Dispatcher>,
     inbound: Arc<Inbound>,
@@ -110,6 +64,7 @@ impl HysteriaDispatch for RuntimeSeam {
                 destination,
                 user: user.map(|user| user.email).unwrap_or_default(),
                 initial_payload: Vec::new(),
+                attributes: Default::default(),
                 reply: protocol::Reply::None,
             };
             let stream = match &dispatcher.stats {
@@ -131,6 +86,7 @@ impl HysteriaDispatch for RuntimeSeam {
                 request,
                 None,
                 sniff.as_ref().cloned(),
+                false,
             )
             .await
         })
@@ -138,112 +94,87 @@ impl HysteriaDispatch for RuntimeSeam {
 
     fn dispatch_udp(&self, session: UdpDispatch) -> HysteriaDispatchFuture {
         let UdpDispatch {
+            destination,
             source,
             user,
-            packets,
+            mut packets,
             responses,
-            ..
         } = session;
         let dispatcher = Arc::clone(&self.dispatcher);
         let tag = Arc::clone(&self.tag);
+        let stop = self.cancel.child_token();
+        let bound = self.bound;
         Box::pin(async move {
+            let level = user.as_ref().map_or(0, |user| user.level);
+            let email = user.map(|user| user.email).unwrap_or_default();
+            let policy = dispatcher.policy.for_level(level);
+            let idle = policy.timeouts.connection_idle;
+            ensure!(!idle.is_zero(), "hysteria UDP inactivity timeout");
+            let user_stats = dispatcher
+                .stats
+                .as_ref()
+                .map(|stats| {
+                    stats.user_session(&email, &super::source_ip_string(source), policy.stats)
+                })
+                .unwrap_or_default();
             let udp = dispatcher
                 .udp
                 .as_ref()
-                .context("hysteria UDP dispatcher unavailable")?
-                .clone();
-            let user_tag: Arc<str> = Arc::from(user.map(|user| user.email).unwrap_or_default());
-            // The bounded reply queue mirrors plain_udp's listener loop; the
-            // session's own idle timeout (hysteriaSettings) governs its
-            // lifetime inside the endpoint.
-            let (replies_tx, mut replies_rx) = mpsc::channel::<Vec<u8>>(64);
-            let mut peers: HashMap<SocketAddr, RelayPeer> = HashMap::new();
-            let mut xudp_pumps = JoinSet::new();
-            let stop = CancellationToken::new();
-            let mut packets = packets;
-            let result = loop {
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => break Ok(()),
-                    reply = replies_rx.recv() => {
-                        let Some(reply) = reply else { continue };
-                        tokio::select! {
-                            _ = stop.cancelled() => break Ok(()),
-                            sent = responses.send(reply) => {
-                                if sent.is_err() {
-                                    break Ok(());
-                                }
-                            }
-                        }
+                .context("hysteria UDP dispatcher unavailable")?;
+            let target = Target::from_destination(Network::Udp, &destination);
+            let (activity, mut changes) = watch::channel(Instant::now());
+            let expiry = async {
+                loop {
+                    let deadline = *changes.borrow_and_update() + idle;
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => return,
+                        changed = changes.changed() => if changed.is_err() { return },
                     }
-                    completed = xudp_pumps.join_next(), if !xudp_pumps.is_empty() => {
-                        if completed.is_some() {
-                            // The lease closed; its replies already flowed.
+                }
+            };
+            let exchange = async {
+                let Some((_, first)) = packets.recv().await else {
+                    return Ok(());
+                };
+                let context = udp::DispatchContext {
+                    session: Some(udp::SessionMetadata::proxy("hysteria", level, Some(bound))),
+                    destination,
+                    source,
+                    inbound_tag: tag,
+                    user: email.into(),
+                    network: "udp",
+                };
+                let relay =
+                    Relay::from_action(udp.dispatch_link(context, &first, "hysteria").await?)
+                        .await?;
+                relay.send(&target, &first).await?;
+                user_stats.traffic.add_uplink(first.len());
+                activity.send_replace(Instant::now());
+                let mut buffer = vec![0; 65_535];
+                loop {
+                    tokio::select! {
+                        packet = packets.recv() => {
+                            let Some((_, packet)) = packet else { return Ok(()) };
+                            relay.send(&target, &packet).await?;
+                            user_stats.traffic.add_uplink(packet.len());
+                            activity.send_replace(Instant::now());
                         }
-                    }
-                    packet = packets.recv() => {
-                        let Some((destination, payload)) = packet else { break Ok(()) };
-                        let action = udp
-                            .dispatch(udp::DispatchContext {
-                                destination: destination.clone(),
-                                source,
-                                inbound_tag: Arc::clone(&tag),
-                                user: Arc::clone(&user_tag),
-                                network: "udp",
-                            })
-                            .await;
-                        let action = match action {
-                            Ok(action) => action,
-                            Err(error) => {
-                                tracing::debug!(%error, "hysteria UDP dispatch failed");
-                                continue;
-                            }
-                        };
-                        match action {
-                            DispatchAction::Drop => continue,
-                            DispatchAction::Direct(target)
-                            | DispatchAction::TrackedDirect { target, .. } => {
-                                if !udp::valid_endpoint(target) {
-                                    continue;
-                                }
-                                let peer = peers
-                                    .entry(target)
-                                    .or_insert_with(|| RelayPeer::new(replies_tx.clone()));
-                                let _ = peer.socket.send_to(&payload, target).await;
-                            }
-                            DispatchAction::Xudp { lease } => {
-                                // One pump per lease feeds the session's
-                                // replies; the packet rides the carrier.
-                                let sender = responses.clone();
-                                let pump_stop = stop.clone();
-                                let send_lease = lease.clone();
-                                xudp_pumps.spawn(async move {
-                                    loop {
-                                        let reply = tokio::select! {
-                                            biased;
-                                            _ = pump_stop.cancelled() => return,
-                                            reply = send_lease.recv() => reply,
-                                        };
-                                        let Some((_target, payload)) = reply else { return };
-                                        if sender.send(payload).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                });
-                                let target = crate::mux::Target::from_destination(
-                                    crate::mux::Network::Udp,
-                                    &destination,
-                                );
-                                let _ = lease.send(target, &payload).await;
-                            }
+                        packet = relay.recv(&mut buffer) => {
+                            let Some(packet) = packet? else { return Ok(()) };
+                            let size = packet.len();
+                            if responses.send(packet).await.is_err() { return Ok(()) }
+                            user_stats.traffic.add_downlink(size);
+                            activity.send_replace(Instant::now());
                         }
                     }
                 }
             };
-            stop.cancel();
-            peers.clear();
-            xudp_pumps.abort_all();
-            result
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => Ok(()),
+                _ = expiry => Ok(()),
+                result = exchange => result,
+            }
         })
     }
 }
@@ -255,6 +186,7 @@ impl HysteriaDispatch for RuntimeSeam {
 pub(super) fn bind_inbound(
     raw: &crate::config::InboundConfig,
     users: &[crate::protocol::hysteria_runtime::HysteriaUser],
+    validator: Arc<crate::protocol::hysteria_runtime::HysteriaUserValidator>,
     port: u16,
 ) -> Result<HysteriaEndpointListener> {
     let transport_settings =
@@ -279,6 +211,7 @@ pub(super) fn bind_inbound(
     let quic = raw.stream_settings.quic_params()?;
     let options = crate::transport::hysteria_endpoint::HysteriaServerOptions {
         users: users.to_vec(),
+        validator: Some(validator),
         auth: transport_settings.auth.clone(),
         masquerade: transport_settings.masquerade.compile()?,
         udp_idle_timeout: transport_settings.udp_idle_timeout(),
@@ -324,43 +257,329 @@ pub(super) async fn serve(
 /// One shared authenticated QUIC session per hysteria outbound (Go's
 /// clientManager cache keyed by the outbound's dialer).
 pub(super) struct HysteriaPool {
-    entries: Vec<(usize, Arc<HysteriaOutbound>)>,
+    entries: std::sync::Mutex<Vec<HysteriaEntry>>,
+}
+
+struct HysteriaEntry {
+    dialer: std::sync::Weak<HysteriaClientDialer>,
+    manager: std::sync::Weak<HysteriaOutbound>,
 }
 
 impl HysteriaPool {
     pub(super) fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Default::default(),
         }
     }
 
-    /// Seed from the compiled outbounds (the dialer Arc identity keys the
-    /// pool; establish passes the same Arc from the same list).
-    pub(super) fn seed(&mut self, outbound: &Outbound) {
-        if let Outbound::Hysteria { dialer } = outbound {
-            self.entries.push((
-                Arc::as_ptr(dialer) as usize,
-                Arc::new(HysteriaOutbound::new(dialer.as_ref().clone())),
-            ));
+    /// Only published/default-restored specs are seeded. Rejected additions
+    /// never leave an owning manager or permanent weak-entry history behind.
+    pub(super) fn seed(&self, spec: &super::outbound_registry::OutboundDialSpec) {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries
+            .retain(|entry| entry.dialer.strong_count() != 0 && entry.manager.strong_count() != 0);
+        let (Some(Outbound::Hysteria { dialer }), Some(manager)) = (&spec.protocol, &spec.hysteria)
+        else {
+            return;
+        };
+        if entries.iter().any(|entry| {
+            entry
+                .dialer
+                .upgrade()
+                .is_some_and(|existing| Arc::ptr_eq(&existing, dialer))
+        }) {
+            return;
         }
+        entries.push(HysteriaEntry {
+            dialer: Arc::downgrade(dialer),
+            manager: Arc::downgrade(manager),
+        });
     }
 
-    /// Open one proxy stream on the outbound's shared authenticated session.
     pub(super) async fn connect(
         &self,
         dialer: &Arc<HysteriaClientDialer>,
         target: &Destination,
     ) -> Result<(BoxStream, SocketAddr)> {
-        let key = Arc::as_ptr(dialer) as usize;
-        let outbound = self
-            .entries
-            .iter()
-            .find(|(existing, _)| *existing == key)
-            .map(|(_, outbound)| Arc::clone(outbound))
-            .context("the hysteria outbound pool was not seeded for this dialer")?;
+        let outbound = self.outbound(dialer)?;
         let stream = outbound.open_stream(target).await?;
-        // Go reports the QUIC endpoint's address; the masque outbound uses
-        // the unspecified endpoint the same way.
-        Ok((Box::new(stream), SocketAddr::from(([0, 0, 0, 0], 0))))
+        // Manager Drop closes its QUIC connection. An admitted TCP stream owns
+        // it independently of registration/spec lifetime, as UDP sessions do.
+        Ok((
+            super::outbound_registry::retain_stream(Box::new(stream), outbound),
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+        ))
+    }
+
+    pub(super) fn outbound(
+        &self,
+        dialer: &Arc<HysteriaClientDialer>,
+    ) -> Result<Arc<HysteriaOutbound>> {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries
+            .retain(|entry| entry.dialer.strong_count() != 0 && entry.manager.strong_count() != 0);
+        entries
+            .iter()
+            .find_map(|entry| {
+                let identity = entry.dialer.upgrade()?;
+                if !Arc::ptr_eq(&identity, dialer) {
+                    return None;
+                }
+                entry.manager.upgrade()
+            })
+            .context("the hysteria outbound pool was not seeded for this dialer")
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::super::{
+        outbound_registry::OutboundDialSpec,
+        retirement_tests::{collected, dispatcher, raw, retire},
+    };
+    use super::*;
+    use crate::protocol::hysteria_runtime::{HysteriaInbound, HysteriaUser, client_dialer};
+    use crate::transport::hysteria::NativeCongestion;
+    use crate::transport::hysteria_endpoint::{HysteriaServerOptions, Masquerade};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+    use tokio_rustls::rustls;
+
+    struct Echo;
+    impl HysteriaDispatch for Echo {
+        fn dispatch_stream(&self, connection: TcpDispatch) -> HysteriaDispatchFuture {
+            Box::pin(async move {
+                let mut stream = connection.stream;
+                let mut buffer = [0; 512];
+                loop {
+                    let n = stream.read(&mut buffer).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    stream.write_all(&buffer[..n]).await?;
+                }
+                Ok(())
+            })
+        }
+        fn dispatch_udp(&self, session: UdpDispatch) -> HysteriaDispatchFuture {
+            Box::pin(async move {
+                let mut packets = session.packets;
+                while let Some((_, payload)) = packets.recv().await {
+                    session.responses.send(payload).await?;
+                }
+                Ok(())
+            })
+        }
+    }
+    async fn endpoint() -> (
+        Arc<HysteriaClientDialer>,
+        CancellationToken,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let options = HysteriaServerOptions {
+            users: vec![HysteriaUser {
+                auth: "retirement".into(),
+                level: 0,
+                email: "owner".into(),
+            }],
+            validator: None,
+            auth: String::new(),
+            masquerade: Masquerade::NotFound,
+            udp_idle_timeout: Duration::from_secs(60),
+            receive_bytes_per_second: 100_000,
+            congestion: NativeCongestion::QuinnNewReno,
+            quic: Default::default(),
+        };
+        let listener =
+            HysteriaEndpointListener::bind("127.0.0.1:0".parse().unwrap(), server, options)
+                .unwrap();
+        let address = listener.local_addr();
+        let stop = CancellationToken::new();
+        let task_stop = stop.clone();
+        let task = tokio::spawn(async move {
+            crate::protocol::hysteria_runtime::serve_until(
+                Arc::new(HysteriaInbound::new(Arc::new(Echo))),
+                listener,
+                &task_stop,
+            )
+            .await
+        });
+        let dialer = Arc::new(client_dialer(
+            &Destination::from(address),
+            "localhost",
+            client,
+            "retirement",
+            0,
+            NativeCongestion::QuinnNewReno,
+        ));
+        (dialer, stop, task)
+    }
+
+    #[tokio::test]
+    async fn weak_hysteria_cache_preserves_tcp_and_udp_generations_until_admitted_owners_end() {
+        timeout(Duration::from_secs(10), async {
+            let (dialer, stop, server) = endpoint().await;
+            let pool = HysteriaPool::new();
+            let old = OutboundDialSpec::new(
+                "mutable".into(),
+                Some(Outbound::Hysteria {
+                    dialer: dialer.clone(),
+                }),
+                Default::default(),
+                true,
+            );
+            let old_spec = Arc::downgrade(&old);
+            let old_manager = Arc::downgrade(old.hysteria.as_ref().unwrap());
+            pool.seed(&old);
+            let new_dialer = Arc::new(dialer.as_ref().clone());
+            let new = OutboundDialSpec::new(
+                "mutable".into(),
+                Some(Outbound::Hysteria {
+                    dialer: new_dialer.clone(),
+                }),
+                Default::default(),
+                false,
+            );
+            let new_manager = Arc::downgrade(new.hysteria.as_ref().unwrap());
+            pool.seed(&new);
+            assert!(!Arc::ptr_eq(
+                &pool.outbound(&dialer).unwrap(),
+                &pool.outbound(&new_dialer).unwrap()
+            ));
+            let target = Destination::new("198.51.100.9", 80).unwrap();
+            let mut admitted = pool.connect(&dialer, &target).await.unwrap().0;
+            let mut fresh = pool.connect(&new_dialer, &target).await.unwrap().0;
+            drop(old);
+            assert!(old_spec.upgrade().is_none());
+            assert!(
+                old_manager.upgrade().is_some(),
+                "TCP wrapper must retain manager after its spec retires"
+            );
+            for stream in [&mut admitted, &mut fresh] {
+                stream.write_all(b"live").await.unwrap();
+                let mut reply = [0; 4];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"live");
+            }
+            let (old_packets, old_receiver) = tokio::sync::mpsc::channel(4);
+            let (old_responses, mut old_replies) = tokio::sync::mpsc::channel(4);
+            let (new_packets, new_receiver) = tokio::sync::mpsc::channel(4);
+            let (new_responses, mut new_replies) = tokio::sync::mpsc::channel(4);
+            let old_owner = pool.outbound(&dialer).unwrap();
+            let new_owner = pool.outbound(&new_dialer).unwrap();
+            let old_target = target.clone();
+            let new_target = target.clone();
+            let old_task = tokio::spawn(async move {
+                old_owner
+                    .process_udp(&old_target, old_receiver, old_responses)
+                    .await
+            });
+            let new_task = tokio::spawn(async move {
+                new_owner
+                    .process_udp(&new_target, new_receiver, new_responses)
+                    .await
+            });
+            old_packets.send(b"old-id-one".to_vec()).await.unwrap();
+            assert_eq!(old_replies.recv().await.unwrap(), b"old-id-one");
+            new_packets.send(b"new-id-one".to_vec()).await.unwrap();
+            assert_eq!(new_replies.recv().await.unwrap(), b"new-id-one");
+            // Ending ID=1 on the old manager cannot touch the newer manager's
+            // independent connection/session table, even with the same tag.
+            old_task.abort();
+            let _ = old_task.await;
+            drop(old_packets);
+            drop(admitted);
+            drop(dialer);
+            collected(old_manager).await;
+            fresh.write_all(b"new").await.unwrap();
+            let mut reply = [0; 3];
+            fresh.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"new");
+            new_packets.send(b"after-old-drop".to_vec()).await.unwrap();
+            assert_eq!(new_replies.recv().await.unwrap(), b"after-old-drop");
+            drop(new);
+            drop(new_dialer);
+            assert!(new_manager.upgrade().is_some());
+            drop(fresh);
+            new_task.abort();
+            let _ = new_task.await;
+            drop(new_packets);
+            collected(new_manager).await;
+            let empty = OutboundDialSpec::new(String::new(), None, Default::default(), false);
+            pool.seed(&empty);
+            assert!(pool.entries.lock().unwrap().is_empty());
+            stop.cancel();
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn rejected_hysteria_additions_publish_nothing_but_default_restoration_stays_owned() {
+        let freedom = |tag: &str| raw(serde_json::json!({"tag":tag,"protocol":"freedom"}));
+        let hysteria = raw(
+            serde_json::json!({"tag":"duplicate","protocol":"hysteria","settings":{"version":2,"address":"127.0.0.1","port":443},"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{},"hysteriaSettings":{"version":2,"auth":"test"},"finalmask":{"quicParams":{"congestion":"reno"}}}}),
+        );
+        crate::Config {
+            outbounds: vec![hysteria.clone()],
+            ..Default::default()
+        }
+        .compile()
+        .expect("valid Hysteria configuration must reach duplicate registration");
+        let dispatcher = dispatcher(crate::Config {
+            outbounds: vec![freedom("default"), freedom("duplicate")],
+            ..Default::default()
+        });
+        let duplicate = "app/proxyman/outbound: existing tag found: duplicate";
+        for _ in 0..100 {
+            assert_eq!(dispatcher.add_outbound(&hysteria).unwrap_err(), duplicate);
+            assert!(dispatcher.hysteria.entries.lock().unwrap().is_empty());
+        }
+        retire(&dispatcher, "default");
+        assert_eq!(dispatcher.add_outbound(&hysteria).unwrap_err(), duplicate);
+        let restored =
+            crate::router::OutboundRegistry::default_outbound(dispatcher.outbounds.as_ref())
+                .unwrap();
+        let spec = dispatcher.outbound_snapshot(restored).unwrap().spec.clone();
+        let weak = Arc::downgrade(&spec);
+        let manager = Arc::downgrade(spec.hysteria.as_ref().unwrap());
+        drop(spec);
+        assert_eq!(
+            crate::router::OutboundRegistry::lookup(dispatcher.outbounds.as_ref(), "duplicate"),
+            Some(1)
+        );
+        assert_eq!(dispatcher.hysteria.entries.lock().unwrap().len(), 1);
+        retire(&dispatcher, "duplicate");
+        assert!(weak.upgrade().is_none());
+        assert!(manager.upgrade().is_none());
+        dispatcher.hysteria.seed(&OutboundDialSpec::new(
+            String::new(),
+            None,
+            Default::default(),
+            false,
+        ));
+        assert!(dispatcher.hysteria.entries.lock().unwrap().is_empty());
+        dispatcher.cancel.cancel();
     }
 }

@@ -285,6 +285,7 @@ struct UdpSession {
     /// The session user's email (Go's `session.Inbound.User`).
     #[allow(dead_code)]
     email: String,
+    level: u32,
     /// Inbound datagrams; closing ends the session (Go's queue channel).
     packets: mpsc::Receiver<(Destination, Vec<u8>)>,
     /// Reply payloads funneled home; the engine writes them through the
@@ -658,6 +659,7 @@ fn feed_udp_source(
             source,
             destination: destination.clone(),
             email: user.email.clone(),
+            level: user.level,
             packets: packets_rx,
             replies: replies_tx,
         };
@@ -868,6 +870,7 @@ impl WgSessionDispatch for RuntimeSeam {
                 destination,
                 user: email,
                 initial_payload: Vec::new(),
+                attributes: Default::default(),
                 reply: protocol::Reply::None,
             };
             let stream = match &dispatcher.stats {
@@ -889,6 +892,7 @@ impl WgSessionDispatch for RuntimeSeam {
                 request,
                 None,
                 sniff,
+                false,
             )
             .await
         })
@@ -898,6 +902,7 @@ impl WgSessionDispatch for RuntimeSeam {
         let UdpSession {
             source,
             email,
+            level,
             packets,
             replies,
             ..
@@ -942,13 +947,13 @@ impl WgSessionDispatch for RuntimeSeam {
                     packet = packets.recv() => {
                         let Some((destination, payload)) = packet else { break Ok(()) };
                         let action = udp
-                            .dispatch(udp::DispatchContext {
+                            .dispatch_source(udp::DispatchContext { session: Some(super::udp::SessionMetadata::proxy("wireguard",level,None)),
                                 destination: destination.clone(),
                                 source,
                                 inbound_tag: Arc::clone(&tag),
                                 user: Arc::clone(&user_tag),
                                 network: "udp",
-                            })
+                            }, &payload, "wireguard")
                             .await;
                         let action = match action {
                             Ok(action) => action,

@@ -9,30 +9,21 @@
 //! inbound settings (the compiled accounts keep only key material hashes,
 //! which cannot be listed back).
 //!
-//! The remaining mutations fail explicitly, never silently: the runtime's
-//! outbound set is immutable after startup (AddOutbound/RemoveOutbound need a
-//! mutable dispatcher, not integrated), and `alter_inbound` user edits would
-//! need mutable per-listener account sets.
+//! Live VLESS/Trojan validators serve authentication and user edits from the
+//! same indexes. Other protocol mutations and outbound changes are handled
+//! separately from this listener registry.
 
-use std::{
-    net::IpAddr,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use tokio_util::sync::CancellationToken;
 use xray_proto::xray::{
-    app::proxyman::{ReceiverConfig, SenderConfig},
-    common::{
-        net::{IpOrDomain, PortList, PortRange},
-        protocol::User,
-        serial::TypedMessage,
-    },
+    common::{protocol::User, serial::TypedMessage},
     core::{InboundHandlerConfig, OutboundHandlerConfig},
 };
 
 use super::Dispatcher;
 use crate::api::handler::{HandlerStore, HandlerStoreError, InboundOperation};
-use crate::api::routing::{BalancerSnapshot, ProtoRule, RoutingRuleEntry, RoutingStore};
+use crate::api::routing::{BalancerSnapshot, RoutingRuleEntry, RoutingStore};
 use crate::config::{Inbound, InboundConfig, OutboundConfig};
 use crate::router::RouterHandle;
 use crate::transport::InboundTransport;
@@ -70,16 +61,26 @@ pub(super) struct RuntimeRegistry {
 /// outbound tags exactly like startup) and swap the handle atomically.
 pub(super) struct RuntimeRoutingStore {
     config: Mutex<crate::router::RoutingConfig>,
+    update_gate: tokio::sync::Mutex<()>,
     outbounds: Vec<String>,
     router: std::sync::OnceLock<Arc<RouterHandle>>,
+    dns: Option<Arc<crate::dns::app::DnsApp>>,
+    geodata: std::sync::OnceLock<Arc<crate::geodata::GeoDataRegistry>>,
 }
 
 impl RuntimeRoutingStore {
-    fn new(routing: crate::router::RoutingConfig, outbounds: Vec<String>) -> Self {
+    fn new(
+        routing: crate::router::RoutingConfig,
+        outbounds: Vec<String>,
+        dns: Option<Arc<crate::dns::app::DnsApp>>,
+    ) -> Self {
         Self {
             config: Mutex::new(routing),
+            update_gate: Default::default(),
             outbounds,
             router: Default::default(),
+            dns,
+            geodata: Default::default(),
         }
     }
 
@@ -88,18 +89,22 @@ impl RuntimeRoutingStore {
         let _ = self.router.set(handle);
     }
 
-    fn compile_and_swap(&self) -> Result<(), String> {
+    async fn update_config(
+        &self,
+        retain_balancers: bool,
+        update: impl FnOnce(&mut crate::router::RoutingConfig) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _gate = self.update_gate.lock().await;
         let handle = self
             .router
             .get()
-            .cloned()
             .ok_or_else(|| "the routing store is not attached to the runtime".to_owned())?;
-        let (config, outbounds) = {
-            let config = self
-                .config
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
+        // Serialize validation with publication, so failed or concurrent edits
+        // cannot leave a poisoned config or overwrite a newer routing table.
+        let (previous, published) = {
+            let mut current = self.config.lock().unwrap_or_else(|p| p.into_inner());
+            let mut candidate = current.clone();
+            update(&mut candidate)?;
             let outbounds = self
                 .outbounds
                 .iter()
@@ -109,13 +114,28 @@ impl RuntimeRoutingStore {
                     settings: serde_json::json!({}),
                     stream_settings: Default::default(),
                     mux: None,
+                    wire_loopback_sniffing: None,
+                    wire_shadowsocks_user: None,
+                    wire_sender_settings_absent: false,
                 })
                 .collect::<Vec<_>>();
-            (config, outbounds)
-        };
-        let router = crate::router::Router::compile(&config, &outbounds)
+            let mut router = if let Some(registry) = self.geodata.get() {
+                crate::router::Router::compile_with_registry(&candidate, &outbounds, registry)
+            } else {
+                crate::router::Router::compile(&candidate, &outbounds)
+            }
             .map_err(|error| format!("{error:#}"))?;
-        handle.swap(Arc::new(router));
+            let previous = handle.get();
+            if retain_balancers {
+                router.retain_balancers_from(&previous);
+                router.retain_webhooks_from(&previous);
+            }
+            *current = candidate;
+            let published = Arc::new(router);
+            handle.swap(published.clone());
+            (previous, published)
+        };
+        previous.close_retired_webhooks(Some(&published)).await;
         Ok(())
     }
 }
@@ -136,64 +156,65 @@ impl RoutingStore for RuntimeRoutingStore {
             .collect()
     }
 
-    async fn add_rule(&self, rule: ProtoRule, should_append: bool) -> Result<(), String> {
-        let port = rule.port.map(crate::router::PortSpec::List);
-        let source_port = rule.source_port.map(crate::router::PortSpec::List);
-        let config_rule = crate::router::RuleConfig {
-            rule_tag: rule.rule_tag,
-            outbound_tag: rule.outbound_tag,
-            balancer_tag: rule.balancer_tag,
-            domain: rule.domain,
-            ip: rule.ip,
-            port,
-            network: rule.network.join(","),
-            inbound_tag: rule.inbound_tag,
-            source_ip: rule.source_ip,
-            source_port,
-            user: rule.user_email,
-            protocol: rule.protocol,
-            ..Default::default()
-        };
-        {
-            let mut config = self.config.lock().unwrap_or_else(|p| p.into_inner());
-            if config.rules.iter().any(|existing| {
-                !existing.rule_tag.is_empty() && existing.rule_tag == config_rule.rule_tag
-            }) {
-                return Err(format!("duplicate rule tag {:?}", config_rule.rule_tag));
+    async fn reload_rules(
+        &self,
+        incoming: crate::router::RoutingConfig,
+        should_append: bool,
+    ) -> Result<(), String> {
+        self.update_config(should_append, move |config| {
+            if !should_append {
+                config.rules.clear();
+                config.balancers.clear();
             }
-            if should_append {
-                config.rules.push(config_rule);
-            } else {
-                config.rules.insert(0, config_rule);
+            for balancer in incoming.balancers {
+                if config
+                    .balancers
+                    .iter()
+                    .any(|existing| existing.tag == balancer.tag)
+                {
+                    return Err("duplicate balancer tag".into());
+                }
+                config.balancers.push(balancer);
             }
-        }
-        self.compile_and_swap()
+            for rule in incoming.rules {
+                if !rule.rule_tag.is_empty()
+                    && config
+                        .rules
+                        .iter()
+                        .any(|existing| existing.rule_tag == rule.rule_tag)
+                {
+                    return Err(format!("duplicate ruleTag {}", rule.rule_tag));
+                }
+                config.rules.push(rule);
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn remove_rule(&self, rule_tag: &str) -> Result<(), String> {
-        {
-            let mut config = self.config.lock().unwrap_or_else(|p| p.into_inner());
-            let before = config.rules.len();
-            config.rules.retain(|rule| rule.rule_tag != rule_tag);
-            if config.rules.len() == before {
-                return Err(format!("rule {rule_tag} not found"));
+        self.update_config(true, |config| {
+            if rule_tag.is_empty() {
+                return Err("empty tag name!".into());
             }
-        }
-        self.compile_and_swap()
+            config.rules.retain(|rule| rule.rule_tag != rule_tag);
+            Ok(())
+        })
+        .await
     }
 
     async fn balancer_info(&self, balancer_tag: &str) -> Result<BalancerSnapshot, String> {
-        let config = self.config.lock().unwrap_or_else(|p| p.into_inner());
-        let balancer = config
-            .balancers
-            .iter()
-            .find(|balancer| balancer.tag == balancer_tag)
+        let router = self
+            .router
+            .get()
+            .ok_or("the routing store is not attached to the runtime")?
+            .get();
+        let balancer = router
+            .balancer(balancer_tag)
             .ok_or_else(|| format!("balancer {balancer_tag} not found"))?;
         Ok(BalancerSnapshot {
-            // The pinned override lives on the compiled balancer; the config
-            // snapshot reports the selector's candidates.
-            override_target: None,
-            principle_targets: balancer.selectors.clone(),
+            override_target: Some(balancer.override_target()),
+            principle_targets: router.principle_targets(balancer_tag).ok(),
         })
     }
 
@@ -213,60 +234,32 @@ impl RoutingStore for RuntimeRoutingStore {
         Ok(())
     }
 
-    async fn test_route(
+    async fn test_route_result(
         &self,
         context: xray_proto::xray::app::router::command::RoutingContext,
-    ) -> Result<String, String> {
-        let handle = self
+        include_target_ips: bool,
+    ) -> Result<xray_proto::xray::app::router::command::RoutingContext, String> {
+        let router = self
             .router
             .get()
-            .cloned()
-            .ok_or_else(|| "the routing store is not attached to the runtime".to_owned())?;
-        let destination = if !context.target_domain.is_empty() {
-            crate::address::Destination::new(&context.target_domain, context.target_port as u16)
-                .map_err(|error| format!("{error}"))?
-        } else {
-            crate::address::Destination::from(std::net::SocketAddr::new(
-                context
-                    .target_i_ps
-                    .first()
-                    .map(|bytes| ip_from_bytes(bytes))
-                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-                context.target_port as u16,
-            ))
-        };
-        let selected = handle.select(&crate::router::RouteContext {
-            destination: &destination,
-            source: std::net::SocketAddr::from((
-                context
-                    .source_i_ps
-                    .first()
-                    .map(|bytes| ip_from_bytes(bytes))
-                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-                context.source_port as u16,
-            )),
-            inbound_tag: context.inbound_tag.as_str(),
-            user: context.user.as_str(),
-            network: if context.network == 2 { "udp" } else { "tcp" },
-        });
-        self.outbounds
-            .get(selected)
-            .cloned()
-            .ok_or_else(|| "the selected outbound is not registered".to_owned())
-    }
-}
-
-fn ip_from_bytes(bytes: &[u8]) -> std::net::IpAddr {
-    match bytes.len() {
-        4 => std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        )),
-        16 => {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(bytes);
-            std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
-        }
-        _ => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            .ok_or("the routing store is not attached to the runtime")?
+            .get();
+        router
+            .test_route_context(context, include_target_ips, |host| async move {
+                if let Some(app) = &self.dns {
+                    app.lookup_real_ip(&host, crate::dns::QueryOptions::BOTH)
+                        .await
+                        .map(|answer| answer.ips)
+                        .map_err(std::io::Error::other)
+                } else {
+                    Ok(tokio::net::lookup_host((host.as_str(), 0))
+                        .await?
+                        .map(|address| address.ip())
+                        .collect())
+                }
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
     }
 }
 
@@ -281,7 +274,11 @@ impl RuntimeRegistry {
         // AddInbound binds and spawns through the runtime's own accept loop.
         Arc::new(Self {
             state: Arc::default(),
-            routing: Arc::new(RuntimeRoutingStore::new(routing, outbound_tags)),
+            routing: Arc::new(RuntimeRoutingStore::new(
+                routing,
+                outbound_tags,
+                dispatcher.dns.clone(),
+            )),
             dispatcher,
             cancel,
         })
@@ -294,6 +291,7 @@ impl RuntimeRegistry {
     }
 
     pub(super) fn attach_router(&self, handle: Arc<RouterHandle>) {
+        let _ = self.routing.geodata.set(self.dispatcher.geodata.clone());
         self.routing.attach(handle);
     }
 
@@ -303,7 +301,17 @@ impl RuntimeRegistry {
         raw: InboundConfig,
         inbound: Inbound,
         transport: InboundTransport,
-    ) {
+    ) -> Result<(), HandlerStoreError> {
+        let users = super::user_management::UserManager::from_inbound(&raw, &inbound)?;
+        if !raw.tag.is_empty()
+            && let Some(users) = users
+        {
+            self.dispatcher
+                .users
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(raw.tag.clone(), Arc::new(users));
+        }
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -313,6 +321,7 @@ impl RuntimeRegistry {
                 inbound,
                 transport,
             });
+        Ok(())
     }
 
     /// Record the startup outbound list for listings.
@@ -353,46 +362,7 @@ struct StoreHandle {
 
 /// Encode one proto message as a TypedMessage, like Go's `serial.ToTypedMessage`.
 fn typed<M: prost::Message + prost::Name>(message: &M) -> TypedMessage {
-    TypedMessage {
-        r#type: M::type_url(),
-        value: message.encode_to_vec(),
-    }
-}
-
-fn ip_or_domain(address: IpAddr) -> IpOrDomain {
-    let bytes = match address {
-        IpAddr::V4(ip) => ip.octets().to_vec(),
-        IpAddr::V6(ip) => ip.octets().to_vec(),
-    };
-    IpOrDomain {
-        address: Some(xray_proto::xray::common::net::ip_or_domain::Address::Ip(
-            bytes,
-        )),
-    }
-}
-
-/// The inbound's receiver settings (Go app/proxyman builds these from the
-/// detour config): the listen address and the single port it owns.
-fn receiver_settings(raw: &InboundConfig) -> ReceiverConfig {
-    ReceiverConfig {
-        port_list: Some(PortList {
-            range: raw
-                .port
-                .ports()
-                .iter()
-                .map(|port| PortRange {
-                    from: u32::from(*port),
-                    to: u32::from(*port),
-                })
-                .collect(),
-        }),
-        listen: Some(ip_or_domain(
-            raw.listen
-                .ip()
-                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
-        )),
-        ..Default::default()
-    }
+    TypedMessage::pack(message)
 }
 
 /// The user records one inbound's raw settings carry, in Go's manager order.
@@ -447,7 +417,9 @@ fn inbound_users(raw: &InboundConfig, inbound: &Inbound) -> Vec<User> {
                 }
             }
         }
-        Inbound::Shadowsocks { .. } | Inbound::Shadowsocks2022 { .. } => {
+        Inbound::Shadowsocks { .. }
+        | Inbound::Shadowsocks2022 { .. }
+        | Inbound::Shadowsocks2022Multi { .. } => {
             // The single-account settings carry the email at the top level or
             // inside the one user entry; Go's shadowsocks manager lists that
             // account. The password itself stays out of the listing (Go's
@@ -486,8 +458,7 @@ impl HandlerStore for StoreHandle {
     /// inbound's child token and registers nothing.
     async fn add_inbound(&self, config: InboundHandlerConfig) -> Result<(), HandlerStoreError> {
         let error = |error: anyhow::Error| HandlerStoreError::Message(format!("{error:#}"));
-        let json = crate::config::protobuf::inbound_handler(config).map_err(error)?;
-        let raw: InboundConfig = serde_json::from_value(json).map_err(|e| error(e.into()))?;
+        let raw = crate::config::protobuf::inbound_handler_config(config).map_err(error)?;
         if !raw.tag.is_empty() {
             let state = self
                 .state
@@ -501,16 +472,21 @@ impl HandlerStore for StoreHandle {
                 return Err(HandlerStoreError::ExistingTag(raw.tag));
             }
         }
-        let sniff = super::sniffing::SniffingRequest::compile(
+        let sniff = super::sniffing::SniffingRequest::compile_with_registry(
             raw.sniffing.as_ref(),
-            &crate::geodata::GeoDataStore::from_env().map_err(error)?,
+            &self.dispatcher.geodata,
         )
         .map_err(error)?
         .map(Arc::new);
         let (inbound, transport) = crate::config::compile_inbound(&raw).map_err(error)?;
         let cancel = self.cancel.child_token();
+        // If any subsequent bind or registration fails, stop every listener
+        // already spawned for this multi-port/multi-network inbound.
+        let rollback = cancel.clone().drop_guard();
+        let users = super::user_management::UserManager::from_inbound(&raw, &inbound)?;
         let tag: Arc<str> = Arc::from(raw.tag.as_str());
-        // A path listen binds a unix domain socket (dokodemo only).
+        // A path listen binds the source-advertised Unix stream worker;
+        // compile_inbound guards families without Network_UNIX.
         if let Some(path) = raw.listen.path() {
             let address =
                 crate::transport::unix_listener::UnixListenAddress::parse(path).map_err(error)?;
@@ -521,7 +497,7 @@ impl HandlerStore for StoreHandle {
                 crate::transport::InboundListener::Unix(listener),
                 inbound.clone(),
                 raw.tag.clone(),
-                crate::transport::InboundTransport::default(),
+                transport.clone(),
                 sniff.clone(),
                 self.dispatcher.clone(),
                 cancel.clone(),
@@ -563,11 +539,15 @@ impl HandlerStore for StoreHandle {
                 });
             }
         }
-        for port in raw.port.ports() {
+        let binds_tcp = raw.listen.path().is_none()
+            && inbound.tcp_enabled()
+            && !matches!(&inbound, Inbound::Tun { .. } | Inbound::Wireguard { .. });
+        for port in raw.port.ports().iter().filter(|_| binds_tcp) {
             let address = std::net::SocketAddr::new(raw.listen.ip().map_err(error)?, *port);
-            if let crate::config::Inbound::Hysteria { users } = &inbound {
+            if let crate::config::Inbound::Hysteria { users, validator } = &inbound {
                 let listener =
-                    super::hysteria_seam::bind_inbound(&raw, users, *port).map_err(error)?;
+                    super::hysteria_seam::bind_inbound(&raw, users, validator.clone(), *port)
+                        .map_err(error)?;
                 let serve = super::hysteria_seam::serve(
                     listener,
                     inbound.clone(),
@@ -596,11 +576,15 @@ impl HandlerStore for StoreHandle {
         }
         // The UDP sidecars the seeds loop binds beside their TCP listener.
         match &inbound {
-            crate::config::Inbound::Shadowsocks { account, udp: true } => {
+            crate::config::Inbound::Shadowsocks {
+                validator,
+                udp: true,
+                ..
+            } => {
                 for port in raw.port.ports() {
                     let bound = super::plain_udp::LegacyShadowsocksUdp::bind(
                         std::net::SocketAddr::new(raw.listen.ip().map_err(error)?, *port),
-                        account,
+                        validator.clone(),
                     )
                     .map_err(error)?;
                     let dispatcher = self.dispatcher.clone();
@@ -614,17 +598,20 @@ impl HandlerStore for StoreHandle {
             crate::config::Inbound::Dokodemo {
                 destination,
                 udp: true,
+                level,
             } => {
                 for port in raw.port.ports() {
                     let dispatcher = self.dispatcher.clone();
                     let tag = tag.clone();
                     let destination = destination.clone();
+                    let level = *level;
                     let stop = cancel.clone();
                     let address = std::net::SocketAddr::new(raw.listen.ip().map_err(error)?, *port);
                     tokio::spawn(async move {
                         let _ = super::plain_udp::serve_dokodemo_udp(
                             address,
                             destination,
+                            level,
                             dispatcher,
                             tag,
                             stop,
@@ -633,17 +620,21 @@ impl HandlerStore for StoreHandle {
                     });
                 }
             }
-            crate::config::Inbound::Shadowsocks2022 { account, udp: true } => {
+            crate::config::Inbound::Shadowsocks2022 { udp: true, .. }
+            | crate::config::Inbound::Shadowsocks2022Multi { udp: true, .. }
+            | crate::config::Inbound::Shadowsocks2022Relay { udp: true, .. } => {
+                // Relay receives the same socket-owned forwarding lifecycle.
                 for port in raw.port.ports() {
-                    let bound = super::ss2022_udp_runtime::Ss2022UdpListener::bind(
+                    let bound = super::ss2022_udp_runtime::Ss2022UdpListener::bind_inbound(
                         std::net::SocketAddr::new(raw.listen.ip().map_err(error)?, *port),
-                        account,
+                        &inbound,
                     )
                     .map_err(error)?;
                     let dispatcher = self.dispatcher.clone();
                     let stop = cancel.clone();
+                    let tag = tag.clone();
                     tokio::spawn(async move {
-                        let _ = bound.run(dispatcher, stop).await;
+                        let _ = bound.run(dispatcher, tag, stop).await;
                     });
                 }
             }
@@ -664,6 +655,16 @@ impl HandlerStore for StoreHandle {
             cancel.cancel();
             return Err(HandlerStoreError::ExistingTag(raw.tag));
         }
+        if !raw.tag.is_empty()
+            && let Some(users) = users
+        {
+            self.dispatcher
+                .users
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(raw.tag.clone(), Arc::new(users));
+        }
+        self.dispatcher.udp_sniffing.register(&raw.tag, sniff);
         state.inbounds.push(SeededInbound {
             raw,
             inbound,
@@ -672,6 +673,7 @@ impl HandlerStore for StoreHandle {
         if !tag.is_empty() {
             state.inbound_tokens.insert(tag.to_string(), cancel);
         }
+        let _ = rollback.disarm();
         Ok(())
     }
 
@@ -690,30 +692,59 @@ impl HandlerStore for StoreHandle {
             token.cancel();
         }
         state.inbounds.retain(|seeded| seeded.raw.tag != tag);
+        self.dispatcher
+            .users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(tag);
+        self.dispatcher.udp_sniffing.remove(tag);
         Ok(())
     }
 
     async fn alter_inbound(
         &self,
         tag: &str,
-        _operation: InboundOperation,
+        operation: InboundOperation,
     ) -> Result<(), HandlerStoreError> {
         // The store contract: an unknown tag fails with HandlerNotFound.
         let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !state.inbounds.iter().any(|seeded| seeded.raw.tag == tag) {
+        if tag.is_empty() || !state.inbounds.iter().any(|seeded| seeded.raw.tag == tag) {
             return Err(HandlerStoreError::HandlerNotFound(tag.to_owned()));
         }
-        Err(HandlerStoreError::Message(
-            "altering inbound users at runtime requires mutable per-inbound account \
-             sets, which are not integrated in this runtime build"
-                .into(),
-        ))
+        let users = self
+            .dispatcher
+            .users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(tag)
+            .cloned()
+            .ok_or(HandlerStoreError::NotAUserManager)?;
+        match operation {
+            InboundOperation::AddUser(operation) => users.add(
+                operation
+                    .user
+                    .ok_or_else(|| HandlerStoreError::ParseUser("Account is missing".into()))?,
+            ),
+            InboundOperation::RemoveUser(operation) => users.remove(&operation.email),
+        }
     }
 
-    async fn list_inbounds(&self) -> Vec<InboundHandlerConfig> {
+    async fn list_inbound_tags(&self) -> Result<Vec<InboundHandlerConfig>, HandlerStoreError> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(state
+            .inbounds
+            .iter()
+            .map(|seeded| InboundHandlerConfig {
+                tag: seeded.raw.tag.clone(),
+                ..Default::default()
+            })
+            .collect())
+    }
+
+    async fn list_inbounds(&self) -> Result<Vec<InboundHandlerConfig>, HandlerStoreError> {
         let state = self
             .state
             .lock()
@@ -721,10 +752,13 @@ impl HandlerStore for StoreHandle {
         state
             .inbounds
             .iter()
-            .map(|seeded| InboundHandlerConfig {
-                tag: seeded.raw.tag.clone(),
-                receiver_settings: Some(typed(&receiver_settings(&seeded.raw))),
-                proxy_settings: None, // per-protocol decoder not integrated yet
+            .map(|seeded| {
+                crate::config::protobuf_encode::inbound_handler(&seeded.raw).map_err(|error| {
+                    HandlerStoreError::Message(format!(
+                        "listing inbound {} > {error:#}",
+                        seeded.raw.tag
+                    ))
+                })
             })
             .collect()
     }
@@ -738,12 +772,32 @@ impl HandlerStore for StoreHandle {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(seeded) = state.inbounds.iter().find(|seeded| seeded.raw.tag == tag) else {
+        let Some(seeded) = state
+            .inbounds
+            .iter()
+            .find(|seeded| !tag.is_empty() && seeded.raw.tag == tag)
+        else {
             return Err(HandlerStoreError::HandlerNotFound(tag.to_owned()));
         };
+        if let Some(users) = self
+            .dispatcher
+            .users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(tag)
+            .cloned()
+        {
+            return Ok(users.users(email));
+        }
+        if !matches!(
+            seeded.inbound,
+            Inbound::Vmess(_) | Inbound::Shadowsocks { .. } | Inbound::Hysteria { .. }
+        ) {
+            return Err(HandlerStoreError::NotAUserManager);
+        }
         Ok(inbound_users(&seeded.raw, &seeded.inbound)
             .into_iter()
-            .filter(|user| user.email == email)
+            .filter(|user| email.is_empty() || user.email.eq_ignore_ascii_case(email))
             .collect())
     }
 
@@ -752,29 +806,58 @@ impl HandlerStore for StoreHandle {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(seeded) = state.inbounds.iter().find(|seeded| seeded.raw.tag == tag) else {
+        let Some(seeded) = state
+            .inbounds
+            .iter()
+            .find(|seeded| !tag.is_empty() && seeded.raw.tag == tag)
+        else {
             return Err(HandlerStoreError::HandlerNotFound(tag.to_owned()));
         };
+        if let Some(users) = self
+            .dispatcher
+            .users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(tag)
+            .cloned()
+        {
+            return Ok(users.users("").len() as i64);
+        }
+        if !matches!(
+            seeded.inbound,
+            Inbound::Vmess(_) | Inbound::Shadowsocks { .. } | Inbound::Hysteria { .. }
+        ) {
+            return Err(HandlerStoreError::NotAUserManager);
+        }
         Ok(inbound_users(&seeded.raw, &seeded.inbound).len() as i64)
     }
 
-    async fn add_outbound(&self, _config: OutboundHandlerConfig) -> Result<(), HandlerStoreError> {
-        Err(HandlerStoreError::Message(
-            "adding outbounds at runtime requires the OutboundHandlerConfig decoder, \
-             which is not integrated in this runtime build"
-                .into(),
-        ))
+    async fn add_outbound(&self, config: OutboundHandlerConfig) -> Result<(), HandlerStoreError> {
+        let raw = crate::config::protobuf::outbound_handler_config(config)
+            .map_err(|error| HandlerStoreError::Message(format!("{error:#}")))?;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.dispatcher
+            .add_outbound(&raw)
+            .map_err(HandlerStoreError::Message)?;
+        state.outbounds.push(raw);
+        Ok(())
     }
 
-    async fn remove_outbound(&self, _tag: &str) -> Result<(), HandlerStoreError> {
-        Err(HandlerStoreError::Message(
-            "removing outbounds at runtime requires a mutable dispatcher outbound set, \
-             which is not integrated in this runtime build"
-                .into(),
-        ))
+    async fn remove_outbound(&self, tag: &str) -> Result<(), HandlerStoreError> {
+        if tag.is_empty() {
+            return Err(HandlerStoreError::Message(
+                "common: not enough information for making a decision".into(),
+            ));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for index in self.dispatcher.outbounds.remove(tag) {
+            self.dispatcher.udp_routes.retire(index);
+        }
+        state.outbounds.retain(|raw| raw.tag != tag);
+        Ok(())
     }
 
-    async fn list_outbounds(&self) -> Vec<OutboundHandlerConfig> {
+    async fn list_outbounds(&self) -> Result<Vec<OutboundHandlerConfig>, HandlerStoreError> {
         let state = self
             .state
             .lock()
@@ -782,12 +865,214 @@ impl HandlerStore for StoreHandle {
         state
             .outbounds
             .iter()
-            .map(|raw| OutboundHandlerConfig {
-                tag: raw.tag.clone(),
-                sender_settings: Some(typed(&SenderConfig::default())),
-                proxy_settings: None, // per-protocol decoder not integrated yet
-                ..Default::default()
+            .map(|raw| {
+                crate::config::protobuf_encode::outbound_handler(raw).map_err(|error| {
+                    HandlerStoreError::Message(format!("listing outbound {} > {error:#}", raw.tag))
+                })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_route_preserves_protobuf_network_values() {
+        let config = crate::Config::from_json(r#"{
+            "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"tcp","protocol":"blackhole"},{"tag":"udp","protocol":"blackhole"}],
+            "routing":{"rules":[
+                {"network":"tcp","outboundTag":"tcp"},
+                {"network":"udp","outboundTag":"udp"}
+            ]}
+        }"#).unwrap();
+        let router = crate::router::Router::compile(&config.routing, &config.outbounds).unwrap();
+        let store = RuntimeRoutingStore::new(
+            config.routing,
+            vec!["direct".into(), "tcp".into(), "udp".into()],
+            None,
+        );
+        store.attach(Arc::new(RouterHandle::new(Arc::new(router))));
+        for (network, expected) in [(2, Some("tcp")), (3, Some("udp")), (0, None), (4, None)] {
+            let context = xray_proto::xray::app::router::command::RoutingContext {
+                target_i_ps: vec![vec![192, 0, 2, 1]],
+                target_port: 80,
+                network,
+                ..Default::default()
+            };
+            assert_eq!(store.test_route(context).await.ok().as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_route_uses_configured_dns_and_supplied_protocol() {
+        let config = crate::config::Config::from_json(r#"{
+            "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"blocked","protocol":"blackhole"}],
+            "routing":{"domainStrategy":"IPOnDemand","rules":[{
+                "protocol":["tls"],"domain":["full:routing.test"],"ip":["192.0.2.0/24"],
+                "outboundTag":"blocked"
+            }]}
+        }"#).unwrap();
+        let dns = Arc::new(
+            crate::dns::app::DnsApp::from_value(&serde_json::json!({
+                "hosts":{"routing.test":"192.0.2.4"}, "servers":["192.0.2.53"]
+            }))
+            .unwrap(),
+        );
+        let router = crate::router::Router::compile(&config.routing, &config.outbounds).unwrap();
+        let store = RuntimeRoutingStore::new(
+            config.routing,
+            vec!["direct".into(), "blocked".into()],
+            Some(dns),
+        );
+        store.attach(Arc::new(RouterHandle::new(Arc::new(router))));
+        let context = xray_proto::xray::app::router::command::RoutingContext {
+            target_domain: "routing.test".into(),
+            target_port: 443,
+            protocol: "tls".into(),
+            network: 2,
+            ..Default::default()
+        };
+        assert_eq!(store.test_route(context.clone()).await.unwrap(), "blocked");
+        assert_eq!(
+            store
+                .test_route(xray_proto::xray::app::router::command::RoutingContext {
+                    protocol: "http1".into(),
+                    ..context
+                })
+                .await
+                .err()
+                .unwrap(),
+            "not enough information for making a decision"
+        );
+    }
+}
+
+#[cfg(test)]
+mod routing_attribute_tests {
+    use super::*;
+    #[tokio::test]
+    async fn failed_rule_validation_preserves_config_and_live_router() {
+        let config = crate::Config::from_json(r#"{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"matched","protocol":"blackhole"}]}"#).unwrap();
+        let router = crate::router::Router::compile(&config.routing, &config.outbounds).unwrap();
+        let store = RuntimeRoutingStore::new(
+            config.routing,
+            vec!["direct".into(), "matched".into()],
+            None,
+        );
+        store.attach(Arc::new(RouterHandle::new(Arc::new(router))));
+        let invalid = crate::router::RuleConfig {
+            rule_tag: "retry".into(),
+            outbound_tag: "matched".into(),
+            attrs: std::collections::HashMap::from([("host".into(), "[".into())]),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .reload_rules(
+                    crate::router::RoutingConfig {
+                        rules: vec![invalid],
+                        ..Default::default()
+                    },
+                    true
+                )
+                .await
+                .is_err()
+        );
+        assert!(store.list_rules().await.is_empty());
+        let context = xray_proto::xray::app::router::command::RoutingContext {
+            target_i_ps: vec![vec![192, 0, 2, 1]],
+            target_port: 80,
+            network: 2,
+            ..Default::default()
+        };
+        assert!(store.test_route(context.clone()).await.is_err());
+        // The failed tag is available for a valid retry and can be removed.
+        store
+            .reload_rules(
+                crate::router::RoutingConfig {
+                    rules: vec![crate::router::RuleConfig {
+                        rule_tag: "retry".into(),
+                        outbound_tag: "matched".into(),
+                        ip: vec!["192.0.2.0/24".into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.test_route(context.clone()).await.unwrap(), "matched");
+        store.remove_rule("retry").await.unwrap();
+        assert!(store.list_rules().await.is_empty());
+        assert!(store.test_route(context).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn add_rule_and_test_route_keep_attribute_conditions() {
+        let config=crate::Config::from_json(r#"{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"matched","protocol":"blackhole"}]}"#).unwrap();
+        let router = crate::router::Router::compile(&config.routing, &config.outbounds).unwrap();
+        let store = RuntimeRoutingStore::new(
+            config.routing,
+            vec!["direct".into(), "matched".into()],
+            None,
+        );
+        store.attach(Arc::new(RouterHandle::new(Arc::new(router))));
+        store
+            .reload_rules(
+                crate::router::RoutingConfig {
+                    rules: vec![crate::router::RuleConfig {
+                        rule_tag: "headers".into(),
+                        outbound_tag: "matched".into(),
+                        attrs: std::collections::HashMap::from([
+                            ("User-Agent".into(), "^Client/".into()),
+                            (":method".into(), "^GET$".into()),
+                        ]),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let context = xray_proto::xray::app::router::command::RoutingContext {
+            target_i_ps: vec![vec![192, 0, 2, 1]],
+            target_port: 80,
+            network: 2,
+            attributes: std::collections::HashMap::from([
+                ("USER-AGENT".into(), "Client/1".into()),
+                (":Method".into(), "GET".into()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(store.test_route(context.clone()).await.unwrap(), "matched");
+        assert_eq!(
+            store
+                .test_route(xray_proto::xray::app::router::command::RoutingContext {
+                    attributes: Default::default(),
+                    ..context.clone()
+                })
+                .await
+                .err()
+                .unwrap(),
+            "not enough information for making a decision"
+        );
+        assert_eq!(
+            store
+                .test_route(xray_proto::xray::app::router::command::RoutingContext {
+                    attributes: std::collections::HashMap::from([
+                        ("user-agent".into(), "client/1".into()),
+                        (":method".into(), "GET".into())
+                    ]),
+                    ..context
+                })
+                .await
+                .err()
+                .unwrap(),
+            "not enough information for making a decision"
+        );
     }
 }

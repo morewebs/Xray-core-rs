@@ -10,6 +10,7 @@ use rand::RngCore;
 use xray_core::{Config, Server};
 
 mod commands;
+mod config_environment;
 mod config_loader;
 
 #[derive(Parser)]
@@ -52,6 +53,12 @@ struct Keys {
 
 #[derive(Args)]
 struct Run {
+    #[arg(long, hide = true)]
+    merged_config_stdin: bool,
+    /// Explicit fixture-only CA pool; unavailable in normal builds.
+    #[cfg(feature = "interop-trust")]
+    #[arg(long, hide = true)]
+    fixture_root_ca: Option<PathBuf>,
     #[arg(short = 'c', long = "config")]
     configs: Vec<PathBuf>,
     #[arg(long)]
@@ -97,6 +104,7 @@ fn normalize_arguments(mut args: Vec<OsString>) -> Vec<OsString> {
                 | "--confdir"
                 | "-format"
                 | "--format"
+                | "--fixture-root-ca"
                 | "-i"
                 | "-domain"
                 | "--domain"
@@ -186,17 +194,45 @@ fn execute(command: Command) -> Result<()> {
         Command::Wg(keys) => print_keys(keys, true)?,
         Command::Utilities(command) => commands::execute(command)?,
         Command::Run(args) => {
-            let merged = config_loader::load(&config_loader::LoadOptions {
-                configs: args.configs,
-                confdir: args.confdir,
-                format: args.format,
-            })?;
+            let (loaded, parent_lifetime) = if args.merged_config_stdin {
+                let (loaded, lifetime) = config_environment::receive(false)?;
+                (loaded, Some(lifetime))
+            } else {
+                (
+                    config_loader::load_runtime(&config_loader::LoadOptions {
+                        configs: args.configs,
+                        confdir: args.confdir,
+                        format: args.format,
+                    })?,
+                    None,
+                )
+            };
             if args.dump {
-                println!("{}", serde_json::to_string_pretty(&merged)?);
+                println!("{}", serde_json::to_string_pretty(&loaded.into_value()?)?);
                 return Ok(());
             }
-            let config: Config = serde_json::from_value(merged)
-                .context("invalid or unsupported Xray configuration")?;
+            let mut child_args = vec![
+                OsString::from("run"),
+                OsString::from("--merged-config-stdin"),
+            ];
+            #[cfg(feature = "interop-trust")]
+            if let Some(path) = &args.fixture_root_ca {
+                child_args.push("--fixture-root-ca".into());
+                child_args.push(path.as_os_str().to_owned());
+            }
+            if args.test {
+                child_args.push("--test".into());
+            }
+            if let Some(child) = config_environment::reexecute(&loaded, &child_args, false)? {
+                std::process::exit(child.wait()?.code().unwrap_or(23));
+            }
+            #[cfg(feature = "interop-trust")]
+            if let Some(path) = &args.fixture_root_ca {
+                xray_core::transport::tls::fixture::install_pem(
+                    &std::fs::read(path).context("cannot read explicit fixture root CA")?,
+                )?;
+            }
+            let config: Config = loaded.into_config()?;
             config.validate()?;
             if args.test {
                 println!("Configuration OK.");
@@ -216,6 +252,7 @@ fn execute(command: Command) -> Result<()> {
                     tokio::select! {
                         signal = shutdown_signal() => signal?,
                         result = server.wait() => return result,
+                        _ = config_environment::parent_disconnected(parent_lifetime) => {},
                     }
                     server.shutdown().await
                 })?;

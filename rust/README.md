@@ -28,18 +28,24 @@ allow only their test destination.
 
 JSONC/YAML/TOML loading, source-derived merging, key/certificate/ECH CLI utilities,
 level-zero policy timeouts, user/system traffic counters, online-user lifecycle,
-and file/access logging are implemented. Management StatsService/LoggerService
-configuration and geodata routing are being integrated. All 80 original protobuf
-schemas generate Rust messages and service bindings; bindings alone do not
-implement the corresponding service behavior.
+and file/access logging are implemented. Configured DNS, FakeDNS pools,
+observatories, routing balancers, management services, mux/reverse, proxy UDP,
+MASQUE, Hysteria, WireGuard and optional TUN have native adapters with varying
+mode and platform coverage. All preserved protobuf schemas generate Rust
+messages and service bindings; configuration conversion rejects unsupported
+fields explicitly, and bindings alone do not implement service behavior.
 
 Tested library components additionally cover DNS, encrypted DNS, geodata, routing
 balancers, UDP codecs, final masks, WireGuard packet processing, TUN primitives,
 mux/reverse, Hysteria, and REALITY authentication and a strict native client.
-Their runtime/configuration coverage varies; consult `notes/` and
-[AGENT_WORK.md](AGENT_WORK.md). Full REALITY server/fingerprint behavior, VLESS
-encryption/Vision sessions, UDP dispatch, DNS routing, advanced XHTTP, complete
-HTTP proxy behavior and platform support remain migration work.
+Their runtime/configuration coverage varies; consult `notes/`,
+[AGENT_WORK.md](AGENT_WORK.md), and the current
+[migration audit](../Docs/MIGRATION_STATUS.md). Full REALITY fingerprint
+behavior, all encryption/Vision and UDP combinations, advanced XHTTP,
+complete HTTP proxy semantics, management/profile services and broad platform
+support still require parity evidence. Some selectors are rejected with named
+errors, including FakeDNS sniffing, automatic TUN route/DNS installation,
+the geodata download scheduler and the metrics pprof endpoint.
 
 Run validation:
 
@@ -51,9 +57,24 @@ cargo test --workspace --locked
 
 The tests include known protocol bytes, malformed input, authenticated local proxy
 chains, large payloads, half-closed connections, cancellation and listener rollback.
-Cross-implementation and cross-platform coverage must expand before retiring Go.
+Cross-implementation and cross-platform coverage must expand before claiming
+full Go parity. Go production sources were retired; pinned test history remains.
 
-Run the actual Go/Rust interoperability suite with `XRAY_GO_BINARY` pointing to
-a reference binary built from this checkout. Without that variable the opt-in
-tests print an explicit skip; a normal workspace test run does not demonstrate
-cross-implementation interoperability.
+Run all actual Go/Rust interoperability targets and fixture tests:
+
+```sh
+python -B rust/interop/run.py
+```
+
+Requires Python 3.12+, Git history containing pre-removal commit
+`b032f4c645a97f3b0fd02d5946cddbe99e65cab3`, Go (the pinned module requires
+1.27) and Cargo. The driver extracts that revision in a temporary directory,
+builds the Go reference plus four peers using read-only module dependencies,
+and supplies all five `XRAY_*GO*` variables. Provenance and executable hashes
+are written to `target/go-reference/REFERENCE-INFO.json`.
+
+Individual process tests accept `XRAY_GO_BINARY`; ignored component fixtures
+additionally use `XRAY_REALITY_GO_SERVER`, `XRAY_REALITY_GO_CLIENT`,
+`XRAY_SS2022_GO_PEER` and `XRAY_XDRIVE_GO_FIXTURE`. Without variables the
+process tests print skips and component fixtures stay ignored. A normal
+workspace test run alone does not demonstrate cross-implementation exchanges.

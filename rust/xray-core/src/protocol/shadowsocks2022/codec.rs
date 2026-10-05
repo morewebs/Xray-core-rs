@@ -15,6 +15,44 @@ use zeroize::Zeroizing;
 pub(super) const TAG_LENGTH: usize = 16;
 pub(super) const REQUEST_FIXED_LENGTH: usize = 11;
 
+pub(super) fn identity_crypt(
+    key: &[u8],
+    salt: &[u8],
+    block: &mut [u8; 16],
+    encrypt: bool,
+) -> Result<()> {
+    use aes_gcm::aes::{
+        Aes128, Aes256,
+        cipher::{BlockDecrypt, BlockEncrypt},
+    };
+    let mut material = Zeroizing::new(key.to_vec());
+    material.extend_from_slice(salt);
+    let derived = Zeroizing::new(blake3::derive_key(
+        "shadowsocks 2022 identity subkey",
+        &material,
+    ));
+    match key.len() {
+        16 => {
+            let cipher = Aes128::new_from_slice(&derived[..16]).expect("fixed AES128 key");
+            if encrypt {
+                cipher.encrypt_block(block.into());
+            } else {
+                cipher.decrypt_block(block.into());
+            }
+        }
+        32 => {
+            let cipher = Aes256::new_from_slice(&derived[..32]).expect("fixed AES256 key");
+            if encrypt {
+                cipher.encrypt_block(block.into());
+            } else {
+                cipher.decrypt_block(block.into());
+            }
+        }
+        _ => anyhow::bail!("invalid Shadowsocks2022 identity key length"),
+    }
+    Ok(())
+}
+
 pub(super) fn subkey(account: &Account, salt: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(
         salt.len() == account.kind.key_len(),

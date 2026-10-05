@@ -1,4 +1,98 @@
 use super::*;
+
+#[test]
+fn eih_live_users_rebinding_replay_reply_capabilities_and_expiry() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use xray_proto::xray::{
+        common::{protocol::User, serial::TypedMessage},
+        proxy::shadowsocks_2022,
+    };
+    for kind in [CipherKind::Aes128Gcm, CipherKind::Aes256Gcm] {
+        let root = STANDARD.encode(vec![1; kind.key_len()]);
+        let key = STANDARD.encode(vec![2; kind.key_len()]);
+        let wire = User {
+            email: "Live".into(),
+            level: 13,
+            account: Some(TypedMessage::pack(&shadowsocks_2022::Account {
+                key: key.clone(),
+            })),
+        };
+        let users = Arc::new(
+            super::super::MultiUserValidator::new(kind, &root, vec![wire.clone()]).unwrap(),
+        );
+        let mut server = MultiServer::new(users.clone()).unwrap();
+        let server_peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
+        let first_peer: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+        let rebound_peer: SocketAddr = "127.0.0.1:10002".parse().unwrap();
+        let account = Account::new_client(kind, &format!("{root}:{key}"), String::new()).unwrap();
+        let mut rng = rand::rngs::OsRng;
+        let mut client = Client::new(&account, server_peer, &mut rng).unwrap();
+        let target = Destination::new("127.0.0.1", 53).unwrap();
+        let now = Instant::now();
+        let unix = 1700000000;
+        let request = client
+            .encode_request(&target, b"one", unix, &mut rng)
+            .unwrap();
+        let admitted = server
+            .accept_from(first_peer, &request.wire, unix, now, &mut rng)
+            .unwrap();
+        assert_eq!(admitted.user, "Live");
+        assert_eq!(admitted.level, 13);
+        assert!(
+            server
+                .accept_from(rebound_peer, &request.wire, unix, now, &mut rng)
+                .is_err()
+        );
+        let second = client
+            .encode_request(&target, b"two", unix, &mut rng)
+            .unwrap();
+        server
+            .accept_from(rebound_peer, &second.wire, unix, now, &mut rng)
+            .unwrap();
+        users.remove("live").unwrap();
+        let denied = client
+            .encode_request(&target, b"removed", unix, &mut rng)
+            .unwrap();
+        assert!(
+            server
+                .accept_from(first_peer, &denied.wire, unix, now, &mut rng)
+                .is_err()
+        );
+        let reply = server
+            .encode_reply(&admitted.session, &target, b"reply", unix, now, &mut rng)
+            .unwrap();
+        assert_eq!(reply.peer, rebound_peer);
+        assert_eq!(
+            client
+                .accept_from(server_peer, &reply.wire, unix)
+                .unwrap()
+                .payload,
+            b"reply"
+        );
+        users.add(wire).unwrap();
+        server
+            .accept_from(first_peer, &denied.wire, unix, now, &mut rng)
+            .unwrap();
+        assert!(
+            server
+                .accept_from(first_peer, &request.wire, unix, now, &mut rng)
+                .is_err()
+        );
+        let expired = now + Duration::from_secs(501);
+        assert!(
+            server
+                .encode_reply(
+                    &admitted.session,
+                    &target,
+                    b"expired",
+                    unix,
+                    expired,
+                    &mut rng
+                )
+                .is_err()
+        );
+    }
+}
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::{SeedableRng, rngs::StdRng};
 

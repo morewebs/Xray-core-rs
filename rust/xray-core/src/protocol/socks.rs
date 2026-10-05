@@ -81,10 +81,11 @@ async fn handshake4<S: AsyncRead + AsyncWrite + Unpin>(
         bail!("unsupported SOCKS4 command {command}");
     }
     Ok(Request {
-        level: 0,
+        level: settings.user_level,
         destination: Destination::new(&host, port)?,
         user: String::new(),
         initial_payload: vec![],
+        attributes: Default::default(),
         reply: Reply::Socks4,
     })
 }
@@ -156,10 +157,11 @@ async fn handshake5<S: AsyncRead + AsyncWrite + Unpin>(
         }));
     }
     Ok(Handshake::Connect(Request {
-        level: 0,
+        level: settings.user_level,
         destination,
         user,
         initial_payload: vec![],
+        attributes: Default::default(),
         reply: Reply::Socks5,
     }))
 }
