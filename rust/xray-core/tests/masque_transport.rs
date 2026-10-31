@@ -130,8 +130,8 @@ async fn masque_transport_bridges_the_destination_target_to_tcp() {
         .await
         .unwrap();
     let hub_address = hub.local_addr();
-    // The tunneled target is the destination — for a generic proxy over the
-    // masque transport that is the proxy server itself — while the resolved
+    // The tunneled target is the destination â€” for a generic proxy over the
+    // masque transport that is the proxy server itself â€” while the resolved
     // override decides where the TLS+h2 connection is dialed, which is how a
     // routing-resolved proxy address reaches the masque server.
     let destination = Destination::from(echo.address);
@@ -177,7 +177,7 @@ async fn masque_transport_connect_dials_the_destination_directly() {
         .await
         .unwrap();
     let hub_address = hub.local_addr();
-    // Without the resolved override an IP destination dials its literal —
+    // Without the resolved override an IP destination dials its literal â€”
     // the production shape, where the masque server and the tunneled proxy
     // server are the same host.
     let destination = Destination::from(hub_address);
@@ -253,17 +253,56 @@ async fn masque_without_tls_settings_fails_before_dialing() {
     assert!(error.to_string().contains("security"), "{error}");
 }
 
+/// The h3 twin of `bridge_session`: accepts one request on an `H3Hub`, asserts
+/// its extended-CONNECT target, and bridges the tunnel to the echo server.
+///
+/// The hub-side bridge is left running rather than awaited: the h3 adapter
+/// surfaces a peer's FIN only when the QUIC connection closes or idles out (a
+/// known teardown gap, reported with task-23), so the test aborts it after the
+/// payload exchange instead of asserting a prompt EOF.
+fn bridge_session_h3(
+    mut hub: masque::H3Hub,
+    expected: masque::Target,
+    echo: SocketAddr,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let request = bounded(hub.accept()).await.expect("h3 hub accept");
+        assert_eq!(request.target, expected);
+        let masque::RequestHandle::Stream(mut tunnel) = request.handle else {
+            panic!("a TCP target must bridge a stream");
+        };
+        let mut echo = TcpStream::connect(echo).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut tunnel, &mut echo).await;
+    })
+}
+
 #[tokio::test]
-async fn masque_transport_arm_rejects_http3_alpn() {
-    let (_, mut client_tls) = tls_pair();
+async fn masque_transport_arm_dials_the_quic_branch_for_an_h3_alpn() {
+    let (server_tls, mut client_tls) = tls_pair();
+    // The h3 ALPN is what selects the QUIC branch; the hub forces h3 on its
+    // side, so this is the arm's end-to-end h3 path (the old rejection is gone).
     client_tls.alpn = vec!["h3".into()];
-    let transport = masque_transport(client_tls);
-    let destination = Destination::from(SocketAddr::from(([127, 0, 0, 1], 9)));
-    let error = match bounded(transport.connect_resolved(&destination, None)).await {
-        Err(error) => error,
-        Ok(_) => panic!("an h3-only ALPN must not dial"),
-    };
-    // The arm surfaces the component dialer's policy error; the anyhow
-    // context keeps the cause chain, so check the full chain.
-    assert!(format!("{error:#}").contains("HTTP/3"), "{error:#}");
+    let echo = bounded(spawn_echo()).await;
+    let hub = masque::Hub::bind_h3("127.0.0.1:0", &masque::Settings::default(), &server_tls)
+        .await
+        .expect("bind the h3 hub");
+    let hub_address = hub.local_addr();
+    let destination = Destination::from(echo.address);
+    let server = bridge_session_h3(
+        hub,
+        masque::Target::tcp("127.0.0.1", echo.address.port()),
+        echo.address,
+    );
+    let (mut stream, bound) =
+        bounded(masque_transport(client_tls).connect_resolved(&destination, Some(&[hub_address])))
+            .await
+            .expect("the arm dials the QUIC branch");
+    assert_eq!(bound, SocketAddr::from(([0, 0, 0, 0], 0)));
+    stream.write_all(b"h3 arm payload").await.unwrap();
+    let mut echoed = [0_u8; 14];
+    bounded(stream.read_exact(&mut echoed))
+        .await
+        .expect("echo read");
+    assert_eq!(&echoed, b"h3 arm payload");
+    server.abort();
 }

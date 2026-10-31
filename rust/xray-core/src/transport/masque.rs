@@ -23,11 +23,20 @@
 //! (CONTRACT-CAPSULE, `masque_connectip::capsule`) in the stream body,
 //! matching Go's connectip HTTP/2 body handling.
 //!
-//! Not ported (see the batch report notes): HTTP/3, the address
+//! HTTP/3 is supported through the same per-target model: when the ALPN list
+//! is not h2-only the dialer takes Go's QUIC branch (forced `h3` ALPN,
+//! datagram-enabled QUIC, CONNECT-IP over HTTP/3) and UDP payloads travel as
+//! HTTP/3 datagrams (RFC 9297) instead of stream capsules. See `h3_impl`.
+//!
+//! Not ported (see the batch report notes): the address
 //! assignment/reassignment dance (`RequestAddresses`/
 //! `ReceiveAddressAssignment` needs capsule encodings outside the shared
 //! capsule contract), and finalmask/cnc transport wrapping, which belongs to
 //! the runtime.
+
+mod h3_impl;
+
+pub use h3_impl::H3Hub;
 
 use std::{
     collections::BTreeMap,
@@ -543,27 +552,10 @@ fn split_host_port(value: &str) -> Option<(String, u16)> {
 }
 
 /// `usesHTTP2` in dialer.go: HTTP/2 only when `h2` is offered and `h3` is
-/// not. Every other combination means the Go dialer would take the QUIC
-/// branch, which this port does not implement.
+/// not. Every other combination takes the QUIC/HTTP/3 branch (`h3_impl`).
 pub fn uses_http2(next_protocol: &[String]) -> bool {
     next_protocol.iter().any(|value| value == "h2")
         && !next_protocol.iter().any(|value| value == "h3")
-}
-
-/// The dial-side ALPN policy: reject the HTTP/3 branch explicitly.
-fn require_http2(tls: &TlsSettings) -> io::Result<()> {
-    if uses_http2(&tls.alpn) {
-        return Ok(());
-    }
-    if tls.alpn.iter().any(|value| value == "h3") {
-        return Err(unsupported(
-            "MASQUE over HTTP/3 (h3/QUIC) is not implemented; \
-             use HTTP/2 by removing h3 from the TLS ALPN nextProtocol list",
-        ));
-    }
-    Err(unsupported(
-        "MASQUE requires HTTP/2: add \"h2\" to the TLS ALPN nextProtocol list",
-    ))
 }
 
 struct Driver(JoinHandle<()>);
@@ -573,33 +565,63 @@ impl Drop for Driver {
     }
 }
 
-/// A reusable HTTP/2 MASQUE client connection, the Rust analogue of Go's
-/// `dialHTTP2` plus its `http2ClientConn`. Created by [MasqueClient::dial];
-/// each target then opens its own extended-CONNECT stream (RFC 8441
+/// A reusable MASQUE client connection: Go's `dialHTTP2` plus its cached HTTP/2
+/// connection, or the QUIC/HTTP/3 branch. Created by [MasqueClient::dial]; each
+/// target then opens its own extended-CONNECT request (RFC 8441
 /// `:protocol = connect-ip`).
 pub struct MasqueClient {
-    sender: h2::client::SendRequest<Bytes>,
+    h2: Option<H2Client>,
+    h3: Option<h3_impl::H3Client>,
     settings: Arc<Settings>,
     /// The `:authority` for every request, computed once like Go's
     /// `authority(config, serverName, port)`.
     authority: String,
+}
+
+struct H2Client {
+    sender: h2::client::SendRequest<Bytes>,
     _driver: Arc<Driver>,
 }
 
 impl MasqueClient {
-    /// Establishes the TLS + HTTP/2 connection: TCP connect, `h2` ALPN check
-    /// (Go: "the server negotiated ... instead of h2"), then the H2 handshake
-    /// with the window/header settings from http2.go.
+    /// Establishes the transport Go's `Dial` selects: HTTP/2 when the ALPN list
+    /// is h2-only (`usesHTTP2`), otherwise the QUIC/HTTP/3 branch.
     pub async fn dial(
         address: SocketAddr,
         host: &str,
         settings: &Settings,
         tls: &TlsSettings,
     ) -> io::Result<Self> {
-        require_http2(tls)?;
         settings
             .validate()
             .map_err(|error| unsupported(error.to_string()))?;
+        if uses_http2(&tls.alpn) {
+            let (h2, authority) = Self::dial_h2(address, host, settings, tls).await?;
+            return Ok(Self {
+                h2: Some(h2),
+                h3: None,
+                settings: Arc::new(settings.clone()),
+                authority,
+            });
+        }
+        let (h3, authority) = h3_impl::dial(address, host, settings, tls).await?;
+        Ok(Self {
+            h2: None,
+            h3: Some(h3),
+            settings: Arc::new(settings.clone()),
+            authority,
+        })
+    }
+
+    /// Go's `dialHTTP2`: TCP connect, `h2` ALPN check (Go: "the server
+    /// negotiated ... instead of h2"), then the H2 handshake with the
+    /// window/header settings from http2.go.
+    async fn dial_h2(
+        address: SocketAddr,
+        host: &str,
+        settings: &Settings,
+        tls: &TlsSettings,
+    ) -> io::Result<(H2Client, String)> {
         let config = tls
             .build_client_config()
             .map_err(|error| unsupported(error.to_string()))?;
@@ -656,22 +678,27 @@ impl MasqueClient {
         } else {
             tls.server_name.clone()
         };
-        Ok(Self {
-            sender,
-            settings: Arc::new(settings.clone()),
-            authority: settings.authority(&server_name, address.port()),
-            _driver: driver,
-        })
+        Ok((
+            H2Client {
+                sender,
+                _driver: driver,
+            },
+            settings.authority(&server_name, address.port()),
+        ))
     }
 
-    /// Opens one extended-CONNECT stream and returns the raw tunnel halves
-    /// plus the capsule context id derived from the stream id.
+    /// Opens one HTTP/2 extended-CONNECT stream and returns the raw tunnel
+    /// halves plus the capsule context id derived from the stream id.
     async fn open(&self, target: &Target) -> io::Result<(SendStream<Bytes>, ResponseFuture, u32)> {
+        let h2 = self
+            .h2
+            .as_ref()
+            .ok_or_else(|| unsupported("MASQUE client is not on HTTP/2"))?;
         let path = self
             .settings
             .request_path(target)
             .map_err(|error| unsupported(error.to_string()))?;
-        let mut sender = self.sender.clone().ready().await.map_err(h2_error)?;
+        let mut sender = h2.sender.clone().ready().await.map_err(h2_error)?;
         if !sender.is_extended_connect_protocol_enabled() {
             // errHTTP2NoExtendedConnect
             return Err(unsupported(
@@ -714,17 +741,29 @@ impl MasqueClient {
         Ok((send, response, context_id))
     }
 
-    /// Bridges one TCP target over a new extended-CONNECT stream.
+    /// Bridges one TCP target over a new extended-CONNECT stream (HTTP/2 body
+    /// or HTTP/3 request stream, whichever transport the client dialed).
     pub async fn connect_stream(&self, target: &Target) -> io::Result<BoxStream> {
+        if let Some(h3) = &self.h3 {
+            return h3
+                .connect_stream(&self.settings, &self.authority, target)
+                .await;
+        }
         let (send, response, _) = self.open(target).await?;
         let response = Self::await_response(response).await?;
         let recv = response.into_body();
         Ok(Box::new(H2Stream::client(send, recv)))
     }
 
-    /// Opens a UDP target: a capsule-framed tunnel over one extended-CONNECT
-    /// stream, as Go's connectip HTTP/2 body does.
+    /// Opens a UDP target: a capsule-framed HTTP/2 body, or RFC 9297 HTTP/3
+    /// datagrams on the QUIC connection.
     pub async fn connect_datagram(&self, target: &Target) -> io::Result<DatagramTunnel> {
+        if let Some(h3) = &self.h3 {
+            return Ok(DatagramTunnel::from_h3(
+                h3.connect_datagram(&self.settings, &self.authority, target)
+                    .await?,
+            ));
+        }
         let (send, response, context_id) = self.open(target).await?;
         let response = Self::await_response(response).await?;
         let recv = response.into_body();
@@ -935,17 +974,34 @@ impl Drop for H2Stream {
 /// quarter-stream-id rule, derived identically on both ends from the stream
 /// the tunnel rides.
 pub struct DatagramTunnel {
-    stream: H2Stream,
-    context_id: u32,
-    receive: BytesMut,
+    kind: TunnelKind,
+}
+
+enum TunnelKind {
+    /// HTTP/2: every datagram is a DATAGRAM capsule in the stream body.
+    H2 {
+        stream: H2Stream,
+        context_id: u32,
+        receive: BytesMut,
+    },
+    /// HTTP/3: RFC 9297 datagrams on the QUIC connection.
+    H3(h3_impl::H3Tunnel),
 }
 
 impl DatagramTunnel {
     fn new(stream: H2Stream, context_id: u32) -> Self {
         Self {
-            stream,
-            context_id,
-            receive: BytesMut::new(),
+            kind: TunnelKind::H2 {
+                stream,
+                context_id,
+                receive: BytesMut::new(),
+            },
+        }
+    }
+
+    pub(super) fn from_h3(tunnel: h3_impl::H3Tunnel) -> Self {
+        Self {
+            kind: TunnelKind::H3(tunnel),
         }
     }
 
@@ -953,87 +1009,102 @@ impl DatagramTunnel {
         (u32::from(send.stream_id()) - 1) / 4
     }
 
-    /// Sends one datagram as a DATAGRAM capsule. Go's `Conn.Write` rejects
-    /// oversized payloads ("packet too big for the tunnel"); empty payloads
-    /// cannot be a capsule datagram and are rejected the same way.
+    /// Sends one datagram as a DATAGRAM capsule (HTTP/2) or an RFC 9297
+    /// datagram frame (HTTP/3). Go's `Conn.Write` rejects oversized payloads
+    /// ("packet too big for the tunnel"); empty payloads are rejected too.
     pub async fn send_datagram(&mut self, payload: &[u8]) -> io::Result<()> {
-        if payload.is_empty() || payload.len() > MAX_PACKET_SIZE {
-            return Err(invalid(format!(
-                "packet too big for the tunnel: {} bytes",
-                payload.len()
-            )));
-        }
-        let mut out = Vec::with_capacity(payload.len() + 16);
-        capsule::encode(
-            &Capsule::Datagram {
-                context_id: self.context_id,
-                payload: payload.to_vec(),
-            },
-            &mut out,
-        );
-        tokio::io::AsyncWriteExt::write_all(&mut self.stream, &out).await
-    }
-
-    /// Receives one datagram into `buf` (replacing its contents), returning
-    /// the payload length. `Ok(0)` means the peer sent a CLOSE capsule or
-    /// ended the stream. Non-datagram capsules (address assignments, route
-    /// advertisements, unknown types) are consumed and ignored, like Go's
-    /// capsule body demuxer keeping only DATAGRAM for the IP layer.
-    pub async fn recv_datagram(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        loop {
-            match capsule::decode(&self.receive) {
-                Ok((capsule, consumed)) => {
-                    self.receive.advance(consumed);
-                    match capsule {
-                        Capsule::Datagram { payload, .. } => {
-                            if payload.is_empty() {
-                                continue;
-                            }
-                            let length = payload.len();
-                            buf.clear();
-                            buf.extend_from_slice(&payload);
-                            return Ok(length);
-                        }
-                        Capsule::Close => {
-                            self.receive.clear();
-                            return Ok(0);
-                        }
-                        // ADDRESS_ASSIGN, ROUTE_ADVERTISEMENT and unknown
-                        // capsules carry no datagrams for this transport.
-                        Capsule::AddressAssigned { .. }
-                        | Capsule::RouteAdvertisement { .. }
-                        | Capsule::Unknown { .. } => continue,
-                    }
+        match &mut self.kind {
+            TunnelKind::H3(tunnel) => tunnel.send_datagram(payload).await,
+            TunnelKind::H2 {
+                stream, context_id, ..
+            } => {
+                if payload.is_empty() || payload.len() > MAX_PACKET_SIZE {
+                    return Err(invalid(format!(
+                        "packet too big for the tunnel: {} bytes",
+                        payload.len()
+                    )));
                 }
-                Err(_) if self.receive.len() < MAX_CAPSULE_BUFFER => {
-                    // A partial capsule: read more of the stream body. A
-                    // genuinely malformed capsule surfaces only when the
-                    // buffer reaches the cap or the stream ends mid-capsule.
-                    let mut chunk = [0_u8; WRITE_CHUNK];
-                    let read = tokio::io::AsyncReadExt::read(&mut self.stream, &mut chunk).await?;
-                    if read == 0 {
-                        if self.receive.is_empty() {
-                            return Ok(0);
-                        }
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "MASQUE capsule stream ended mid-capsule",
-                        ));
-                    }
-                    self.receive.extend_from_slice(&chunk[..read]);
-                }
-                Err(_) => return Err(invalid("MASQUE capsule exceeds the maximum buffered size")),
+                let mut out = Vec::with_capacity(payload.len() + 16);
+                capsule::encode(
+                    &Capsule::Datagram {
+                        context_id: *context_id,
+                        payload: payload.to_vec(),
+                    },
+                    &mut out,
+                );
+                tokio::io::AsyncWriteExt::write_all(stream, &out).await
             }
         }
     }
 
-    /// Sends a CLOSE capsule and ends the stream, the graceful shutdown of
-    /// Go's `Conn.Close` for the capsule body.
+    /// Receives one datagram into `buf` (replacing its contents), returning
+    /// the payload length. `Ok(0)` means the peer closed the tunnel.
+    pub async fn recv_datagram(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        match &mut self.kind {
+            TunnelKind::H3(tunnel) => tunnel.recv_datagram(buf).await,
+            TunnelKind::H2 {
+                stream, receive, ..
+            } => loop {
+                match capsule::decode(receive) {
+                    Ok((capsule, consumed)) => {
+                        receive.advance(consumed);
+                        match capsule {
+                            Capsule::Datagram { payload, .. } => {
+                                if payload.is_empty() {
+                                    continue;
+                                }
+                                let length = payload.len();
+                                buf.clear();
+                                buf.extend_from_slice(&payload);
+                                return Ok(length);
+                            }
+                            Capsule::Close => {
+                                receive.clear();
+                                return Ok(0);
+                            }
+                            // ADDRESS_ASSIGN, ROUTE_ADVERTISEMENT and unknown
+                            // capsules carry no datagrams for this transport.
+                            Capsule::AddressAssigned { .. }
+                            | Capsule::RouteAdvertisement { .. }
+                            | Capsule::Unknown { .. } => continue,
+                        }
+                    }
+                    Err(_) if receive.len() < MAX_CAPSULE_BUFFER => {
+                        // A partial capsule: read more of the stream body. A
+                        // genuinely malformed capsule surfaces only when the
+                        // buffer reaches the cap or the stream ends mid-capsule.
+                        let mut chunk = [0_u8; WRITE_CHUNK];
+                        let read = tokio::io::AsyncReadExt::read(stream, &mut chunk).await?;
+                        if read == 0 {
+                            if receive.is_empty() {
+                                return Ok(0);
+                            }
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "MASQUE capsule stream ended mid-capsule",
+                            ));
+                        }
+                        receive.extend_from_slice(&chunk[..read]);
+                    }
+                    Err(_) => {
+                        return Err(invalid("MASQUE capsule exceeds the maximum buffered size"));
+                    }
+                }
+            },
+        }
+    }
+
+    /// Ends the tunnel, the graceful shutdown of Go's `Conn.Close`.
     pub async fn close(&mut self) -> io::Result<()> {
-        let mut out = Vec::new();
-        capsule::encode(&Capsule::Close, &mut out);
-        tokio::io::AsyncWriteExt::write_all(&mut self.stream, &out).await?;
-        tokio::io::AsyncWriteExt::shutdown(&mut self.stream).await
+        match &mut self.kind {
+            TunnelKind::H3(tunnel) => tunnel.close().await,
+            TunnelKind::H2 { stream, .. } => {
+                let mut out = Vec::new();
+                capsule::encode(&Capsule::Close, &mut out);
+                tokio::io::AsyncWriteExt::write_all(stream, &out).await?;
+                tokio::io::AsyncWriteExt::shutdown(stream).await
+            }
+        }
     }
 }
 
@@ -1085,6 +1156,22 @@ impl Hub {
             incoming,
             _driver: driver,
         })
+    }
+
+    /// Binds the HTTP/3 (QUIC) twin of this listener: the same compiled
+    /// `Settings`/TLS pair behind a QUIC endpoint, where each accepted
+    /// extended-CONNECT request becomes the same [MasqueRequest]. Go's server
+    /// side of `dialer.go`'s QUIC branch.
+    pub async fn bind_h3(
+        address: impl tokio::net::ToSocketAddrs,
+        settings: &Settings,
+        tls: &TlsSettings,
+    ) -> io::Result<H3Hub> {
+        let address = tokio::net::lookup_host(address)
+            .await?
+            .next()
+            .ok_or_else(|| invalid("MASQUE h3 bind address resolved to nothing"))?;
+        h3_impl::H3Hub::bind(address, settings, tls).await
     }
 
     /// The bound loopback address clients dial.
@@ -1486,33 +1573,23 @@ mod tests {
     }
 
     #[test]
-    fn alpn_policy_rejects_http3_branch() {
+    fn alpn_policy_selects_the_go_branch() {
+        // `usesHTTP2`: h2 present and h3 absent is the only HTTP/2 case; every
+        // other combination takes the QUIC/HTTP/3 branch (`h3_impl`).
         assert!(uses_http2(&["h2".to_owned()]));
         assert!(!uses_http2(&["h2".to_owned(), "h3".to_owned()]));
         assert!(!uses_http2(&["h3".to_owned()]));
         assert!(!uses_http2(&[] as &[String]));
-        let h3 = TlsSettings {
-            alpn: vec!["h3".to_owned()],
-            ..Default::default()
-        };
-        assert!(
-            require_http2(&h3)
-                .unwrap_err()
-                .to_string()
-                .contains("HTTP/3")
-        );
-        let both = TlsSettings {
-            alpn: vec!["h2".to_owned(), "h3".to_owned()],
-            ..Default::default()
-        };
-        assert!(
-            require_http2(&both)
-                .unwrap_err()
-                .to_string()
-                .contains("HTTP/3")
-        );
-        let none = TlsSettings::default();
-        assert!(require_http2(&none).unwrap_err().to_string().contains("h2"));
+        // The RFC 9297 quarter-stream-id framing the h3 tunnel depends on:
+        // varint round trips and the stream-id shift agree with h3's
+        // `StreamId::index()`.
+        for (value, length) in [(0u64, 1), (63, 1), (64, 2), (16_383, 2), (16_384, 4)] {
+            let mut out = Vec::new();
+            h3_impl::write_varint(value, &mut out);
+            assert_eq!(out.len(), length, "{value}");
+            assert_eq!(h3_impl::read_varint(&out), Some((value, length)), "{value}");
+        }
+        assert_eq!(h3_impl::read_varint(&[0x40]), None);
     }
 
     #[test]
@@ -1705,39 +1782,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dial_rejects_http3_and_requires_h2_alpn_before_connecting() {
+    async fn dial_selects_the_branch_from_the_alpn_list() {
         let (server_tls, client_tls, host) = tls_pair();
         let hub = Hub::bind("127.0.0.1:0", &Settings::default(), &server_tls)
             .await
             .unwrap();
         let address = hub.local_addr();
-        let mut h3 = client_tls.clone();
-        h3.alpn = vec!["h3".into()];
-        let Err(error) = bounded(MasqueClient::dial(
-            address,
-            &host,
-            &Settings::default(),
-            &h3,
-        ))
-        .await
-        else {
-            panic!("an h3-only ALPN must not dial");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("HTTP/3"));
-        let mut no_alpn = client_tls.clone();
-        no_alpn.alpn = vec![];
-        let Err(error) = bounded(MasqueClient::dial(
-            address,
-            &host,
-            &Settings::default(),
-            &no_alpn,
-        ))
-        .await
-        else {
-            panic!("an empty ALPN must not dial");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("h2"));
+        // An h2-only ALPN list dials the HTTP/2 hub.
+        let mut h2 = client_tls.clone();
+        h2.alpn = vec!["h2".into()];
+        MasqueClient::dial(address, &host, &Settings::default(), &h2)
+            .await
+            .expect("an h2-only ALPN dials the HTTP/2 hub");
+        // Every other shape (h3 present, or no ALPN at all) selects the
+        // QUIC/HTTP/3 branch, exactly like Go's `usesHTTP2`; the branch's dial
+        // itself is proven end to end by `tests/masque_h3_transport.rs`.
+        for alpn in [
+            vec!["h3".to_owned()],
+            vec!["h2".to_owned(), "h3".to_owned()],
+            Vec::new(),
+        ] {
+            assert!(
+                !uses_http2(&alpn),
+                "{alpn:?} must select the QUIC/HTTP/3 branch"
+            );
+        }
     }
 }

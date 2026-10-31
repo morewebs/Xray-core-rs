@@ -93,13 +93,17 @@ fn masque_rejects_unknown_congestion_values_by_name() {
     );
 }
 
-/// Go's MASQUE congestion mapping only runs on the QUIC (h3) branch; this port
-/// must refuse that branch by name rather than dial HTTP/2 with the value
-/// silently dropped.
+/// Go's MASQUE congestion mapping runs on the QUIC (h3) branch, and this port
+/// now serves that branch, so an h3 ALPN list must validate rather than being
+/// refused. (Before h3 support it was a named `h2-only ALPN` rejection; this
+/// pins the new contract so the rejection cannot reappear silently.)
 #[test]
-fn masque_http3_branch_is_a_named_rejection() {
+fn masque_http3_branch_accepts_the_go_alpn_shape() {
     let mut config = masque(json!({"congestion": "bbr"}));
     config["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"] = json!(["h3"]);
-    let message = error(&config).expect("the h3 branch is not implemented");
-    assert!(message.contains("h2-only ALPN"), "{message:?}");
+    assert_eq!(
+        error(&config),
+        None,
+        "an h3 ALPN list selects Go's QUIC branch and must compile"
+    );
 }
