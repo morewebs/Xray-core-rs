@@ -291,3 +291,136 @@ Every supported platform/target needs build and runtime evidence. Independent
 interoperability must cover each claimed mode. Unsupported selectors must fail
 explicitly. A green build, generated protobuf bindings, source retirement or
 limited loopback matrices alone cannot close these requirements.
+
+## October 31, 2026 — verification baseline repaired
+
+The tree at `2822fa78` did **not** pass its own declared gates. This section
+records what was broken, the premises the Go oracle overturned, and the state
+that is now verified. It adds no interoperability evidence and moves no
+inventory row.
+
+### Starting state (measured here, not reported)
+
+| Gate | State at `2822fa78` |
+|---|---|
+| `cargo test --workspace --locked` | **10 failing tests across 6 targets** |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | **34+ error sites**, every one pre-existing |
+| `cargo fmt --all -- --check` | clean |
+
+The clippy failures are toolchain drift, not code regressions: the toolchain on
+this host is `rustc 1.99.1 (2026-10-13)`, newer than the checkpoint whose
+"clippy clean" claim this document recorded. New lints (`chunks_exact` with a
+constant size, `map_entry`, `collapsible_if`, `manual_range_patterns`,
+`items_after_test_module`, `byte_char_slices`) fired in files nobody had
+touched. A green test run on an older toolchain does not survive a newer one;
+the gate now holds on 1.99.1.
+
+### Failures repaired
+
+1. **Byte-exact fixtures were corrupted by the Windows checkout.** The
+   Go-captured fixtures (`mlkem768-*.txt`, `mldsa65-*.txt`, `ech-sequence.txt`,
+   `ca.pem`) are read with `include_str!`/`include_bytes!`, so whatever line
+   endings sit in the working tree become the expected value. `core.autocrlf=true`
+   rewrote them to CRLF on checkout while the committed blobs are LF, and four
+   byte-for-byte assertions failed although the Rust output was correct. A new
+   `.gitattributes` pins `**/fixtures/**` and `*.pem` to `-text`, and the 20
+   affected files were re-materialised as LF.
+2. **`webhook::routing_webhook_packet_session_metadata_matches_go` panicked** on
+   an absent `XRAY_GO_BINARY` instead of self-skipping, unlike the other ~60
+   reference-gated tests. It now prints `SKIPPED` and returns, so a run without
+   the reference binary is honest about what did not execute.
+3. **Three stale expectations, reconciled against the Go source at `b032f4c6`**
+   (the pre-removal tree remains the oracle):
+   - hysteria `config_rejects_unsupported_hysteria_shapes` still demanded the BBR
+     named rejection after native BBR/Brutal/Reno landed. Replaced by
+     `config_congestion_contract_matches_source`, which asserts Go's accepted
+     spellings and exact messages, that the default resolves to pinned
+     `Bbr(Standard)` for a zero *and* a nonzero peer rate, and — with a negative
+     control on a real QUIC connection — that the production seam
+     `NativeCongestion::apply_authenticated` installs `BbrController` instead of
+     silently keeping Quinn's own controller.
+   - headers `go_test_connection_inv_path_answers_404_and_closes` raced a Windows
+     RST: a payload write landing after the peer closed makes Windows reset the
+     connection and **discard the already-buffered 404**, so
+     `read_to_end().unwrap()` failed intermittently (15/15 in isolation). Go's
+     own test only asserts that the read errored, never the bytes. The test now
+     sends request and body in one write, tolerates EOF *or* reset, and asserts
+     the exact `resp404` block, its terminator, and that the body was never
+     relayed — stronger than the five `contains` checks it replaced.
+   - DNS `no_implicit_system_bootstrap_...` failed here because
+     `resolver.invalid` outlived the 5s query budget, surfacing
+     `DnsError::Timeout` instead of the dial error. The endpoint is now a hostname
+     on a closed loopback port (immediate `ConnectionRefused`, no external DNS),
+     and the security property is proved directly: `dial_target()` is Local with
+     an empty bootstrap list, the error chain carries `ConnectionRefused`,
+     `connect_bootstrap` refuses a hostname with no bootstrap rather than dialing,
+     a routed endpoint still refuses `query()`, and a pre-cancelled query yields a
+     typed `Interrupted` with the dialer never called.
+4. **The suite could not be run twice.** Two failures appeared only under the full
+   parallel suite and passed in isolation: `start_on_free_port` chose a TCP
+   ephemeral port and then required UDP on the same number (a TCP-chosen port is
+   often unbindable for UDP on Windows) and also raced the gap before
+   `Server::start`; `handler_runtime`'s `AddInbound` bound a port picked and
+   dropped earlier (`os error 10048`). Both are now UDP-first, hold their probes
+   until the bind, and retry only on bind conflicts through a shared
+   `tests/common/mod.rs`. Scaffolding only — no assertion and no production path
+   changed. Three consecutive full-suite runs were green.
+
+### Premises the oracle overturned (nothing was changed)
+
+Two proposed production changes were withdrawn after checking the Go source.
+Recording them matters because applying either would have been a parity
+regression:
+
+- **SOCKS UDP reply destination.** A test expected the resolved IP where a domain
+  was requested. Go replies with the destination it admitted:
+  `proxy/socks/server.go` uses `payload.UDP` when present, freedom's
+  `NewPacketReader` maps the response source back to `InitUnchangedAddr`, and the
+  SOCKS outbound forwards `buffer.UDP = &dest`. A domain returns as a domain. The
+  expectation was corrected; the runtime was already faithful.
+- **"JSON freedom pins UDP links" was reported as a Rust defect and is Go
+  behaviour.** `infra/conf/xray.go`'s `OutboundDetourConfig.Build` always packs a
+  `SenderConfig`, so a JSON outbound always builds a non-nil
+  `MemoryStreamConfig` whose `FinalMask` wrapper pins the dial endpoint, and
+  freedom then falls back to `buf.SequentialWriter`, which ignores `b.UDP`. Only
+  a raw-protobuf outbound with absent `SenderSettings` reaches
+  `internet.DialSystem` and its unconnected `PacketConnWrapper` — exactly what
+  `wire_sender_settings_absent` selects. No production change was made; a
+  regression test now pins the Go behaviour so a future "fix" cannot diverge
+  from it: `json_freedom_link_pins_the_first_admitted_udp_endpoint_like_go`.
+
+### Coverage and documentation added
+
+- `rust/xray-core/tests/masque_congestion.rs` (3 tests) pins Go's shared
+  `quicParams` value set for a MASQUE outbound — including `"reno"` and
+  `"force-brutal"`, which Go's MASQUE switch does accept — plus the named
+  `h2-only ALPN` rejection for the unported HTTP/3 branch.
+- `rust/notes/HYSTERIA.md` was rewritten: it still claimed BBR/Brutal were
+  unported, that `supported_native_controller()` rejected them, and that no
+  native inbound listener existed. All three are false; every corrected claim now
+  cites the implementing file, and only limits that were re-verified survive.
+
+### Verified state of this session
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --locked --no-fail-fast` | **44 target summaries, 1556 passed, 0 failed, 42 ignored** |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo fmt --all -- --check` | exit 0 |
+
+The 42 ignored are the reference-gated process, protobuf and component tests that
+need `XRAY_GO_BINARY` or a separate explicit run.
+
+**Not claimed:** no Go reference binary was built in this session, so the process
+interoperability matrices (`interop` 89, `transport_interop` 6, `xhttp_modes` 12,
+`protobuf_interop` 31, HandlerService/RoutingService, the five pinned fixtures),
+the DNS/UDP parity scripts, and the platform/release checks were **not** re-run.
+The inventory rows and earlier dated ledgers remain the authority for
+interoperability evidence. A green native suite is not parity.
+
+One residual difference recorded while checking (unchanged, deliberate): Go's
+pinned UDP path reads from an *unconnected* socket, so a response from a
+different source is accepted and labelled with the first destination; the native
+direct relay uses a connected socket and filters responses by the admitted
+endpoint (`runtime/udp.rs` documents this tightening). Send-side behaviour is
+identical.

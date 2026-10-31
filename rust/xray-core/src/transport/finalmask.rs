@@ -194,9 +194,14 @@ impl QuicParamsSettings {
         // their defaults stay as the documented deviations (PARITY_AUDIT.md):
         // quinn never sends stateless resets, always applies GSO where the
         // platform supports it, and never parrots Chrome's QUIC fingerprint.
+        // Go's Debug flag only sets HYSTERIA_BBR_DEBUG/HYSTERIA_BRUTAL_DEBUG
+        // (infra/conf/transport_internet.go), which the pinned controllers read
+        // to emit internal traces. The native controllers implement none of
+        // that trace surface, so the flag stays a named rejection rather than a
+        // silent acceptance that would produce no debug output at all.
         ensure!(
             !self.debug,
-            "quicParams debug tracing belongs to the unported Hysteria congestion controllers"
+            "quicParams debug requires the HYSTERIA_BBR_DEBUG/HYSTERIA_BRUTAL_DEBUG trace hooks, which the native congestion controllers do not implement"
         );
         ensure!(
             !self.disable_gso,

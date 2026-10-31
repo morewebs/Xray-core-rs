@@ -1,6 +1,12 @@
 # Remaining work and resumption order
 
-**Implementation remains paused. This queue is not authorization to resume.**
+**Status: historical pause record, superseded.** The pause this file announced has
+been lifted and implementation resumed; `Docs/MIGRATION_STATUS.md` is the current
+status document. The queue below is retained as the record of what the pause
+snapshot believed was outstanding — several items have since been implemented
+(for example top-level DNS configuration, Hysteria/BBR/Brutal congestion,
+MASQUE, and the protobuf projections). Read `MIGRATION_STATUS.md` for the living
+gap list before acting on anything here.
 
 ## Immediate known defect: protobuf certificate locations
 
