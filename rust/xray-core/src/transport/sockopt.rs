@@ -420,6 +420,114 @@ impl DomainStrategy {
             _ => anyhow::bail!("unsupported domain strategy: {value}"),
         })
     }
+
+    /// Go's `strategy` table (`transport/internet/config.go`):
+    /// `(strategy, prefer, fallback)` where strategy 1 = use and 2 = force.
+    fn table(self) -> (u8, u8, u8) {
+        match self {
+            Self::AsIs => (0, 0, 0),
+            Self::UseIp => (1, 0, 0),
+            Self::UseIp4 => (1, 4, 0),
+            Self::UseIp6 => (1, 6, 0),
+            Self::UseIp46 => (1, 4, 6),
+            Self::UseIp64 => (1, 6, 4),
+            Self::ForceIp => (2, 0, 0),
+            Self::ForceIp4 => (2, 4, 0),
+            Self::ForceIp6 => (2, 6, 0),
+            Self::ForceIp46 => (2, 4, 6),
+            Self::ForceIp64 => (2, 6, 4),
+        }
+    }
+
+    /// `DomainStrategy.HasStrategy`: AsIs never performs a lookup.
+    pub fn has_strategy(self) -> bool {
+        self.table().0 != 0
+    }
+
+    /// `DomainStrategy.ForceIP`: a failed lookup is fatal instead of falling
+    /// back to the dialer's own system resolution.
+    pub fn is_force(self) -> bool {
+        self.table().0 == 2
+    }
+
+    fn prefer_ip4(self) -> bool {
+        matches!(self.table().1, 4 | 0)
+    }
+
+    fn prefer_ip6(self) -> bool {
+        matches!(self.table().1, 6 | 0)
+    }
+
+    fn has_fallback(self) -> bool {
+        self.table().2 != 0
+    }
+
+    fn fallback_ip4(self) -> bool {
+        self.table().2 == 4
+    }
+
+    fn fallback_ip6(self) -> bool {
+        self.table().2 == 6
+    }
+
+    /// Go `LookupForIP`'s first query: a nil local address asks for the
+    /// preferred families; a concrete source narrows to the source family and
+    /// only includes the other family when it is a configured fallback.
+    pub fn families(self, source: Option<std::net::IpAddr>) -> Families {
+        let (ipv4, ipv6) = match source {
+            None => (self.prefer_ip4(), self.prefer_ip6()),
+            Some(std::net::IpAddr::V4(_)) => {
+                (self.prefer_ip4(), self.prefer_ip6() && self.fallback_ip6())
+            }
+            Some(std::net::IpAddr::V6(_)) => {
+                (self.prefer_ip4() && self.fallback_ip4(), self.prefer_ip6())
+            }
+        };
+        Families { ipv4, ipv6 }
+    }
+
+    /// Go `LookupForIP`'s retry query after an empty/failed first lookup:
+    /// only runs when a fallback family is configured AND the source address
+    /// is nil.
+    pub fn fallback_families(self, source: Option<std::net::IpAddr>) -> Option<Families> {
+        (self.has_fallback() && source.is_none()).then(|| Families {
+            ipv4: self.fallback_ip4(),
+            ipv6: self.fallback_ip6(),
+        })
+    }
+}
+
+/// The address families a dial lookup asks for (Go's `dns.IPOption`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Families {
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
+
+impl Families {
+    pub const BOTH: Self = Self {
+        ipv4: true,
+        ipv6: true,
+    };
+
+    pub fn keeps(self, address: std::net::IpAddr) -> bool {
+        match address {
+            std::net::IpAddr::V4(_) => self.ipv4,
+            std::net::IpAddr::V6(_) => self.ipv6,
+        }
+    }
+}
+
+pub type DialResolveFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Vec<std::net::IpAddr>>> + Send>>;
+
+/// The routing/DNS layer behind `sockopt.domainStrategy` (Go's package-level
+/// `dnsClient` in `transport/internet/dialer.go`). The runtime injects the
+/// configured DNS app adapter; a missing resolver uses the system resolver,
+/// which is exactly what Go's default DNS client does when no servers are
+/// configured.
+pub trait DialResolver: Send + Sync {
+    fn resolve(&self, host: String, families: Families) -> DialResolveFuture;
 }
 
 /// `internet.AddressPortStrategy` with Go's case-insensitive switch.

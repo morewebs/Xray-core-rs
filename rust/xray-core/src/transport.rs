@@ -85,7 +85,7 @@ impl InboundListener {
                 // (transport/internet/tcp/hub.go + TCPListener.Accept).
                 let mut stream: BoxStream = Box::new(stream);
                 if let Some(chain) = masks.as_deref().filter(|chain| chain.has_tcp()) {
-                    stream = chain.wrap_tcp(stream);
+                    stream = chain.wrap_tcp_server(stream);
                 }
                 Ok((stream, source, bound))
             }
@@ -307,6 +307,10 @@ pub struct OutboundTransport {
     /// The compiled streamSettings `finalmask` chain (see
     /// [InboundTransport::finalmask]).
     pub finalmask: Option<std::sync::Arc<finalmask::chain::FinalMaskChain>>,
+    /// The routing/DNS resolver behind `sockopt.domainStrategy` (Go's
+    /// package-level dnsClient in transport/internet/dialer.go). Injected by
+    /// the runtime; a missing resolver uses the system resolver.
+    pub dial_resolver: Option<std::sync::Arc<dyn sockopt::DialResolver>>,
 }
 
 impl OutboundTransport {
@@ -372,6 +376,7 @@ impl OutboundTransport {
             let reality = self.reality.clone();
             let sockopt = self.sockopt.clone();
             let finalmask = self.finalmask.clone();
+            let resolver = self.dial_resolver.clone();
             let resolved = resolved.map(|addresses| {
                 std::sync::Arc::<[std::net::SocketAddr]>::from(addresses.to_vec())
             });
@@ -381,18 +386,20 @@ impl OutboundTransport {
                 let reality = reality.clone();
                 let sockopt = sockopt.clone();
                 let finalmask = finalmask.clone();
+                let resolver = resolver.clone();
                 let resolved = resolved.clone();
                 Box::pin(async move {
                     let operation = async {
-                        open_tcp_tls(
-                            &remote,
-                            tls.as_ref(),
-                            reality.as_ref(),
-                            resolved.as_deref(),
+                        open_tcp_tls(TcpDial {
+                            destination: &remote,
+                            tls: tls.as_ref(),
+                            reality: reality.as_ref(),
+                            resolved: resolved.as_deref(),
                             require_h2,
-                            sockopt.as_deref(),
-                            finalmask.as_deref(),
-                        )
+                            options: sockopt.as_deref(),
+                            finalmask: finalmask.as_deref(),
+                            resolver: resolver.as_deref(),
+                        })
                         .await
                         .map(|(stream, _)| stream)
                         .map_err(io::Error::other)
@@ -413,15 +420,16 @@ impl OutboundTransport {
                 std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             ));
         }
-        let (mut stream, bound) = open_tcp_tls(
+        let (mut stream, bound) = open_tcp_tls(TcpDial {
             destination,
-            self.tls.as_ref(),
-            self.reality.as_ref(),
+            tls: self.tls.as_ref(),
+            reality: self.reality.as_ref(),
             resolved,
-            self.grpc.is_some(),
-            self.sockopt.as_deref(),
-            self.finalmask.as_deref(),
-        )
+            require_h2: self.grpc.is_some(),
+            options: self.sockopt.as_deref(),
+            finalmask: self.finalmask.as_deref(),
+            resolver: self.dial_resolver.as_deref(),
+        })
         .await?;
         if let Some(config) = &self.grpc {
             let authority = config.authority_for(
@@ -543,25 +551,35 @@ impl OutboundTransport {
     }
 }
 
-async fn open_tcp_tls(
-    destination: &crate::address::Destination,
-    tls: Option<&tls::TlsClient>,
-    reality: Option<&reality::handshake::ClientConfig>,
-    resolved: Option<&[std::net::SocketAddr]>,
+/// Everything one TCP transport dial needs beyond the transport itself.
+struct TcpDial<'a> {
+    destination: &'a crate::address::Destination,
+    tls: Option<&'a tls::TlsClient>,
+    reality: Option<&'a reality::handshake::ClientConfig>,
+    resolved: Option<&'a [std::net::SocketAddr]>,
     require_h2: bool,
-    options: Option<&sockopt::CompiledSockopt>,
-    finalmask: Option<&finalmask::chain::FinalMaskChain>,
-) -> anyhow::Result<(BoxStream, std::net::SocketAddr)> {
-    use crate::address::Address;
-    let stream = if let Some(addresses) = resolved {
-        tokio::net::TcpStream::connect(addresses).await?
-    } else {
-        match &destination.address {
-            Address::Ip(ip) => tokio::net::TcpStream::connect((*ip, destination.port)).await?,
-            Address::Domain(host) => {
-                tokio::net::TcpStream::connect((host.as_str(), destination.port)).await?
-            }
-        }
+    options: Option<&'a sockopt::CompiledSockopt>,
+    finalmask: Option<&'a finalmask::chain::FinalMaskChain>,
+    resolver: Option<&'a dyn sockopt::DialResolver>,
+}
+
+async fn open_tcp_tls(dial: TcpDial<'_>) -> anyhow::Result<(BoxStream, std::net::SocketAddr)> {
+    let TcpDial {
+        destination,
+        tls,
+        reality,
+        resolved,
+        require_h2,
+        options,
+        finalmask,
+        resolver,
+    } = dial;
+    // The `resolved` override wins (admission already answered the freedom
+    // strategy); otherwise the dial follows Go's `DialSystem` order:
+    // addressPortStrategy (a named rejection at config) then domainStrategy.
+    let stream = match resolved {
+        Some(addresses) => tokio::net::TcpStream::connect(addresses).await?,
+        None => dial_target(destination, options, resolver).await?,
     };
     stream.set_nodelay(true)?;
     let network = if stream.peer_addr()?.is_ipv4() {
@@ -580,7 +598,7 @@ async fn open_tcp_tls(
     // Go's tcp dialer wraps the raw socket with streamSettings FinalMask before
     // TLS/REALITY (transport/internet/tcp/dialer.go: FinalMask.DialTCP first).
     let mut stream: BoxStream = if let Some(chain) = finalmask.filter(|chain| chain.has_tcp()) {
-        chain.wrap_tcp(Box::new(stream))
+        chain.wrap_tcp_client(Box::new(stream))
     } else {
         Box::new(stream)
     };
@@ -610,6 +628,260 @@ async fn open_tcp_tls(
         };
     }
     Ok((stream, bound))
+}
+
+// Marks a task that is already resolving a `sockopt.domainStrategy` name. The
+// DNS app's own queries are dispatched through the outbound manager, so a
+// proxy outbound whose *server name* needs that same DNS app would resolve
+// itself forever — the native analog of Go's `SkipDNSResolve` cycle guard.
+tokio::task_local! {
+    static DOMAIN_STRATEGY_RESOLVING: ();
+}
+
+/// Go's `DialSystem` destination handling for one TCP connection: the
+/// `domainStrategy` lookup (addressPortStrategy is a named rejection at config
+/// because std/tokio expose no SRV/TXT system lookups) and, when configured,
+/// the happy-eyeballs race. A domain with no strategy, or a non-force lookup
+/// failure, dials through the system resolver exactly like Go.
+async fn dial_target(
+    destination: &crate::address::Destination,
+    options: Option<&sockopt::CompiledSockopt>,
+    resolver: Option<&dyn sockopt::DialResolver>,
+) -> anyhow::Result<tokio::net::TcpStream> {
+    use crate::address::Address;
+    if let (Some(options), Address::Domain(host)) = (options, &destination.address)
+        && options.domain_strategy.has_strategy()
+    {
+        if DOMAIN_STRATEGY_RESOLVING.try_with(|()| ()).is_ok() {
+            // Fail closed with a named error instead of recursing until the
+            // stack dies: the DNS query this lookup needs is itself routed
+            // through the outbound being dialed.
+            anyhow::bail!(
+                "sockopt.domainStrategy resolution of {host} re-entered itself: the DNS app's \
+                 own queries route through the outbound whose server name is being resolved; \
+                 add a routing rule that sends the dns inbound tag to a direct outbound"
+            );
+        }
+        match DOMAIN_STRATEGY_RESOLVING
+            .scope((), resolve_dial_addresses(host, options, resolver))
+            .await
+        {
+            Ok(ips) => {
+                let happy = options.happy_eyeballs;
+                // Go: one random answer when racing is disabled or impossible.
+                if happy.try_delay_ms == 0 || happy.max_concurrent_try == 0 || ips.len() < 2 {
+                    let index = {
+                        use rand::Rng as _;
+                        rand::thread_rng().gen_range(0..ips.len())
+                    };
+                    return Ok(
+                        tokio::net::TcpStream::connect((ips[index], destination.port)).await?,
+                    );
+                }
+                let ips = sort_ips(ips, happy.prioritize_ipv6, happy.interleave);
+                return race_tcp_dial(ips, destination.port, options).await;
+            }
+            Err(error) if !options.domain_strategy.is_force() => {
+                // Go logs and lets the dialer resolve the name itself.
+                tracing::debug!(
+                    %error,
+                    host,
+                    "sockopt.domainStrategy lookup failed; dialing the name with the system resolver"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(match &destination.address {
+        Address::Ip(ip) => tokio::net::TcpStream::connect((*ip, destination.port)).await?,
+        Address::Domain(host) => {
+            tokio::net::TcpStream::connect((host.as_str(), destination.port)).await?
+        }
+    })
+}
+
+/// Go `LookupForIP`: the preferred families, then the configured fallback
+/// families when the first answer is empty or failed (nil source only); an
+/// empty final answer is an error (`dns.ErrEmptyResponse`).
+async fn resolve_dial_addresses(
+    host: &str,
+    options: &sockopt::CompiledSockopt,
+    resolver: Option<&dyn sockopt::DialResolver>,
+) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    let strategy = options.domain_strategy;
+    // The outbound gateway (Go's `src`) is not bound on this dial path.
+    let source = None;
+    let mut answer = lookup_dial(host, strategy.families(source), resolver).await;
+    let retry = answer.as_ref().is_err() || answer.as_ref().is_ok_and(|ips| ips.is_empty());
+    if retry && let Some(families) = strategy.fallback_families(source) {
+        answer = lookup_dial(host, families, resolver).await;
+    }
+    let ips = answer?;
+    if ips.is_empty() {
+        anyhow::bail!("sockopt.domainStrategy lookup returned no addresses for {host}");
+    }
+    Ok(ips)
+}
+
+async fn lookup_dial(
+    host: &str,
+    families: sockopt::Families,
+    resolver: Option<&dyn sockopt::DialResolver>,
+) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    match resolver {
+        Some(resolver) => Ok(resolver.resolve(host.to_owned(), families).await?),
+        None => Ok(tokio::net::lookup_host((host, 0))
+            .await?
+            .map(|address| address.ip())
+            .filter(|ip| families.keeps(*ip))
+            .collect()),
+    }
+}
+
+/// Go `sortIPs` (RFC 8305): interleave the two families; a single-family
+/// answer keeps its resolver order unchanged. `interleave == 0` consumes one
+/// family fully before the other, exactly like the Go loop.
+fn sort_ips(
+    mut ips: Vec<std::net::IpAddr>,
+    prioritize_ipv6: bool,
+    interleave: u32,
+) -> Vec<std::net::IpAddr> {
+    let (ip4, ip6): (Vec<_>, Vec<_>) = ips.drain(..).partition(|ip| ip.is_ipv4());
+    if ip4.is_empty() || ip6.is_empty() {
+        return ip4.into_iter().chain(ip6).collect();
+    }
+    let interleave = interleave as usize;
+    let mut out = Vec::with_capacity(ip4.len() + ip6.len());
+    let (mut v4, mut v6) = (0usize, 0usize);
+    let mut v4_turn = !prioritize_ipv6;
+    let mut turn = 0usize;
+    loop {
+        if v4_turn {
+            out.push(ip4[v4]);
+            v4 += 1;
+            if v4 == ip4.len() {
+                out.extend(ip6[v6..].iter().copied());
+                break;
+            }
+        } else {
+            out.push(ip6[v6]);
+            v6 += 1;
+            if v6 == ip6.len() {
+                out.extend(ip4[v4..].iter().copied());
+                break;
+            }
+        }
+        turn += 1;
+        if interleave > 0 && turn == interleave {
+            v4_turn = !v4_turn;
+            turn = 0;
+        }
+    }
+    out
+}
+
+type RaceFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<T>> + Send>>;
+
+async fn wait_for_start(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Go `TcpRaceDial` core, generic over the attempt so the inter-attempt delay,
+/// ordering, concurrency cap and first-success-wins semantics are directly
+/// testable with a blackholed family.
+async fn race_attempts<T, F>(
+    ips: Vec<std::net::IpAddr>,
+    try_delay: std::time::Duration,
+    max_concurrent: usize,
+    dial: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: Fn(std::net::IpAddr) -> RaceFuture<T> + Send + Sync + Clone + 'static,
+{
+    if ips.is_empty() {
+        return Err(io::Error::other(
+            "happy eyeballs requires at least one address",
+        ));
+    }
+    let max_concurrent = max_concurrent.max(1).min(ips.len());
+    let mut joins = tokio::task::JoinSet::new();
+    let mut next = 0usize;
+    let mut active = 0usize;
+    let mut last_error = None;
+    let mut next_start: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
+    loop {
+        let started_at = next_start.unwrap_or_else(tokio::time::Instant::now);
+        tokio::select! {
+            _ = wait_for_start(next_start), if next_start.is_some() => {
+                next_start = None;
+                if next < ips.len() && active < max_concurrent {
+                    let ip = ips[next];
+                    next += 1;
+                    active += 1;
+                    let dial = dial.clone();
+                    joins.spawn(async move { dial(ip).await });
+                    if next < ips.len() && active < max_concurrent {
+                        next_start = Some(started_at + try_delay);
+                    }
+                }
+            }
+            joined = joins.join_next(), if active > 0 => {
+                let Some(joined) = joined else { break };
+                active -= 1;
+                match joined {
+                    Ok(Ok(value)) => {
+                        joins.abort_all();
+                        return Ok(value);
+                    }
+                    Ok(Err(error)) => {
+                        last_error = Some(error);
+                        // Go: a failed attempt frees its slot and the next
+                        // attempt starts immediately (timer.Reset(0)).
+                        if next < ips.len() && active < max_concurrent {
+                            next_start = Some(tokio::time::Instant::now());
+                        }
+                    }
+                    Err(error) => last_error = Some(io::Error::other(error)),
+                }
+                if active == 0 && next >= ips.len() {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("happy eyeballs: no attempt ran")))
+}
+
+async fn race_tcp_dial(
+    ips: Vec<std::net::IpAddr>,
+    port: u16,
+    options: &sockopt::CompiledSockopt,
+) -> anyhow::Result<tokio::net::TcpStream> {
+    let happy = options.happy_eyeballs;
+    let options = std::sync::Arc::new(options.clone());
+    let stream = race_attempts(
+        ips,
+        std::time::Duration::from_millis(happy.try_delay_ms),
+        usize::try_from(happy.max_concurrent_try).unwrap_or(usize::MAX),
+        move |ip| {
+            let options = options.clone();
+            Box::pin(async move {
+                let stream = tokio::net::TcpStream::connect((ip, port)).await?;
+                stream.set_nodelay(true)?;
+                options.apply_outbound(
+                    sockopt::SocketNet::tcp_for(ip.is_ipv6()),
+                    &socket2::SockRef::from(&stream),
+                )?;
+                Ok(stream)
+            })
+        },
+    )
+    .await?;
+    Ok(stream)
 }
 
 /// The MASQUE dial candidates, mirroring how [open_tcp_tls] resolves the
@@ -800,5 +1072,111 @@ mod socket_runtime_tests {
         assert!(socket2::SockRef::from(raw).only_v6().unwrap());
         listener.close().await.unwrap();
         assert!(transport.bind(([127, 0, 0, 1], 0).into()).await.is_err());
+    }
+
+    fn addresses(values: &[&str]) -> Vec<std::net::IpAddr> {
+        values.iter().map(|value| value.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn sort_ips_interleaves_families_rfc8305() {
+        let mixed = addresses(&["192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"]);
+        // v4 first with interleave 1.
+        assert_eq!(
+            sort_ips(mixed.clone(), false, 1),
+            addresses(&["192.0.2.1", "2001:db8::1", "192.0.2.2", "2001:db8::2"])
+        );
+        // prioritizeIpv6 starts the v6 family.
+        assert_eq!(
+            sort_ips(mixed, true, 1),
+            addresses(&["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"])
+        );
+        // interleave 2 consumes two of a family per turn.
+        let six = addresses(&[
+            "192.0.2.1",
+            "192.0.2.2",
+            "192.0.2.3",
+            "2001:db8::1",
+            "2001:db8::2",
+        ]);
+        assert_eq!(
+            sort_ips(six, false, 2),
+            addresses(&[
+                "192.0.2.1",
+                "192.0.2.2",
+                "2001:db8::1",
+                "2001:db8::2",
+                "192.0.2.3"
+            ])
+        );
+        // A single-family answer keeps the resolver order unchanged.
+        let only_v4 = addresses(&["192.0.2.2", "192.0.2.1"]);
+        assert_eq!(sort_ips(only_v4.clone(), true, 3), only_v4);
+        // interleave 0 consumes one family fully, like the Go loop.
+        assert_eq!(
+            sort_ips(
+                addresses(&["192.0.2.1", "192.0.2.2", "2001:db8::1"]),
+                false,
+                0
+            ),
+            addresses(&["192.0.2.1", "192.0.2.2", "2001:db8::1"])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_starts_attempts_after_the_try_delay_and_wins_on_first_success() {
+        use std::time::Duration;
+        let v6: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+        let v4: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = attempts.clone();
+        let result = race_attempts(vec![v6, v4], Duration::from_millis(100), 2, move |ip| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((ip, tokio::time::Instant::now()));
+            Box::pin(async move {
+                if ip.is_ipv6() {
+                    // The blackholed family never answers; the race must
+                    // not wait for it once the other attempt succeeds.
+                    std::future::pending::<()>().await;
+                }
+                Ok(ip)
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, v4);
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2, "{attempts:?}");
+        assert_eq!(attempts[0].0, v6);
+        assert_eq!(attempts[1].0, v4);
+        assert_eq!(
+            attempts[1].1.duration_since(attempts[0].1),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_starts_the_next_attempt_immediately_after_a_failure() {
+        use std::time::Duration;
+        let ips = addresses(&["192.0.2.1", "192.0.2.2", "192.0.2.3"]);
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = attempts.clone();
+        let result = race_attempts(ips.clone(), Duration::from_millis(1000), 2, move |ip| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((ip, tokio::time::Instant::now()));
+            Box::pin(async move { Err::<std::net::IpAddr, _>(io::Error::other("refused")) })
+        })
+        .await;
+        assert!(result.is_err());
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 3, "{attempts:?}");
+        // Two start together; the failure frees a slot and the third starts
+        // without waiting the 1s try delay (Go's timer.Reset(0)).
+        assert_eq!(attempts[0].1, attempts[1].1);
+        assert_eq!(attempts[2].1.duration_since(attempts[0].1), Duration::ZERO);
     }
 }

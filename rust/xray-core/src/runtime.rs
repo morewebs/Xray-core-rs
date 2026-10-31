@@ -118,7 +118,17 @@ impl Server {
     }
 
     async fn start_runtime(config: Config, logger: crate::logging::Logger) -> Result<Self> {
-        let compiled = config.compile()?;
+        let mut compiled = config.compile()?;
+        // `sockopt.domainStrategy` resolves through the configured DNS app —
+        // the native analog of Go's package-level dnsClient
+        // (transport/internet/dialer.go LookupForIP). A missing app keeps the
+        // transport's system-resolver fallback, like Go's default DNS client.
+        let dial_resolver = compiled.dns.clone().map(|app| {
+            Arc::new(DnsDialResolver(app)) as Arc<dyn crate::transport::sockopt::DialResolver>
+        });
+        for transport in &mut compiled.outbound_transports {
+            transport.dial_resolver = dial_resolver.clone();
+        }
         // Created before the app runtimes: the reverse bridges and the
         // handler registry both link their child tasks to this token.
         let cancel_token = CancellationToken::new();
@@ -2054,7 +2064,12 @@ impl Dispatcher {
         };
         let mut compiled = config.compile().map_err(|error| format!("{error:#}"))?;
         let protocol = compiled.outbounds.remove(0);
-        let transport = compiled.outbound_transports.remove(0);
+        let mut transport = compiled.outbound_transports.remove(0);
+        // Live outbounds resolve `sockopt.domainStrategy` through the runtime's
+        // configured DNS app, exactly like startup-built transports.
+        transport.dial_resolver = self.dns.clone().map(|app| {
+            Arc::new(DnsDialResolver(app)) as Arc<dyn crate::transport::sockopt::DialResolver>
+        });
         let mux = compiled.mux.remove(0).map(|plan| mux_runtime::MuxOutbound {
             tcp: plan
                 .tcp
@@ -2251,6 +2266,35 @@ fn relay_buffer_size(policy: crate::features::policy::BufferPolicy) -> usize {
         0 => 2048,
         limit if limit > 0 => (limit as usize).min(16 * 1024),
         _ => 16 * 1024,
+    }
+}
+
+/// `sockopt.domainStrategy`'s resolver: the configured DNS app, queried for the
+/// families the strategy asks for (Go `LookupForIP` → `dnsClient.LookupIP`).
+struct DnsDialResolver(Arc<crate::dns::app::DnsApp>);
+
+impl crate::transport::sockopt::DialResolver for DnsDialResolver {
+    fn resolve(
+        &self,
+        host: String,
+        families: crate::transport::sockopt::Families,
+    ) -> crate::transport::sockopt::DialResolveFuture {
+        let app = Arc::clone(&self.0);
+        let options = match (families.ipv4, families.ipv6) {
+            (true, true) => crate::dns::QueryOptions::BOTH,
+            (true, false) => crate::dns::QueryOptions::IPV4,
+            (false, true) => crate::dns::QueryOptions::IPV6,
+            (false, false) => crate::dns::QueryOptions {
+                ipv4: false,
+                ipv6: false,
+            },
+        };
+        Box::pin(async move {
+            app.lookup_ip(&host, options)
+                .await
+                .map(|answer| answer.ips)
+                .map_err(std::io::Error::other)
+        })
     }
 }
 

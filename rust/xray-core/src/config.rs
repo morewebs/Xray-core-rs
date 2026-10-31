@@ -380,7 +380,7 @@ impl StreamSettings {
     pub(crate) fn socket_options(
         &self,
     ) -> Result<Option<std::sync::Arc<crate::transport::sockopt::CompiledSockopt>>> {
-        use crate::transport::sockopt::{AddressPortStrategy, DomainStrategy, SockoptSettings};
+        use crate::transport::sockopt::{AddressPortStrategy, SockoptSettings};
         let Some(value) = self.sockopt.as_ref().filter(|value| !value.is_null()) else {
             return Ok(None);
         };
@@ -391,30 +391,28 @@ impl StreamSettings {
                 self.network.as_str(),
                 "kcp" | "mkcp" | "hysteria" | "masque" | "xdrive"
             ),
-            "sockopt for transport {:?} is not integrated",
+            "sockopt for transport {:?} is not integrated: that transport creates its own \
+             sockets outside the shared system dialer/listener, so the compiled options \
+             (including domainStrategy and happyEyeballs) cannot be applied",
             self.network
         );
         ensure!(
-            compiled.domain_strategy == DomainStrategy::AsIs,
-            "sockopt.domainStrategy DNS dialing is not integrated"
-        );
-        ensure!(
             compiled.address_port_strategy == AddressPortStrategy::None,
-            "sockopt.addressPortStrategy DNS dialing is not integrated"
-        );
-        ensure!(
-            settings
-                .happy_eyeballs
-                .is_none_or(|happy| happy == crate::transport::sockopt::HappyEyeballs::default()),
-            "sockopt.happyEyeballs racing is not integrated"
+            "sockopt.addressPortStrategy DNS dialing is not integrated: Go resolves SRV/TXT \
+             through net.DefaultResolver, and neither std nor tokio exposes SRV/TXT lookups \
+             (the configured DNS app answers A/AAAA only)"
         );
         ensure!(
             compiled.trusted_x_forwarded_for.is_empty(),
-            "sockopt.trustedXForwardedFor transport metadata is not integrated"
+            "sockopt.trustedXForwardedFor transport metadata is not integrated: the native \
+             HTTP transport adapters do not surface request headers to the accept path, and \
+             the fallback metadata carries only TLS SNI/ALPN"
         );
         ensure!(
             !compiled.penetrate,
-            "sockopt.penetrate download inheritance is not integrated"
+            "sockopt.penetrate download inheritance is not integrated: Go only consumes it \
+             for XHTTP downloadSettings inside the XHTTP transport (owned by another agent) \
+             and for dialerProxy inheritance, which this dial path does not provide"
         );
         Ok(Some(std::sync::Arc::new(compiled)))
     }
@@ -764,6 +762,8 @@ impl StreamSettings {
             grpc: self.grpc()?,
             kcp: self.kcp()?,
             finalmask: self.finalmask_chain()?,
+            // Injected by the runtime once the configured DNS app exists.
+            dial_resolver: None,
         })
     }
 
@@ -2214,5 +2214,92 @@ mod wire_origin_fake_dns_tests {
             .expect("the explicit pool app satisfies the FakeDNSEngine dependency");
         assert!(compiled.fake_dns.is_some());
         assert!(compiled.dns.is_some());
+    }
+}
+
+#[cfg(test)]
+mod sockopt_stream_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn stream(network: &str, sockopt: serde_json::Value) -> StreamSettings {
+        serde_json::from_value(json!({"network": network, "sockopt": sockopt})).unwrap()
+    }
+
+    #[test]
+    fn domain_strategy_and_happy_eyeballs_compile_with_go_spellings() {
+        for network in ["", "tcp", "ws", "httpupgrade"] {
+            let settings = stream(
+                network,
+                json!({
+                    "domainStrategy": "UseIPv4v6",
+                    "happyEyeballs": {
+                        "prioritizeIPv6": true,
+                        "interleave": 2,
+                        "tryDelayMs": 50,
+                        "maxConcurrentTry": 3
+                    }
+                }),
+            );
+            // Both the socket-option compile and the transport integration
+            // accept the knob (Go's SocketConfig.Build accepts it for every
+            // transport; the dial path installs it in open_tcp_tls).
+            let compiled = settings.socket_options().unwrap().expect("compiled");
+            assert_eq!(
+                compiled.domain_strategy,
+                crate::transport::sockopt::DomainStrategy::UseIp46,
+                "{network}"
+            );
+            assert!(compiled.happy_eyeballs.prioritize_ipv6);
+            assert_eq!(compiled.happy_eyeballs.interleave, 2);
+            assert_eq!(compiled.happy_eyeballs.try_delay_ms, 50);
+            assert_eq!(compiled.happy_eyeballs.max_concurrent_try, 3);
+            let transport = settings.outbound_transport().unwrap();
+            assert!(transport.sockopt.is_some(), "{network}");
+        }
+    }
+
+    #[test]
+    fn stream_level_rejections_name_the_real_platform_limit() {
+        // These transports create their own sockets outside the shared system
+        // dialer/listener, so the compiled options cannot be applied there.
+        for network in ["kcp", "mkcp", "hysteria", "masque", "xdrive"] {
+            let error = stream(network, json!({"tcpKeepAliveIdle": 30}))
+                .socket_options()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("sockopt for transport") && error.contains(network),
+                "{network}: {error}"
+            );
+        }
+        // std/tokio expose no SRV/TXT system lookups.
+        let error = stream("", json!({"addressPortStrategy": "srvPortOnly"}))
+            .socket_options()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("sockopt.addressPortStrategy") && error.contains("SRV/TXT"),
+            "{error}"
+        );
+        // The native HTTP adapters do not surface request headers.
+        let error = stream("", json!({"trustedXForwardedFor": ["X-Forwarded-For"]}))
+            .socket_options()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("sockopt.trustedXForwardedFor") && error.contains("request headers"),
+            "{error}"
+        );
+        // Only XHTTP downloadSettings (another agent's module) and dialerProxy
+        // inheritance consume penetrate.
+        let error = stream("", json!({"penetrate": true}))
+            .socket_options()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("sockopt.penetrate") && error.contains("download"),
+            "{error}"
+        );
     }
 }
