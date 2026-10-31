@@ -303,7 +303,7 @@ async fn connect_udp(
         .as_deref()
         .filter(|chain| chain.has_udp())
         .map_or(&[][..], |chain| chain.udp_masks());
-    crate::transport::finalmask::chain::MaskedUdpSocket::wrap(socket, masks, true)
+    crate::transport::finalmask::chain::MaskedUdpSocket::wrap_client(socket, masks, true)
         .map_err(anyhow::Error::from)
 }
 

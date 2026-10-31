@@ -428,6 +428,14 @@ fn parse_byte_slice(data: &Value, kind: &str) -> Result<Vec<u8>> {
     match kind.to_ascii_lowercase().as_str() {
         "" | "array" => match data {
             Value::Null => Ok(Vec::new()),
+            // Go unmarshals a JSON string into `[]byte` as standard base64, so
+            // `"packet": "QUJD"` without a `type` is Go's base64 spelling too.
+            Value::String(text) => {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .context("invalid base64 packet")
+            }
             Value::Array(values) => values
                 .iter()
                 .map(|value| {
@@ -604,6 +612,316 @@ impl SalamanderMask {
     }
 }
 
+// ---------------------------------------------------------------------------
+// header-custom (`transport/internet/finalmask/header/custom` +
+// `infra/conf/transport_finalmask.go`)
+// ---------------------------------------------------------------------------
+
+/// One `CustomTransform` expression node of an item's `transform`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct CustomTransform {
+    op: String,
+    args: Vec<CustomTransformArg>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct CustomTransformArg {
+    #[serde(rename = "type")]
+    r#type: String,
+    bytes: Option<Value>,
+    u64: Option<u64>,
+    reuse: String,
+    metadata: String,
+    transform: Option<CustomTransform>,
+}
+
+/// One `TCPItem` of a header-custom sequence.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct HeaderCustomItem {
+    #[serde(rename = "type")]
+    r#type: String,
+    delay: Option<Value>,
+    rand: Option<Value>,
+    rand_range: Option<Value>,
+    capture: String,
+    reuse: String,
+    transform: Option<CustomTransform>,
+    packet: Option<Value>,
+}
+
+/// A UDP item: Go's `UDPItem` carries no `delay`, so the key is refused by name.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct HeaderCustomUdpItem {
+    #[serde(rename = "type")]
+    r#type: String,
+    rand: Option<Value>,
+    rand_range: Option<Value>,
+    capture: String,
+    reuse: String,
+    transform: Option<CustomTransform>,
+    packet: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct HeaderCustomTcp {
+    clients: Vec<Vec<HeaderCustomItem>>,
+    servers: Vec<Vec<HeaderCustomItem>>,
+    errors: Vec<Vec<HeaderCustomItem>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct HeaderCustomUdp {
+    mode: String,
+    client: Vec<HeaderCustomUdpItem>,
+    server: Vec<HeaderCustomUdpItem>,
+}
+
+/// Go's `customVarNamePattern` (`^[A-Za-z_][A-Za-z0-9_]*$`).
+fn validate_custom_var_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    let mut chars = name.chars();
+    let head = chars
+        .next()
+        .is_some_and(|value| value.is_ascii_alphabetic() || value == '_');
+    ensure!(
+        head && chars.all(|value| value.is_ascii_alphanumeric() || value == '_'),
+        "invalid variable name"
+    );
+    Ok(())
+}
+
+/// Go's `validateCustomItemSpec`: a capture must accompany exactly one kind.
+fn validate_custom_item_spec(
+    capture: &str,
+    packet: &Option<Value>,
+    rand: i64,
+    reuse: &str,
+    transform: Option<&CustomTransform>,
+) -> Result<()> {
+    validate_custom_var_name(capture)?;
+    validate_custom_var_name(reuse)?;
+    let mut kinds = 0;
+    if packet.is_some() {
+        kinds += 1;
+    }
+    if rand > 0 {
+        kinds += 1;
+    }
+    if !reuse.is_empty() {
+        kinds += 1;
+    }
+    if transform.is_some() {
+        kinds += 1;
+    }
+    ensure!(kinds <= 1, "exactly one item kind must be set");
+    ensure!(
+        kinds != 0 || capture.is_empty(),
+        "exactly one item kind must be set"
+    );
+    Ok(())
+}
+
+fn build_custom_transform(transform: &CustomTransform) -> Result<custom::Expr> {
+    ensure!(!transform.op.is_empty(), "transform op is required");
+    ensure!(!transform.args.is_empty(), "transform args are required");
+    let op = custom::Op::parse(&transform.op).map_err(anyhow::Error::from)?;
+    let args = transform
+        .args
+        .iter()
+        .map(build_custom_transform_arg)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(custom::Expr::Call(op, args))
+}
+
+fn build_custom_transform_arg(arg: &CustomTransformArg) -> Result<custom::Expr> {
+    let mut kinds = 0;
+    if arg.bytes.is_some() {
+        kinds += 1;
+    }
+    if arg.u64.is_some() {
+        kinds += 1;
+    }
+    if !arg.reuse.is_empty() {
+        kinds += 1;
+    }
+    if !arg.metadata.is_empty() {
+        kinds += 1;
+    }
+    if arg.transform.is_some() {
+        kinds += 1;
+    }
+    ensure!(kinds == 1, "transform arg must set exactly one value");
+    if let Some(bytes) = &arg.bytes {
+        return Ok(custom::Expr::Bytes(parse_byte_slice(bytes, &arg.r#type)?));
+    }
+    if let Some(value) = arg.u64 {
+        return Ok(custom::Expr::U64(value));
+    }
+    if !arg.reuse.is_empty() {
+        validate_custom_var_name(&arg.reuse)?;
+        return Ok(custom::Expr::Variable(arg.reuse.clone()));
+    }
+    if !arg.metadata.is_empty() {
+        return Ok(custom::Expr::Metadata(arg.metadata.clone()));
+    }
+    build_custom_transform(arg.transform.as_ref().expect("one kind is set"))
+}
+
+/// Go's `Rand int32`: a plain integer, not a range.
+fn custom_rand(value: &Option<Value>) -> Result<i64> {
+    match value {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(number)) => number.as_i64().context("rand is not an integer"),
+        Some(other) => bail!("invalid rand value: {other}"),
+    }
+}
+
+struct CustomItemSpec<'a> {
+    kind: &'a str,
+    rand: &'a Option<Value>,
+    rand_range: &'a Option<Value>,
+    capture: &'a str,
+    reuse: &'a str,
+    packet: &'a Option<Value>,
+    transform: Option<&'a CustomTransform>,
+    /// TCP only; `None` for a UDP item.
+    delay: Option<&'a Value>,
+}
+
+/// Go's `Build` item loop: exactly one source kind, an optional `capture` that
+/// names the saved segment, and (TCP) an optional `delay` range.
+fn build_custom_item(spec: CustomItemSpec<'_>) -> Result<custom::Item> {
+    let rand = custom_rand(spec.rand)?;
+    validate_custom_item_spec(spec.capture, spec.packet, rand, spec.reuse, spec.transform)?;
+    // `randRange` defaults to 0-255 and must stay inside a byte (`Build`).
+    let rand_range = Int32Range::parse_optional(spec.rand_range, Int32Range { from: 0, to: 255 })?;
+    ensure!(
+        rand_range.from >= 0 && rand_range.to <= 255,
+        "invalid randRange"
+    );
+    let packet = parse_byte_slice(spec.packet.as_ref().unwrap_or(&Value::Null), spec.kind)?;
+    let source = if rand > 0 {
+        custom::Source::Random {
+            length: usize::try_from(rand).context("rand length is too large")?,
+            min: rand_range.from as u8,
+            max: rand_range.to as u8,
+        }
+    } else if !packet.is_empty() {
+        custom::Source::Packet(packet)
+    } else if !spec.reuse.is_empty() {
+        custom::Source::Variable(spec.reuse.to_owned())
+    } else if let Some(transform) = spec.transform {
+        custom::Source::Expression(build_custom_transform(transform)?)
+    } else {
+        custom::Source::Empty
+    };
+    let mut item = custom::Item::new(source);
+    if !spec.capture.is_empty() {
+        item.save = Some(spec.capture.to_owned());
+    }
+    if let Some(delay) = spec.delay {
+        item.delay_ms = Int32Range::parse(delay)?.sample();
+    }
+    Ok(item)
+}
+
+impl HeaderCustomTcp {
+    /// Go validates every item of `clients`, `servers` and `errors` before it
+    /// parses any of them, so a bad spec wins over a bad `packet` spelling.
+    fn validate_specs(&self) -> Result<()> {
+        for sequence in self.clients.iter().chain(&self.servers).chain(&self.errors) {
+            for item in sequence {
+                validate_custom_item_spec(
+                    &item.capture,
+                    &item.packet,
+                    custom_rand(&item.rand)?,
+                    &item.reuse,
+                    item.transform.as_ref(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile(&self) -> Result<custom::TcpConfig> {
+        self.validate_specs()?;
+        let compile = |sequence: &[HeaderCustomItem]| -> Result<Vec<custom::Item>> {
+            sequence
+                .iter()
+                .map(|item| {
+                    build_custom_item(CustomItemSpec {
+                        kind: &item.r#type,
+                        rand: &item.rand,
+                        rand_range: &item.rand_range,
+                        capture: &item.capture,
+                        reuse: &item.reuse,
+                        packet: &item.packet,
+                        transform: item.transform.as_ref(),
+                        delay: item.delay.as_ref(),
+                    })
+                })
+                .collect()
+        };
+        Ok(custom::TcpConfig {
+            clients: self
+                .clients
+                .iter()
+                .map(|value| compile(value))
+                .collect::<Result<_>>()?,
+            servers: self
+                .servers
+                .iter()
+                .map(|value| compile(value))
+                .collect::<Result<_>>()?,
+            errors: self
+                .errors
+                .iter()
+                .map(|value| compile(value))
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
+impl HeaderCustomUdp {
+    fn compile(&self) -> Result<(Vec<custom::Item>, Vec<custom::Item>)> {
+        // Go's `HeaderCustomUDP.Build`: "", "prefix" and "standalone"; the
+        // standalone handshake/queue protocol is not ported.
+        match self.mode.as_str() {
+            "" | "prefix" => {}
+            "standalone" => bail!(
+                "header-custom UDP mode \"standalone\" is not implemented natively; only the prefix header mode exists"
+            ),
+            other => bail!("unknown udp mode {other:?}"),
+        }
+        let compile = |sequence: &[HeaderCustomUdpItem]| -> Result<Vec<custom::Item>> {
+            sequence
+                .iter()
+                .map(|item| {
+                    build_custom_item(CustomItemSpec {
+                        kind: &item.r#type,
+                        rand: &item.rand,
+                        rand_range: &item.rand_range,
+                        capture: &item.capture,
+                        reuse: &item.reuse,
+                        packet: &item.packet,
+                        transform: item.transform.as_ref(),
+                        delay: None,
+                    })
+                })
+                .collect()
+        };
+        Ok((compile(&self.client)?, compile(&self.server)?))
+    }
+}
+
 impl FinalMaskSettings {
     pub fn from_value(value: &Value) -> Result<Self> {
         serde_json::from_value(value.clone()).context("invalid finalmask")
@@ -621,9 +939,14 @@ impl FinalMaskSettings {
                         .context("fragment mask settings")?;
                     masks.push(chain::TcpMask::Fragment(raw.compile()?));
                 }
-                "header-custom" => bail!(
-                    "finalmask tcp mask \"header-custom\" is not installed natively yet; the custom-header codec exists but its transport adapter is not wired"
-                ),
+                "header-custom" => {
+                    let raw: HeaderCustomTcp = serde_json::from_value(entry.settings)
+                        .context("header-custom mask settings")?;
+                    // Direction-typed like Go's WrapConnClient/WrapConnServer:
+                    // installed through FinalMaskChain::wrap_tcp_client /
+                    // wrap_tcp_server, which the dial and accept paths use.
+                    masks.push(chain::TcpMask::HeaderCustom(raw.compile()?));
+                }
                 other => bail!("finalmask tcp mask type {other:?} is not implemented natively"),
             }
         }
@@ -647,9 +970,14 @@ impl FinalMaskSettings {
                     let (items, reset) = raw.compile()?;
                     masks.push(chain::UdpMask::Noise { items, reset });
                 }
-                "header-custom" => bail!(
-                    "finalmask udp mask \"header-custom\" is not installed natively yet; the custom-header codec exists but its transport adapter is not wired"
-                ),
+                "header-custom" => {
+                    let raw: HeaderCustomUdp = serde_json::from_value(entry.settings)
+                        .context("header-custom mask settings")?;
+                    let (client, server) = raw.compile()?;
+                    // Installed through MaskedUdpSocket::wrap_client /
+                    // wrap_server, which the UDP dial and listener paths use.
+                    masks.push(chain::UdpMask::HeaderCustom { client, server });
+                }
                 other => bail!("finalmask udp mask type {other:?} is not implemented natively"),
             }
         }
@@ -858,8 +1186,6 @@ mod tests {
             serde_json::json!({"udp": [{"type": "noise", "settings": {"noise": [{"randRange": "256-300"}]}}]}),
             serde_json::json!({"udp": [{"type": "salamander", "settings": {"password": "abc"}}]}),
             serde_json::json!({"udp": [{"type": "salamander", "settings": {"password": "password", "packetSize": "512-1200"}}]}),
-            serde_json::json!({"tcp": [{"type": "header-custom", "settings": {}}]}),
-            serde_json::json!({"udp": [{"type": "header-custom", "settings": {}}]}),
         ] {
             assert!(
                 FinalMaskSettings::from_value(&bad)
@@ -868,6 +1194,23 @@ mod tests {
                     .is_err(),
                 "{bad} must fail validation"
             );
+        }
+
+        // An empty `header-custom` spec is a no-op sequence, not a rejection:
+        // Go's builder accepts empty `clients`/`servers`/`errors` lists, and the
+        // mask is installed once the direction reaches the chain.
+        for empty in [
+            serde_json::json!({"tcp": [{"type": "header-custom", "settings": {}}]}),
+            serde_json::json!({"udp": [{"type": "header-custom", "settings": {}}]}),
+        ] {
+            let chain = FinalMaskSettings::from_value(&empty)
+                .unwrap()
+                .validate()
+                .unwrap()
+                .compile_chain()
+                .unwrap()
+                .expect("an empty header-custom chain still installs");
+            assert!(chain.has_tcp() || chain.has_udp());
         }
     }
 
@@ -905,5 +1248,190 @@ mod tests {
             QuicParams::default().bbr_profile
         );
         assert!(FinalMaskSettings::from_value(&serde_json::json!({"unknown": 1})).is_err());
+    }
+
+    #[test]
+    fn header_custom_parses_go_item_kinds_defaults_and_transforms() {
+        let raw: HeaderCustomTcp = serde_json::from_value(serde_json::json!({
+            "clients": [[
+                {"packet": "X-", "type": "str", "capture": "greet", "delay": "1-2"},
+                {"reuse": "greet"},
+                {"rand": 4, "randRange": "1-3"},
+                {"packet": "4142", "type": "hex"},
+                {"packet": "QUI=", "type": "base64"},
+                {"transform": {"op": "concat", "args": [
+                    {"bytes": [65], "type": "array"},
+                    {"u64": 66, "type": "be16"}
+                ]}, "capture": "expr"}
+            ]],
+            "servers": [[{"transform": {"op": "concat", "args": [
+                {"bytes": "ACK:", "type": "str"}, {"reuse": "greet"}
+            ]}}]],
+            "errors": [[{"packet": [69]}]]
+        }))
+        .unwrap();
+        let config = raw.compile().unwrap();
+        let items = &config.clients[0];
+        assert_eq!(items.len(), 6);
+        assert!(matches!(&items[0].source, custom::Source::Packet(bytes) if bytes == b"X-"));
+        assert_eq!(items[0].save.as_deref(), Some("greet"));
+        assert_eq!(items[0].delay_ms, SampleRange { min: 1, max: 2 });
+        assert!(matches!(&items[1].source, custom::Source::Variable(name) if name == "greet"));
+        assert_eq!(items[1].delay_ms, SampleRange::fixed(0));
+        assert!(matches!(
+            &items[2].source,
+            custom::Source::Random {
+                length: 4,
+                min: 1,
+                max: 3
+            }
+        ));
+        assert!(
+            matches!(&items[3].source, custom::Source::Packet(bytes) if bytes == &[0x41, 0x42])
+        );
+        assert!(matches!(&items[4].source, custom::Source::Packet(bytes) if bytes == b"AB"));
+        assert!(matches!(&items[5].source, custom::Source::Expression(_)));
+        assert_eq!(items[5].save.as_deref(), Some("expr"));
+        assert!(matches!(
+            &config.servers[0][0].source,
+            custom::Source::Expression(_)
+        ));
+        assert!(
+            matches!(&config.errors[0][0].source, custom::Source::Packet(bytes) if bytes == b"E")
+        );
+    }
+
+    #[test]
+    fn header_custom_rejections_use_go_error_texts() {
+        let error = |value: serde_json::Value| -> String {
+            match serde_json::from_value::<HeaderCustomTcp>(value) {
+                Ok(raw) => format!("{:#}", raw.compile().unwrap_err()),
+                Err(error) => error.to_string(),
+            }
+        };
+        for (value, expected) in [
+            (
+                serde_json::json!({"clients": [[{"packet": "A", "rand": 2}]]}),
+                "exactly one item kind must be set",
+            ),
+            (
+                serde_json::json!({"clients": [[{"capture": "only"}]]}),
+                "exactly one item kind must be set",
+            ),
+            (
+                serde_json::json!({"clients": [[{"packet": "A", "capture": "1bad"}]]}),
+                "invalid variable name",
+            ),
+            (
+                serde_json::json!({"clients": [[{"rand": 2, "randRange": "0-300"}]]}),
+                "invalid randRange",
+            ),
+            (
+                serde_json::json!({"clients": [[{"transform": {"args": [{"u64": 1}]}}]]}),
+                "transform op is required",
+            ),
+            (
+                serde_json::json!({"clients": [[{"transform": {"op": "concat", "args": []}}]]}),
+                "transform args are required",
+            ),
+            (
+                serde_json::json!({"clients": [[{"transform": {"op": "concat", "args": [
+                    {"u64": 1, "metadata": "src_port_u16"}
+                ]}}]]}),
+                "transform arg must set exactly one value",
+            ),
+            (
+                serde_json::json!({"clients": [[{"transform": {"op": "nope", "args": [{"u64": 1}]}}]]}),
+                "unsupported custom-header expression",
+            ),
+            (
+                serde_json::json!({"clients": [[{"packet": "A", "type": "weird"}]]}),
+                "unknown packet type",
+            ),
+        ] {
+            let message = error(value);
+            assert!(message.contains(expected), "{expected:?} in {message:?}");
+        }
+    }
+
+    #[test]
+    fn header_custom_udp_modes_and_delay_rejection() {
+        for mode in ["", "prefix"] {
+            let raw: HeaderCustomUdp = serde_json::from_value(serde_json::json!({
+                "mode": mode,
+                "client": [{"packet": [81]}],
+                "server": [{"reuse": "saved"}]
+            }))
+            .unwrap();
+            let (client, server) = raw.compile().unwrap();
+            assert_eq!(client.len(), 1);
+            assert_eq!(server.len(), 1);
+        }
+        let standalone: HeaderCustomUdp =
+            serde_json::from_value(serde_json::json!({"mode": "standalone"})).unwrap();
+        assert!(
+            standalone
+                .compile()
+                .unwrap_err()
+                .to_string()
+                .contains("standalone")
+        );
+        let unknown: HeaderCustomUdp =
+            serde_json::from_value(serde_json::json!({"mode": "nope"})).unwrap();
+        assert!(
+            unknown
+                .compile()
+                .unwrap_err()
+                .to_string()
+                .contains("unknown udp mode")
+        );
+        // A UDP item has no `delay` in Go's schema: refused by name, not ignored.
+        let error = serde_json::from_value::<HeaderCustomUdp>(
+            serde_json::json!({"client": [{"packet": "Q", "delay": 5}]}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("delay"), "{error}");
+    }
+
+    #[test]
+    fn header_custom_compiles_into_a_direction_typed_mask() {
+        // Both loaders now accept the mask; the direction is supplied by the
+        // install point (`wrap_tcp_client`/`wrap_tcp_server`,
+        // `MaskedUdpSocket::wrap_client`/`wrap_server`), exactly like Go's
+        // WrapConnClient/WrapConnServer split.
+        let chain = FinalMaskSettings::from_value(&serde_json::json!({
+            "tcp": [{"type": "header-custom", "settings": {"clients": [[{"packet": [65]}]]}}]
+        }))
+        .unwrap()
+        .validate()
+        .unwrap()
+        .compile_chain()
+        .unwrap()
+        .expect("the tcp chain compiles");
+        assert!(chain.has_tcp());
+        let udp = FinalMaskSettings::from_value(&serde_json::json!({
+            "udp": [{"type": "header-custom", "settings": {"client": [{"packet": [65]}]}}]
+        }))
+        .unwrap()
+        .validate()
+        .unwrap()
+        .compile_chain()
+        .unwrap()
+        .expect("the udp chain compiles");
+        assert!(udp.has_udp());
+        // A malformed shape still fails with the source parser error.
+        let error = format!(
+            "{:#}",
+            FinalMaskSettings::from_value(&serde_json::json!({"tcp": [{"type": "header-custom",
+                "settings": {"clients": [[{"packet": [65], "rand": 1}]]}}]}))
+            .unwrap()
+            .validate()
+            .unwrap_err()
+        );
+        assert!(
+            error.contains("exactly one item kind must be set"),
+            "{error}"
+        );
     }
 }

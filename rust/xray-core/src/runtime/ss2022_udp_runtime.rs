@@ -154,7 +154,7 @@ impl Ss2022UdpListener {
             .context("set Shadowsocks 2022 UDP listener non-blocking")?;
         Ok(Self {
             socket: Arc::new(UdpSocket::from_std(socket)?),
-            masks: crate::transport::finalmask::chain::SharedUdpMasks::new(masks)?,
+            masks: crate::transport::finalmask::chain::SharedUdpMasks::new_server(masks)?,
             server,
             user,
         })
