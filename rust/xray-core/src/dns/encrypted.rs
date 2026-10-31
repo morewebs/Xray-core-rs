@@ -1288,18 +1288,65 @@ mod tests {
 
     #[tokio::test]
     async fn no_implicit_system_bootstrap_or_routing_bypass_and_precancel_avoids_dial() {
+        // A `+local` endpoint with a hostname and no configured bootstrap has no
+        // bootstrap address to dial, so the query must reach the system resolver
+        // exactly once (Go's `internet.DialSystem` for a local DoH server) and
+        // fail on that dial. The closed loopback port refuses immediately, so
+        // the assertion does not depend on the host's DNS servers: an
+        // unresolvable name such as `resolver.invalid` outlives this host's 5s
+        // query budget and surfaces `DNS query timed out` instead of the dial
+        // error (measured: 5.01s, DnsError::Timeout).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
         let local = EncryptedClient::new(EncryptedConfig::new(
-            EncryptedEndpoint::parse("https+local://resolver.invalid/dns-query").unwrap(),
+            EncryptedEndpoint::parse(&format!("https+local://localhost:{closed_port}/dns-query"))
+                .unwrap(),
         ))
         .unwrap();
+        // Nothing turns the local endpoint into a routed one and no bootstrap
+        // address is invented for a hostname.
+        let target = local.dial_target();
+        assert_eq!(target.mode, DialMode::Local);
+        assert_eq!(target.host, "localhost");
         assert!(
-            local
-                .query(&question(), &CancellationToken::new())
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("dial failed")
+            target.bootstrap.is_empty(),
+            "a hostname endpoint must not invent bootstrap addresses: {target:?}"
         );
+        let error = local
+            .query(&question(), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        // The query failed at the dial, and the innermost cause is the refused
+        // TCP connect: no implicit bootstrap answered it, no route bypassed the
+        // dial, and the budget did not expire first.
+        assert!(error.to_string().contains("dial failed"), "{error}");
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io_error| io_error.kind() == io::ErrorKind::ConnectionRefused)),
+            "expected a refused TCP connect, got: {error:?}"
+        );
+        // The bootstrap dial path itself never leaks a hostname to the system
+        // resolver: without a bootstrap address it refuses to dial at all.
+        let error = match connect_bootstrap(DialTarget {
+            host: "resolver.invalid".to_owned(),
+            port: 443,
+            mode: DialMode::Local,
+            bootstrap: Vec::new(),
+        })
+        .await
+        {
+            Ok(_) => panic!("a hostname without bootstrap addresses must never dial"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("needs explicit bootstrap addresses"),
+            "{error}"
+        );
+        // A routed endpoint cannot bypass the dispatcher by dialing directly.
         let routed = EncryptedClient::new(EncryptedConfig::new(
             EncryptedEndpoint::parse("https://127.0.0.1/dns-query").unwrap(),
         ))
@@ -1312,6 +1359,7 @@ mod tests {
                 .to_string()
                 .contains("requires exchange_with_dialer")
         );
+        // A pre-cancelled query observes the cancellation and never dials.
         let cancel = CancellationToken::new();
         cancel.cancel();
         let query = wire::encode_query(7, &question(), None).unwrap();
@@ -1324,7 +1372,10 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("cancelled"));
+        assert!(
+            matches!(error.downcast_ref::<DnsError>(), Some(DnsError::Io(io_error)) if io_error.kind() == io::ErrorKind::Interrupted),
+            "{error:?}"
+        );
         assert!(!called.load(Ordering::Relaxed));
     }
 

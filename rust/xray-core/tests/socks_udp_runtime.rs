@@ -137,18 +137,42 @@ async fn every_packet_obeys_udp_routing_and_final_admission_without_proxy_fallba
             json!({"rules":[{"network":"udp","port":unsupported_target.port(),"outboundTag":"udp-unsupported"}]}),
             false, 5,
         )).await.unwrap();
-        let (control, relay, socket) = associate(&server, false).await;
-        for target in [blocked_target, unsupported_target] {
-            let packet = encode_socks5_packet(&Destination::from(target), b"must not arrive").unwrap();
+        // Go pins the first packet's destination for the whole association when
+        // cone is enabled: proxy/socks/server.go `handleUDPPayload` dispatches
+        // every later packet with the first `dest` (`if !s.cone || dest == nil`),
+        // and transport/internet/udp/dispatcher.go keeps that one inbound ray.
+        // Cone defaults to on (core/xray.go installs ctx "cone" from
+        // common/platform.UseCone = "xray.cone.disabled"), and this test binary
+        // cannot flip the environment under the workspace's no-unsafe rule, so a
+        // blocked first destination would suppress every later packet. Per-packet
+        // routing is therefore exercised with one association per probe, making
+        // each probe packet its association's first destination.
+        let mut controls = Vec::new();
+        let mut probes = Vec::new();
+        for probe in [blocked_target, unsupported_target] {
+            let (control, relay, socket) = associate(&server, false).await;
+            let packet = encode_socks5_packet(&Destination::from(probe), b"must not arrive").unwrap();
             socket.send_to(&packet, relay).await.unwrap();
+            let mut reply = [0; 8192];
+            assert!(
+                timeout(Duration::from_millis(50), socket.recv_from(&mut reply))
+                    .await
+                    .is_err(),
+                "a rejected UDP probe received a SOCKS reply"
+            );
+            controls.push(control);
+            probes.push(socket);
         }
+        let (control, relay, socket) = associate(&server, false).await;
         exchange(&socket, relay, target, b"allowed packet").await;
+        controls.push(control);
         peer.await.unwrap();
         let mut bytes = [0; 8192];
         assert!(timeout(Duration::from_millis(50), blocked.recv_from(&mut bytes)).await.is_err());
         assert!(timeout(Duration::from_millis(50), unsupported.recv_from(&mut bytes)).await.is_err());
         assert!(timeout(Duration::from_millis(50), proxy.accept()).await.is_err());
-        drop(control);
+        drop(controls);
+        drop(probes);
         server.shutdown().await.unwrap();
     }).await.unwrap();
 }

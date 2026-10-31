@@ -2,6 +2,8 @@
 //! listener through the runtime's own accept loop, RemoveInbound closes it,
 //! and the error contracts (duplicate tag, unknown tag) surface over gRPC.
 
+mod common;
+
 use std::{net::SocketAddr, time::Duration};
 
 use prost::Message as _;
@@ -12,7 +14,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tonic::{
-    Request,
+    Request, Status,
     transport::{Channel, Endpoint},
 };
 use xray_core::{
@@ -73,6 +75,42 @@ async fn echo_server() -> SocketAddr {
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
+}
+
+/// A bind-conflict status is the TOCTOU of `free_port()` against another test
+/// binary: the candidate was free when probed, then taken before the runtime
+/// bound it. The runtime reports the OS error inside the gRPC message and
+/// registers nothing on failure, so a retry with a fresh port is safe.
+fn bind_conflict_status(status: &Status) -> bool {
+    let message = status.message().to_ascii_lowercase();
+    message.contains("10048")
+        || message.contains("address already in use")
+        || message.contains("address in use")
+        || message.contains("already in use")
+        || message.contains("normally permitted")
+        || message.contains("os error 98")
+}
+
+/// Register the inbound on a freshly probed port, retrying only when the probe
+/// lost the bind race. Bounded; a non-bind failure surfaces unchanged.
+async fn add_inbound_with_fresh_port(client: &mut HandlerServiceClient<Channel>, tag: &str) -> u16 {
+    let mut last = String::new();
+    for attempt in 0..64 {
+        let port = free_port();
+        match client
+            .add_inbound(Request::new(AddInboundRequest {
+                inbound: Some(socks_inbound(tag, port)),
+            }))
+            .await
+        {
+            Ok(_) => return port,
+            Err(status) if bind_conflict_status(&status) => {
+                last = format!("attempt {attempt}: {status}");
+            }
+            Err(status) => panic!("AddInbound failed for a non-bind reason: {status}"),
+        }
+    }
+    panic!("AddInbound could not bind a fresh port after 64 attempts (last: {last})");
 }
 
 /// One SOCKS InboundHandlerConfig: receiver on the loopback port, the socks
@@ -180,14 +218,9 @@ async fn add_inbound_binds_and_serves_then_remove_closes() {
     timeout(ENVELOPE, async {
         let echo = echo_server().await;
         let (server, mut client) = runtime_with_api(echo.port()).await;
-        let port = free_port();
-
-        client
-            .add_inbound(Request::new(AddInboundRequest {
-                inbound: Some(socks_inbound("added", port)),
-            }))
-            .await
-            .expect("AddInbound succeeds");
+        // Another test binary can take the probed port before the runtime binds
+        // it, so retry with a fresh candidate instead of failing the suite.
+        let port = add_inbound_with_fresh_port(&mut client, "added").await;
 
         // The new listener serves a real SOCKS password relay to the echo.
         let proxy = SocketAddr::from(([127, 0, 0, 1], port));
@@ -482,14 +515,33 @@ async fn vmess_api_populates_empty_validator_and_removes_live_credentials() {
 #[tokio::test]
 async fn port_range_is_one_handler_with_one_udp_listener_per_port() {
     timeout(ENVELOPE, async {
+        let mut attempts = 0;
         let (server, from, to) = loop {
-            let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let from = first.local_addr().unwrap().port();
-            if from == u16::MAX { continue; }
+            attempts += 1;
+            assert!(
+                attempts <= common::PORT_ATTEMPTS,
+                "no adjacent TCP+UDP port pair after {} attempts",
+                common::PORT_ATTEMPTS
+            );
+            // UDP first: on Windows a TCP-chosen ephemeral port is frequently
+            // unusable for the UDP listener this fixture also needs.
+            let Ok(udp_first) = std::net::UdpSocket::bind(("127.0.0.1", 0)) else {
+                continue;
+            };
+            let from = udp_first.local_addr().unwrap().port();
+            if from == u16::MAX {
+                continue;
+            }
             let to = from + 1;
-            let Ok(second) = std::net::TcpListener::bind(("127.0.0.1", to)) else { continue; };
-            let Ok(udp_first) = std::net::UdpSocket::bind(("127.0.0.1", from)) else { continue; };
-            let Ok(udp_second) = std::net::UdpSocket::bind(("127.0.0.1", to)) else { continue; };
+            let Ok(first) = std::net::TcpListener::bind(("127.0.0.1", from)) else {
+                continue;
+            };
+            let Ok(udp_second) = std::net::UdpSocket::bind(("127.0.0.1", to)) else {
+                continue;
+            };
+            let Ok(second) = std::net::TcpListener::bind(("127.0.0.1", to)) else {
+                continue;
+            };
             drop((first, second, udp_first, udp_second));
             let config = Config::from_json(&json!({
             "inbounds":[{"tag":"range","listen":"127.0.0.1","port":format!("{from}-{to}"),"protocol":"shadowsocks","settings":{"method":"aes-128-gcm","password":"range-test","network":"tcp,udp"}}],
@@ -498,7 +550,7 @@ async fn port_range_is_one_handler_with_one_udp_listener_per_port() {
             }).to_string()).unwrap();
             match Server::start(config).await {
                 Ok(server) => break (server, from, to),
-                Err(error) if error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)) => continue,
+                Err(error) if common::bind_conflict(&error) => continue,
                 Err(error) => panic!("port-range startup failed: {error:#}"),
             }
         };

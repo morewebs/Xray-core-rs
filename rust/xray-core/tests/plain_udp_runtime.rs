@@ -1,17 +1,12 @@
 //! End-to-end: legacy Shadowsocks UDP and dokodemo UDP through a real server.
 
+mod common;
+
 use std::{net::SocketAddr, time::Duration};
 
 use serde_json::json;
 use tokio::{net::UdpSocket, time::timeout};
-use xray_core::{Config, Server, protocol::shadowsocks_udp};
-
-/// Bind an ephemeral TCP port, release it, and return the port so the
-/// inbound's TCP and UDP listeners share one explicit port.
-async fn free_port() -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
-}
+use xray_core::{Config, protocol::shadowsocks_udp};
 
 /// A UDP echo service.
 async fn udp_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -30,23 +25,25 @@ async fn udp_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 async fn legacy_shadowsocks_udp_relays_datagrams() {
     timeout(Duration::from_secs(15), async {
         let (echo, echo_task) = udp_echo().await;
-        let config = Config::from_json(
-            &json!({
-                "inbounds": [{
-                    "listen": "127.0.0.1", "port": free_port().await, "tag": "ss-in", "protocol": "shadowsocks",
-                    "settings": {"method": "aes-256-gcm", "password": "legacy-test-password", "network": "tcp,udp"}
-                }],
-                "outbounds": [{
-                    "tag": "direct", "protocol": "freedom",
-                    "settings": {"finalRules": [
-                        {"action": "allow", "network": "tcp,udp", "ip": ["127.0.0.1/32"], "port": echo.port()}
-                    ]}
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let server = Server::start(config).await.unwrap();
+        let (server, _port) = common::start_with_shared_port(|port| {
+            Config::from_json(
+                &json!({
+                    "inbounds": [{
+                        "listen": "127.0.0.1", "port": port, "tag": "ss-in", "protocol": "shadowsocks",
+                        "settings": {"method": "aes-256-gcm", "password": "legacy-test-password", "network": "tcp,udp"}
+                    }],
+                    "outbounds": [{
+                        "tag": "direct", "protocol": "freedom",
+                        "settings": {"finalRules": [
+                            {"action": "allow", "network": "tcp,udp", "ip": ["127.0.0.1/32"], "port": echo.port()}
+                        ]}
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap()
+        })
+        .await;
         let listener = server.local_addresses()[0];
         let cipher = shadowsocks_udp::LegacyCipher::from_password(
             xray_core::protocol::shadowsocks::CipherKind::Aes256Gcm,
@@ -82,23 +79,25 @@ async fn legacy_shadowsocks_udp_relays_datagrams() {
 async fn dokodemo_udp_relays_datagrams_to_the_fixed_destination() {
     timeout(Duration::from_secs(15), async {
         let (echo, echo_task) = udp_echo().await;
-        let config = Config::from_json(
-            &json!({
-                "inbounds": [{
-                    "listen": "127.0.0.1", "port": free_port().await, "tag": "doko-in", "protocol": "dokodemo-door",
-                    "settings": {"address": "127.0.0.1", "port": echo.port(), "network": "tcp,udp"}
-                }],
-                "outbounds": [{
-                    "tag": "direct", "protocol": "freedom",
-                    "settings": {"finalRules": [
-                        {"action": "allow", "network": "tcp,udp", "ip": ["127.0.0.1/32"], "port": echo.port()}
-                    ]}
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let server = Server::start(config).await.unwrap();
+        let (server, _port) = common::start_with_shared_port(|port| {
+            Config::from_json(
+                &json!({
+                    "inbounds": [{
+                        "listen": "127.0.0.1", "port": port, "tag": "doko-in", "protocol": "dokodemo-door",
+                        "settings": {"address": "127.0.0.1", "port": echo.port(), "network": "tcp,udp"}
+                    }],
+                    "outbounds": [{
+                        "tag": "direct", "protocol": "freedom",
+                        "settings": {"finalRules": [
+                            {"action": "allow", "network": "tcp,udp", "ip": ["127.0.0.1/32"], "port": echo.port()}
+                        ]}
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap()
+        })
+        .await;
         let listener = server.local_addresses()[0];
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         sender.send_to(b"dokodemo payload", listener).await.unwrap();

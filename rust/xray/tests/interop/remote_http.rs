@@ -170,12 +170,11 @@ fn untrusted_https(
                     let (stream,_)=incoming?;accepted.fetch_add(1,Ordering::SeqCst);
                     let tls=Arc::clone(&tls);let application=Arc::clone(&application);
                     sessions.spawn(async move {
-                        if let Ok(mut stream)=tls.accept(Box::new(stream)).await {
-                            if stream.read_u8().await.is_ok() {
+                        if let Ok(mut stream)=tls.accept(Box::new(stream)).await
+                            && stream.read_u8().await.is_ok() {
                                 application.fetch_add(1,Ordering::SeqCst);
                                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CONTENT}",CONTENT.len()).as_bytes()).await?;
                             }
-                        }
                         Ok::<_,io::Error>(())
                     });
                 },

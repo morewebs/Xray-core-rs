@@ -20,7 +20,9 @@ use xray_core::{
         TcpDispatch, UdpDispatch, client_dialer,
     },
     transport::{
-        hysteria::NativeCongestion,
+        finalmask::FinalMaskSettings,
+        hysteria::{BbrProfile, CongestionMode, NativeCongestion, NegotiatedCongestion},
+        hysteria_congestion::quinn_bridge::BbrController,
         hysteria_endpoint::{HysteriaEndpointListener, HysteriaServerOptions, Masquerade},
     },
 };
@@ -445,8 +447,8 @@ fn json_tls_pair() -> (serde_json::Value, serde_json::Value) {
     (server, client)
 }
 
-/// The hysteria stream settings both sides use (Go's spellings; reno is the
-/// one congestion controller the port runs, the others are named rejections).
+/// The hysteria stream settings both sides use (Go's spellings; the relay
+/// tests pin reno explicitly, the config test below covers the whole contract).
 fn hysteria_stream(server_tls: serde_json::Value, quic: serde_json::Value) -> serde_json::Value {
     json!({
         "network": "hysteria",
@@ -461,57 +463,260 @@ fn reno() -> serde_json::Value {
     json!({"congestion": "reno"})
 }
 
-#[tokio::test]
-async fn config_rejects_unsupported_hysteria_shapes() {
-    // The Go default congestion (BBR) is a named rejection, as are Brutal
-    // modes and mask chains; reno compiles.
-    let (server_tls, _) = json_tls_pair();
-    let stream = hysteria_stream(server_tls.clone(), json!({}));
-    let base = json!({
-        "inbounds": [{
-            "listen": "127.0.0.1", "port": 0, "tag": "hy-in", "protocol": "hysteria",
-            "settings": {"version": 2, "users": [{"auth": "secret", "level": 0, "email": "u@example"}]},
-            "streamSettings": stream
-        }],
-        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+/// A live loopback QUIC connection without HTTP/3: the runtime's congestion
+/// selection is applied to a real connection exactly as authentication does.
+async fn bare_quic_connection() -> (
+    quinn::Endpoint,
+    quinn::Connection,
+    tokio::task::JoinHandle<()>,
+) {
+    let (server_tls, client_tls) = loopback_tls();
+    let server = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+        )),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let address = server.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let connection = server.accept().await.unwrap().await.unwrap();
+        connection.closed().await;
+        server.wait_idle().await;
     });
-    let error = Config::from_json(&base.to_string())
-        .and_then(|config| config.validate())
-        .err()
-        .map(|e| format!("{e:#}"));
-    assert!(
-        error.as_deref().is_some_and(|e| e.contains("BBR")),
-        "the default congestion must fail with the BBR named rejection, got {error:?}"
-    );
-    let mut reno_config = base.clone();
-    reno_config["inbounds"][0]["streamSettings"]["finalmask"]["quicParams"] = reno();
-    Config::from_json(&reno_config.to_string())
-        .and_then(|config| config.validate())
-        .expect("reno compiles");
-    let mut masks = reno_config.clone();
-    masks["inbounds"][0]["streamSettings"]["finalmask"]["tcp"] = json!([{"type": "noise"}]);
-    assert!(
-        Config::from_json(&masks.to_string())
-            .and_then(|config| config.validate())
-            .is_err()
-    );
-    // A non-hysteria network or missing hysteriaSettings fails like Go's
-    // "not hysteria transport".
-    let mut wrong_network = reno_config.clone();
-    wrong_network["inbounds"][0]["streamSettings"]["network"] = json!("tcp");
-    assert!(
-        Config::from_json(&wrong_network.to_string())
-            .and_then(|config| config.validate())
-            .is_err()
-    );
-    let mut missing_settings = reno_config.clone();
-    missing_settings["inbounds"][0]["streamSettings"]["hysteriaSettings"] = json!(null);
-    assert!(
-        Config::from_json(&missing_settings.to_string())
-            .and_then(|config| config.validate())
-            .is_err()
-    );
-    let _ = server_tls;
+    let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+    ));
+    config.transport_config(Arc::new(quinn::TransportConfig::default()));
+    client.set_default_client_config(config);
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+    (client, connection, peer)
+}
+
+/// Go's congestion contract (`infra/conf/transport_internet.go`): the accepted
+/// spellings are "", "reno", "bbr", "brutal" and "force-brutal" (which requires
+/// up), and `dialer.go`/`hub.go` resolve the default - and "brutal" without a
+/// negotiated bandwidth - to the pinned BBR controller. The Go default is thus
+/// supported: it must compile *and* reach the native BBR engine rather than a
+/// silent Reno/cubic substitution. Only unported shapes stay named rejections.
+#[tokio::test]
+async fn config_congestion_contract_matches_source() {
+    timeout(ENVELOPE, async {
+        let (server_tls, client_tls) = json_tls_pair();
+        let base = json!({
+            "inbounds": [{
+                "listen": "127.0.0.1", "port": 0, "tag": "hy-in", "protocol": "hysteria",
+                "settings": {"version": 2, "users": [{"auth": "secret", "level": 0, "email": "u@example"}]},
+                "streamSettings": hysteria_stream(server_tls, json!({}))
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+        });
+        let with_quic = |quic: serde_json::Value| {
+            let mut config = base.clone();
+            config["inbounds"][0]["streamSettings"]["finalmask"]["quicParams"] = quic;
+            config
+        };
+        let error = |config: &serde_json::Value| {
+            Config::from_json(&config.to_string())
+                .and_then(|config| config.validate())
+                .err()
+                .map(|error| format!("{error:#}"))
+        };
+
+        // Go's default congestion is supported, whether finalmask/quicParams is
+        // absent (Go's nil pointer) or an explicit empty object.
+        let mut nil_finalmask = base.clone();
+        nil_finalmask["inbounds"][0]["streamSettings"]["finalmask"] = json!(null);
+        assert_eq!(
+            error(&nil_finalmask),
+            None,
+            "an absent finalmask is Go's nil quicParams (BBR defaults)"
+        );
+        assert_eq!(
+            error(&with_quic(json!({}))),
+            None,
+            "the Go default congestion is supported"
+        );
+        for congestion in ["reno", "bbr", "brutal"] {
+            assert_eq!(
+                error(&with_quic(json!({"congestion": congestion}))),
+                None,
+                "Go accepts {congestion:?}"
+            );
+        }
+        assert_eq!(
+            error(&with_quic(json!({"congestion": "force-brutal", "brutalUp": "1mbps"}))),
+            None,
+            "force-brutal with up is accepted"
+        );
+
+        // Genuinely unsupported shapes remain named rejections, never silent
+        // downgrades.
+        let named = |quic: serde_json::Value, needle: &str| {
+            let message = error(&with_quic(quic)).expect("the shape must be rejected");
+            assert!(message.contains(needle), "expected {needle:?} in {message:?}");
+        };
+        named(
+            json!({"congestion": "turbo"}),
+            "unknown congestion control: turbo, valid values: reno, bbr, brutal, force-brutal",
+        );
+        named(
+            json!({"congestion": "force-brutal"}),
+            "force-brutal requires up",
+        );
+        named(
+            json!({"congestion": "brutal", "brutalUp": "8 kbps"}),
+            "BrutalUp must be at least 65536 bytes per second",
+        );
+        named(
+            json!({"congestion": "bbr", "bbrProfile": "turbo"}),
+            "unknown bbr profile",
+        );
+        let mut masks = with_quic(json!({"congestion": "reno"}));
+        masks["inbounds"][0]["streamSettings"]["finalmask"]["tcp"] = json!([{"type": "noise"}]);
+        assert!(
+            error(&masks).is_some_and(|message| message.contains("finalmask mask chains")),
+            "an unwired mask chain must fail by name"
+        );
+        // A non-hysteria network or missing hysteriaSettings fails like Go's
+        // "not hysteria transport".
+        let mut wrong_network = with_quic(json!({}));
+        wrong_network["inbounds"][0]["streamSettings"]["network"] = json!("tcp");
+        assert!(error(&wrong_network).is_some());
+        let mut missing_settings = with_quic(json!({}));
+        missing_settings["inbounds"][0]["streamSettings"]["hysteriaSettings"] = json!(null);
+        assert!(error(&missing_settings).is_some());
+
+        // The config surface and the runtime read the same compiled quicParams:
+        // an absent finalmask is Go's nil-quicParams default.
+        let defaults = FinalMaskSettings::from_value(&json!({}))
+            .unwrap()
+            .compile()
+            .unwrap();
+        let default_congestion =
+            NativeCongestion::from_quic_params(&defaults).expect("the default is supported");
+        assert_eq!(
+            default_congestion,
+            NativeCongestion::Policy {
+                mode: CongestionMode::Auto,
+                profile: BbrProfile::Standard,
+                transmit_bytes_per_second: 0,
+                disable_loss_compensation: false,
+            }
+        );
+        // dialer.go/hub.go: Auto/Brutal without a negotiated bandwidth is BBR,
+        // and a peer rate alone does not move the default off BBR.
+        for peer_rx in [0, 400_000] {
+            assert_eq!(
+                default_congestion.resolve(peer_rx).unwrap(),
+                NativeCongestion::Source(NegotiatedCongestion::Bbr(BbrProfile::Standard)),
+                "the default congestion must resolve to BBR, not Reno/cubic"
+            );
+        }
+        let resolve = |quic: serde_json::Value, peer_rx: u64| {
+            let compiled = FinalMaskSettings::from_value(&quic)
+                .unwrap()
+                .compile()
+                .unwrap();
+            NativeCongestion::from_quic_params(&compiled)
+                .unwrap()
+                .resolve(peer_rx)
+                .unwrap()
+        };
+        // Every accepted spelling reaches its own controller.
+        assert_eq!(
+            resolve(json!({"quicParams": {"congestion": "reno"}}), 0),
+            NativeCongestion::Source(NegotiatedCongestion::Reno)
+        );
+        assert_eq!(
+            resolve(
+                json!({"quicParams": {"congestion": "bbr", "bbrProfile": "aggressive"}}),
+                0
+            ),
+            NativeCongestion::Source(NegotiatedCongestion::Bbr(BbrProfile::Aggressive))
+        );
+        // Brutal requires both rates: source behavior falls back to BBR when
+        // either is missing, and uses min(local up, peer rx) otherwise.
+        let brutal = json!({"quicParams": {"congestion": "brutal", "brutalUp": "1mbps"}});
+        assert_eq!(
+            resolve(brutal.clone(), 0),
+            NativeCongestion::Source(NegotiatedCongestion::Bbr(BbrProfile::Standard))
+        );
+        assert_eq!(
+            resolve(brutal, 50_000),
+            NativeCongestion::Source(NegotiatedCongestion::Brutal {
+                transmit_bytes_per_second: 50_000,
+                disable_loss_compensation: false,
+            })
+        );
+        // force-brutal ignores the peer rate.
+        assert_eq!(
+            resolve(
+                json!({"quicParams": {"congestion": "force-brutal", "brutalUp": "1mbps"}}),
+                1
+            ),
+            NativeCongestion::Source(NegotiatedCongestion::Brutal {
+                transmit_bytes_per_second: 125_000,
+                disable_loss_compensation: false,
+            })
+        );
+
+        // The runtime applies exactly this call once authentication succeeds
+        // (hysteria_endpoint's serve_connection and AuthenticatedConnection):
+        // on a live connection the default must install the native BBR engine.
+        let (client, connection, peer) = bare_quic_connection().await;
+        // The check is not vacuous: before authentication the connection runs
+        // quinn's own controller, and only the replacement below installs BBR.
+        assert!(
+            !connection
+                .congestion_state()
+                .into_any()
+                .is::<BbrController>(),
+            "pre-authentication must not already run the negotiated controller"
+        );
+        default_congestion
+            .apply_authenticated(&connection, 0)
+            .expect("the default congestion applies");
+        assert!(
+            connection
+                .congestion_state()
+                .into_any()
+                .is::<BbrController>(),
+            "the default congestion must install the native BBR controller"
+        );
+        connection.close(0u32.into(), b"done");
+        client.wait_idle().await;
+        timeout(WAIT, peer).await.expect("the bare QUIC peer ends").unwrap();
+
+        // The built runtime accepts that same config and authenticates under
+        // the default policy: a controller replacement failure on either side
+        // ends the 233 exchange.
+        let server = Server::start(Config::from_json(&base.to_string()).unwrap())
+            .await
+            .unwrap();
+        let address = server.local_addresses()[0];
+        let settings: config_tls::TlsSettings = serde_json::from_value(client_tls).unwrap();
+        let client_config = settings.build_client_config().unwrap();
+        let dialer = client_dialer(
+            &Destination::new("127.0.0.1", address.port()).unwrap(),
+            "hysteria.test",
+            (*client_config).clone(),
+            "secret",
+            0,
+            default_congestion,
+        );
+        let connection = dialer
+            .connect()
+            .await
+            .expect("the default congestion authenticates");
+        assert!(connection.peer_capabilities().udp_enabled);
+        assert_eq!(connection.peer_capabilities().receive_bytes_per_second, 0);
+        connection.close();
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("the hysteria congestion contract test timed out");
 }
 
 #[tokio::test]
@@ -796,7 +1001,7 @@ async fn runtime_udp_retains_first_target_and_authenticated_user_accounting() {
         };
         let mut echoes = JoinSet::new();
         let mut targets = Vec::new();
-        for marker in [b'A', b'B'] {
+        for marker in *b"AB" {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             targets.push(socket.local_addr().unwrap());
             echoes.spawn(async move {

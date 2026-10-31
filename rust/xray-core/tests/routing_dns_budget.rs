@@ -1,3 +1,5 @@
+mod common;
+
 use std::time::Duration;
 
 use serde_json::json;
@@ -72,19 +74,19 @@ async fn server_shutdown_cancels_pending_routing_dns() {
 async fn plain_udp_shutdown_cancels_pending_routing_dns() {
     timeout(Duration::from_secs(6), async {
         let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // Native TCP and UDP listeners bind independently for port zero.
-        // Reserve an explicit shared port, as the plain UDP runtime fixtures do.
-        let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let inbound_port = reservation.local_addr().unwrap().port();
-        drop(reservation);
-        let config = Config::from_json(&json!({
-            "inbounds":[{"listen":"127.0.0.1","port":inbound_port,"protocol":"dokodemo-door",
-                "settings":{"address":"pending-routing.test","port":443,"network":"tcp,udp"}}],
-            "outbounds":[{"tag":"blocked","protocol":"blackhole"},{"tag":"dns-direct","protocol":"freedom"}],
-            "dns":{"tag":"dns-query","servers":[{"address":"127.0.0.1","port":dns.local_addr().unwrap().port(),"timeoutMs":5000}]},
-            "routing":{"domainStrategy":"IPOnDemand","rules":[{"inboundTag":["dns-query"],"outboundTag":"dns-direct"},{"ip":["192.0.2.0/24"],"outboundTag":"blocked"}]}
-        }).to_string()).unwrap();
-        let server = Server::start(config).await.unwrap();
+        // Native TCP and UDP listeners bind independently for port zero, so the
+        // fixture needs one explicit shared port. The helper picks it, keeps its
+        // probes until the bind and retries if another test wins it first.
+        let (server, _port) = common::start_with_shared_port(|port| {
+            Config::from_json(&json!({
+                "inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"dokodemo-door",
+                    "settings":{"address":"pending-routing.test","port":443,"network":"tcp,udp"}}],
+                "outbounds":[{"tag":"blocked","protocol":"blackhole"},{"tag":"dns-direct","protocol":"freedom"}],
+                "dns":{"tag":"dns-query","servers":[{"address":"127.0.0.1","port":dns.local_addr().unwrap().port(),"timeoutMs":5000}]},
+                "routing":{"domainStrategy":"IPOnDemand","rules":[{"inboundTag":["dns-query"],"outboundTag":"dns-direct"},{"ip":["192.0.2.0/24"],"outboundTag":"blocked"}]}
+            }).to_string()).unwrap()
+        })
+        .await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.send_to(b"pending", server.local_addresses()[0]).await.unwrap();
         let mut query = [0; 512];

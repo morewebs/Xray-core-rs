@@ -6,7 +6,7 @@
 //! noop identity codec. Everything runs over loopback TCP with bounded
 //! waits, or over in-memory duplex streams where the codec is pure.
 
-use std::time::Duration;
+use std::{io::ErrorKind, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -54,11 +54,24 @@ fn codec(value: &Value) -> HeaderCodec {
     HeaderCodec::compile(&HeaderSettings::from_value(value).unwrap()).unwrap()
 }
 
-/// Reads from a raw peer until the stream ends, bounded.
-async fn read_to_end(stream: &mut TcpStream) -> Vec<u8> {
+/// Reads until the peer closes, bounded, and returns the bytes received before
+/// the close. A clean EOF and the reset a closed peer can surface both count as
+/// "closed": a peer that closes a socket holding unread inbound data — or that
+/// receives a write after closing — makes Windows send a TCP RST, and an RST
+/// discards whatever was already buffered for the reader (WSAECONNRESET). The
+/// bytes are returned rather than discarded, so every caller still asserts the
+/// exact response it expects.
+async fn read_until_close(stream: &mut TcpStream) -> Vec<u8> {
     let mut bytes = Vec::new();
-    stream.read_to_end(&mut bytes).await.unwrap();
-    bytes
+    let mut chunk = [0_u8; 256];
+    loop {
+        match bounded(stream.read(&mut chunk)).await {
+            Ok(0) => return bytes,
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => return bytes,
+            Err(error) => panic!("unexpected transport failure: {error}"),
+        }
+    }
 }
 
 /// An echo server behind accept_side, mirroring Go's test goroutine.
@@ -149,23 +162,37 @@ async fn go_test_connection_inv_path_answers_404_and_closes() {
         assert!(error.to_string().contains("Header Mismatch."), "{error}");
     });
 
+    // Go's TestConnectionInvPath writes the body right after the invalid
+    // request. With separate writes the body can still be in flight when the
+    // peer answers and closes, and that late write draws a Windows RST whose
+    // arrival discards the buffered 404 response before this side reads it
+    // (observed: `Os { code: 10054, kind: ConnectionReset }`). Writing request
+    // and body once makes the inbound side consume both before it answers,
+    // matching the coalescing of Go's first read.
+    let mut request =
+        b"Post /testpathErr HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Test-Agent\r\n\r\n"
+            .to_vec();
+    request.extend_from_slice(b"Test payload");
+    request.extend_from_slice(b"Test payload 2");
     let mut tcp = bounded(TcpStream::connect(address)).await.unwrap();
-    tcp.write_all(
-        b"Post /testpathErr HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Test-Agent\r\n\r\n",
-    )
-    .await
-    .unwrap();
-    tcp.write_all(b"Test payload").await.unwrap();
-    tcp.write_all(b"Test payload 2").await.unwrap();
+    tcp.write_all(&request).await.unwrap();
 
-    let wire = bounded(read_to_end(&mut tcp)).await;
+    let wire = bounded(read_until_close(&mut tcp)).await;
     let text = String::from_utf8_lossy(&wire).to_string();
-    assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
-    assert!(text.contains("Connection: close\r\n"), "{text}");
-    assert!(text.contains("Cache-Control: private\r\n"), "{text}");
-    assert!(text.contains("Content-Length: 0\r\n"), "{text}");
-    assert!(text.contains("Date: "), "{text}");
-    // The payload was never relayed back.
+    // Go's resp404 (resp.go) in formResponseHeader's order, with the automatic
+    // Date header: the complete block must arrive before the close.
+    assert!(
+        text.starts_with(
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nCache-Control: private\r\n\
+             Content-Length: 0\r\nDate: "
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("\r\n\r\n"),
+        "incomplete 404 response: {text}"
+    );
+    // The payload was never relayed back, and no body followed the header.
     assert!(!text.contains("Test payload"), "{text}");
     bounded(server).await.unwrap();
 }
@@ -188,7 +215,7 @@ async fn go_test_connection_inv_req_answers_400_to_non_http() {
 
     let mut tcp = bounded(TcpStream::connect(address)).await.unwrap();
     tcp.write_all(b"ABCDEFGHIJKMLN\r\n\r\n").await.unwrap();
-    let wire = bounded(read_to_end(&mut tcp)).await;
+    let wire = bounded(read_until_close(&mut tcp)).await;
     let text = String::from_utf8_lossy(&wire).to_string();
     assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{text}");
     assert!(text.contains("Content-Length: 0\r\n"), "{text}");
