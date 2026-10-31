@@ -608,7 +608,9 @@ mod tests {
         sender.apply(&mut masked[67..]).unwrap();
         sender.finish().unwrap();
         let headers: Vec<u8> = masked
-            .chunks_exact(22)
+            .as_chunks::<22>()
+            .0
+            .iter()
             .flat_map(|record| record[..5].iter().copied())
             .collect();
         // Independent Python AES-CTR (max IV, then modulo wrap to zero).

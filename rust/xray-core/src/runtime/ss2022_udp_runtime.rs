@@ -386,23 +386,51 @@ mod tests {
             .as_secs()
     }
 
-    /// Reserve both transports while choosing a candidate: Windows can permit
-    /// TCP while the same UDP port is unavailable. Start the server once.
+    /// True for the errors Windows reports when the same port cannot be bound:
+    /// WSAEADDRINUSE (the other transport or another test holds it) and
+    /// WSAEACCES (the port falls inside a reserved/excluded range).
+    fn retryable_port_error(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+        )
+    }
+
+    /// `Server::start` wraps listener bind failures with context, so walk the
+    /// source chain instead of matching the formatted message.
+    fn bind_conflict(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(retryable_port_error)
+        })
+    }
+
+    /// Reserve both transports while choosing a candidate. UDP is the scarce
+    /// resource on Windows (a TCP-chosen ephemeral port is frequently unusable
+    /// for UDP), so bind UDP first and then require the same-numbered TCP port.
+    /// Both probes stay held until immediately before the server binds, and the
+    /// whole probe+start cycle is retried because a parallel test binary can
+    /// still win the port in that gap. 256 attempts make exhaustion negligible.
     async fn start_on_free_port(settings: serde_json::Value, echo: SocketAddr) -> Server {
-        for _ in 0..64 {
-            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = probe.local_addr().unwrap().port();
-            let udp_probe = match UdpSocket::bind(("127.0.0.1", port)).await {
+        let mut last_error = None;
+        for _ in 0..256 {
+            let udp_probe = match UdpSocket::bind("127.0.0.1:0").await {
                 Ok(socket) => socket,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
+                Err(error) if retryable_port_error(&error) => {
+                    last_error = Some(error.to_string());
                     continue;
                 }
                 Err(error) => panic!("reserve SS2022 UDP fixture port: {error}"),
+            };
+            let port = udp_probe.local_addr().unwrap().port();
+            let tcp_probe = match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(listener) => listener,
+                Err(error) if retryable_port_error(&error) => {
+                    last_error = Some(error.to_string());
+                    continue;
+                }
+                Err(error) => panic!("reserve SS2022 TCP fixture port: {error}"),
             };
             let config = Config::from_json(
                 &json!({
@@ -417,12 +445,14 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-            drop((probe, udp_probe));
-            return Server::start(config)
-                .await
-                .expect("SS2022 inbound fixture startup");
+            drop((tcp_probe, udp_probe));
+            match Server::start(config).await {
+                Ok(server) => return server,
+                Err(error) if bind_conflict(&error) => last_error = Some(format!("{error:?}")),
+                Err(error) => panic!("SS2022 inbound fixture startup: {error:?}"),
+            }
         }
-        panic!("no port candidate was available for TCP and UDP");
+        panic!("no SS2022 TCP+UDP port candidate after 256 attempts: {last_error:?}");
     }
 
     #[tokio::test]

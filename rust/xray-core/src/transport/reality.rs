@@ -140,7 +140,7 @@ pub fn decode_short_id(value: &str) -> Result<[u8; 8], Error> {
         return Err(Error::InvalidShortId);
     }
     let mut out = [0; 8];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         out[index] = digit(pair[0]).ok_or(Error::InvalidShortId)? << 4
             | digit(pair[1]).ok_or(Error::InvalidShortId)?;
     }
@@ -450,7 +450,7 @@ impl<'a> ClientHello<'a> {
                     if versions.is_empty() || versions.len() % 2 != 0 {
                         return Err(Error::MalformedClientHello);
                     }
-                    tls13 = versions.chunks_exact(2).any(|version| version == [3, 4]);
+                    tls13 = versions.as_chunks::<2>().0.contains(&[3, 4]);
                 }
                 51 => {
                     auth_public_key = Some(select_auth_key_share(value.vector16()?)?);
@@ -561,7 +561,9 @@ mod tests {
     fn hex(value: &str) -> Vec<u8> {
         value
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
     }

@@ -65,12 +65,12 @@ pub fn checksum(bytes: &[u8]) -> u16 {
 }
 
 fn sum(bytes: &[u8]) -> u64 {
-    let mut chunks = bytes.chunks_exact(2);
+    let (chunks, remainder) = bytes.as_chunks::<2>();
     let value: u64 = chunks
-        .by_ref()
+        .iter()
         .map(|b| u64::from(u16::from_be_bytes([b[0], b[1]])))
         .sum();
-    value + chunks.remainder().first().map_or(0, |b| u64::from(*b) << 8)
+    value + remainder.first().map_or(0, |b| u64::from(*b) << 8)
 }
 
 fn finish(mut value: u64) -> u16 {

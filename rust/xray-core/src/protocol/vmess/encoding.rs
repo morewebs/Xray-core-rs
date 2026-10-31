@@ -656,7 +656,9 @@ mod tests {
         assert_eq!(input.len() % 2, 0);
         input
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
     }
@@ -1002,11 +1004,8 @@ mod tests {
         )
         .unwrap();
         let expected = hex("fc918e43ecc4b6aea436a3be55984a75e0c01600dfda15041a69c312ea34160f");
-        for pair in expected.chunks_exact(2) {
-            assert_eq!(
-                state.next_shake(),
-                u16::from_be_bytes(pair.try_into().unwrap())
-            );
+        for pair in expected.as_chunks::<2>().0 {
+            assert_eq!(state.next_shake(), u16::from_be_bytes(*pair));
         }
     }
 

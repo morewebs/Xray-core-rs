@@ -325,12 +325,12 @@ pub fn parse_duration(input: &str) -> Result<i64> {
             integer = integer
                 .checked_add(nanos)
                 .filter(|n| *n <= limit)
-                .ok_or_else(&invalid)?;
+                .ok_or_else(invalid)?;
         }
         total = total
             .checked_add(integer)
             .filter(|n| *n <= limit)
-            .ok_or_else(&invalid)?;
+            .ok_or_else(invalid)?;
     }
     if negative {
         Ok((total as i64).wrapping_neg())

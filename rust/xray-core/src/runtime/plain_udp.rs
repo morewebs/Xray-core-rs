@@ -196,8 +196,10 @@ impl LegacyShadowsocksUdp {
                         authenticated.remove(&source);
                         continue;
                     }
-                    if !peers.contains_key(&source) {
-                        peers.insert(source, Peer::new(&dispatcher, source, replies_tx.clone(), &cancel)?);
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        peers.entry(source)
+                    {
+                        entry.insert(Peer::new(&dispatcher, source, replies_tx.clone(), &cancel)?);
                     }
                     let peer = peers.get_mut(&source).expect("source association inserted");
                     peer.send(
@@ -259,8 +261,8 @@ pub(super) async fn serve_dokodemo_udp(
                 let (size, source) = received.context("dokodemo UDP receive failed")?;
                 let payload = buffer[..size].to_vec();
                 if !peers.contains_key(&source) && peers.len() >= super::udp::Limits::default().max_peers { continue; }
-                if !peers.contains_key(&source) {
-                    peers.insert(source, Peer::new(&dispatcher, source, replies_tx.clone(), &cancel)?);
+                if let std::collections::hash_map::Entry::Vacant(entry) = peers.entry(source) {
+                    entry.insert(Peer::new(&dispatcher, source, replies_tx.clone(), &cancel)?);
                 }
                 let peer = peers.get_mut(&source).expect("source association inserted");
                 peer.send(

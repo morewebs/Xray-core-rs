@@ -131,20 +131,20 @@ pub fn fetch_http_content(target: &str) -> Result<Vec<u8>> {
             .send()
             .with_context(|| format!("failed to dial to {target}"))?;
         let status = response.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(location) = response.headers().get("location") {
-                let location = location
-                    .to_str()
-                    .context("invalid HTTP redirect location")?;
-                if !location.is_empty() {
-                    anyhow::ensure!(hop < 9, "stopped after10 redirects");
-                    let next = url
-                        .join(location)
-                        .context("invalid HTTP configuration redirect")?;
-                    referer = redirect_referer(&url, &next);
-                    url = next;
-                    continue;
-                }
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = response.headers().get("location")
+        {
+            let location = location
+                .to_str()
+                .context("invalid HTTP redirect location")?;
+            if !location.is_empty() {
+                anyhow::ensure!(hop < 9, "stopped after10 redirects");
+                let next = url
+                    .join(location)
+                    .context("invalid HTTP configuration redirect")?;
+                referer = redirect_referer(&url, &next);
+                url = next;
+                continue;
             }
         }
         anyhow::ensure!(status == 200, "unexpected HTTP status code: {status}");

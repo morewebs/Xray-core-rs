@@ -150,7 +150,7 @@ mod tests {
         let derived = derive_key(b"VLESS", key);
         let cipher = Aes256::new((&derived).into());
         let mut counter = iv;
-        for block in together.chunks_exact(16) {
+        for block in together.as_chunks::<16>().0 {
             let mut expected = counter.into();
             cipher.encrypt_block(&mut expected);
             assert_eq!(block, expected.as_slice());

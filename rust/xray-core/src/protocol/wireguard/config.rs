@@ -16,7 +16,7 @@ pub fn parse_key(value: &str) -> Result<[u8; 32]> {
     if value.len() == 64 {
         let mut bytes = Zeroizing::new([0u8; 32]);
         let mut valid = true;
-        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let high = (pair[0] as char).to_digit(16);
             let low = (pair[1] as char).to_digit(16);
             if let (Some(high), Some(low)) = (high, low) {

@@ -37,20 +37,18 @@ impl<'de> Deserialize<'de> for WebhookConfig {
                             .map_err(serde::de::Error::custom)?;
                     }
                 }
-                "headers" => {
-                    if !value.is_null() {
-                        let values = value.as_object().ok_or_else(|| {
-                            serde::de::Error::custom("webhook headers must be an object")
-                        })?;
-                        for (name, value) in values {
-                            let value = if value.is_null() {
-                                String::new()
-                            } else {
-                                serde_json::from_value(value.clone())
-                                    .map_err(serde::de::Error::custom)?
-                            };
-                            result.headers.insert(name.clone(), value);
-                        }
+                "headers" if !value.is_null() => {
+                    let values = value.as_object().ok_or_else(|| {
+                        serde::de::Error::custom("webhook headers must be an object")
+                    })?;
+                    for (name, value) in values {
+                        let value = if value.is_null() {
+                            String::new()
+                        } else {
+                            serde_json::from_value(value.clone())
+                                .map_err(serde::de::Error::custom)?
+                        };
+                        result.headers.insert(name.clone(), value);
                     }
                 }
                 _ => {}
@@ -381,7 +379,7 @@ impl PostClient {
                     value.set_password(None).ok();
                     Some(value.to_string())
                 };
-                if matches!(status, 301 | 302 | 303) {
+                if matches!(status, 301..=303) {
                     method = "GET";
                 }
                 url = next;

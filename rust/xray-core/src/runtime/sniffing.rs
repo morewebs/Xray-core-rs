@@ -1149,10 +1149,10 @@ impl UdpSniffingDispatcher {
             .unwrap_or_else(|e| e.into_inner())
             .get(context.inbound_tag.as_ref())
             .cloned();
-        if let Some(session) = &mut context.session {
-            if session.original_target.is_none() {
-                session.original_target = Some(context.destination.clone());
-            }
+        if let Some(session) = &mut context.session
+            && session.original_target.is_none()
+        {
+            session.original_target = Some(context.destination.clone());
         }
         let mut route_destination = context.destination.clone();
         let mut protocol = None;

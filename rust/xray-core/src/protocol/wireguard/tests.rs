@@ -91,7 +91,9 @@ fn ipv4(source: [u8; 4], destination: [u8; 4], payload: &[u8]) -> Vec<u8> {
     packet[12..16].copy_from_slice(&source);
     packet[16..20].copy_from_slice(&destination);
     let sum: u32 = packet[..20]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
         .sum();
     let folded = (sum & 0xffff) + (sum >> 16);

@@ -730,7 +730,9 @@ mod tests {
         assert_eq!(value.len() % 2, 0);
         value
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let digit = |byte: u8| (byte as char).to_digit(16).unwrap() as u8;
                 (digit(pair[0]) << 4) | digit(pair[1])
