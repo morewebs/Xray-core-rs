@@ -48,11 +48,15 @@ def exercise(binary,fixture,engine,mode):
      if time.monotonic()>deadline:raise
      time.sleep(.01)
    with connection:
-    connection.settimeout(3)
+    # These are correctness probes, not latency measurements: a TLS/h2 handshake
+    # plus three pooled queries can exceed a tight socket budget on a loaded
+    # host (observed as a bare TimeoutError with no error in either engine), so
+    # wait generously and fail only if the answer really never arrives.
+    connection.settimeout(15)
     answers=[dns.query(connection,f'{mode}-{index}.parity.test') for index in range(3)]
    assert answers==['192.0.2.24']*3,answers
    expected=6 if mode.startswith('redirect') else 4
-   observed=[events.get(timeout=2) for _ in range(expected)]
+   observed=[events.get(timeout=10) for _ in range(expected)]
    assert events.empty(),observed
    assert decoy.queries==0,'DNS redirect skipped its configured outbound'
    if mode.startswith('redirect'):

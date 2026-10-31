@@ -179,7 +179,11 @@ def exercise(binary: Path, case: str) -> dict:
                         raise
                     time.sleep(0.01)
             with connection:
-                connection.settimeout(3)
+                # Correctness probe, not a latency measurement: on a loaded host
+                # the engine's first answer can exceed a tight budget with no
+                # error anywhere in the chain. Wait generously; a real failure
+                # still surfaces as a timeout.
+                connection.settimeout(15)
                 answer = query(connection, "localhost" if case == "system" else f"{case}.parity.test", failure=case == "denied_doh")
             if case == "denied_doh":
                 assert first.queries == 0, "routed HTTPS must not bypass the blackhole"

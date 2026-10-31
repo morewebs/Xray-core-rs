@@ -14,6 +14,7 @@ import errno
 import hashlib
 import json
 import os
+import random
 import re
 from pathlib import Path
 import socket
@@ -173,19 +174,33 @@ class CutRelay:
         self.worker.join(timeout=1)
 
 
+#: Windows hands out ephemeral ports consecutively while this host excludes long
+#: runs of them inside the dynamic range (measured UDP runs of 398, 199, 135 and
+#: 98 consecutive ports), so asking for an ephemeral port repeatedly can sit
+#: entirely inside one excluded run and fail with WSAEACCES (10013). Sample the
+#: range with a stride coprime to its size so consecutive attempts are thousands
+#: of ports apart.
+PORT_RANGE = (49152, 65536)
+PORT_STRIDE = 7919
+
+
 def free_port():
-    for _ in range(64):
-        with socket.socket() as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            endpoint = reservation.getsockname()
-            try:
+    """A port that is free for TCP and UDP at the same time."""
+    span = PORT_RANGE[1] - PORT_RANGE[0]
+    start = random.SystemRandom().randrange(span)
+    for attempt in range(64):
+        port = PORT_RANGE[0] + (start + attempt * PORT_STRIDE) % span
+        endpoint = ("127.0.0.1", port)
+        try:
+            with socket.socket() as reservation:
+                reservation.bind(endpoint)
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
                     datagram.bind(endpoint)
-                    return endpoint[1]
-            except OSError as error:
-                if (error.errno not in (errno.EACCES, errno.EADDRINUSE)
-                        and getattr(error, "winerror", None) not in (10013, 10048)):
-                    raise
+                    return port
+        except OSError as error:
+            if (error.errno not in (errno.EACCES, errno.EADDRINUSE)
+                    and getattr(error, "winerror", None) not in (10013, 10048)):
+                raise
     raise OSError("no candidate port was available for both TCP and UDP")
 
 
