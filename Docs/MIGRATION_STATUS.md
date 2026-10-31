@@ -519,3 +519,101 @@ twelve consecutive runs recorded below, including two deliberately loaded runs.
 **Not claimed:** the complete driver is not green (the DNS-h2 case above), no
 platform/release evidence was produced, and every inventory row outside the
 matrices listed here remains as previously recorded.
+
+## October 31, 2026 (later) — the complete driver passes; three parity defects closed
+
+`python -B rust/interop/run.py` — build the five pinned peers, run every
+interoperability matrix, then the DNS and UDP parity scripts — **exits 0**. This
+is the first end-to-end green driver recorded in this document. Stage by stage:
+
+| Stage | Result |
+|---|---|
+| `interop` | 92 passed, 0 failed (4 filtered = the separately-driven service cases) |
+| `transport_interop` | 6 passed (GrpcTun, GrpcTunMulti, KCP in both directions, 270,338 bytes each way) |
+| `xhttp_modes` | 14 passed |
+| `protobuf_interop --ignored` | 33 passed |
+| HandlerService / RoutingService | 3 passed / 1 passed |
+| `pinned_go` component fixtures | 5 passed |
+| `dns_parity.py` | 18 records |
+| `udp_parity.py` | 38 records |
+
+### 1. DNS-over-h2 GOAWAY (real protocol defect, fixed)
+
+The h2 client never saw the GOAWAY. `h2` 0.4.19's client handshake returns as
+soon as the *client preface* is written and queues the peer-SETTINGS
+**acknowledgement** for the connection future, so the pool published the session
+immediately and the request frames always reached the wire first
+(`SETTINGS, HEADERS, DATA`, ack trailing). The interop fixture closes as soon as
+it answers, so the late ack hit a closed socket, Windows sent RST, and **an RST
+discards the reader's receive buffer** — destroying the GOAWAY that had already
+arrived. The client then saw only `Io(ConnectionReset)`, which Go's
+`canRetryError` correctly refuses to retry, so the query was dropped and the
+probe timed out.
+
+Go's read loop acknowledges SETTINGS the moment the frame arrives
+(`x/net/http2` `handleSettings` → `writeSettingsAck` from the reader goroutine),
+so the ack precedes any request. The native client now does the same: a new
+connection is not published until the connection future has consumed the peer's
+SETTINGS, and that poll flushes the queued ack. Wire order becomes
+`SETTINGS, SETTINGS ACK, HEADERS, DATA`; the peer closes gracefully, the GOAWAY
+survives, and the existing Go-shaped retry (7 attempts, immediate first retry,
+then 1 s/2 s/4 s + 10 % jitter) retires the session and replays the identical
+query. No retry was added for raw mid-flight resets, because Go does not retry
+those. Hermetic regression test
+`goaway_on_an_unprocessed_dns_request_retires_and_retries_on_a_new_connection`:
+8/8 red before the fix, 8/8 green after; parity 10/10 on both engines across 5
+runs, with the Rust `goaway` record now showing 4 requests over 2 connections.
+
+### 2. Wire-origin FakeDNS configs now fail closed (fail-open divergence, fixed)
+
+A wire-origin protobuf config whose DNS app carries a `fakedns` nameserver but no
+`FakeDnsPool` app was accepted here (`Configuration OK.`, exit 0) and rejected by
+Go (`core: not all dependencies are resolved.`, exit 23). Go's
+`FakeDNSPostProcessingStage` — the only registered post-processing stage at
+`b032f4c6` — injects the default pools, and it runs **only** in `conf.Config.Build`,
+which the protobuf loader never reaches.
+
+`Config` now carries `#[serde(skip)] wire_origin`, set only by
+`config::protobuf::from_bytes`. Go's JSON-only default injection is gated on it
+in `Config::compile` and in the DNS app builder; the wire path fails closed with
+`a "fakedns" DNS nameserver requires a FakeDnsPool app in a protobuf
+configuration: the FakeDNSEngine dependency is unresolved`. JSON behaviour is
+unchanged (the default is still injected, pinned by a test), and a wire config
+*with* the pool app still compiles. Both engines now exit 23 on the bad shape.
+
+**Found while doing it, still open:** `xray convert pb` does not materialise the
+defaults Go's `Build` would have injected before marshaling, so a Rust-encoded
+`.pb` produced from a JSON config that relies on the FakeDNS default pool has no
+pool app and is rejected by *both* engines. Fixing it needs
+`config/protobuf_encode.rs` (apply the JSON defaults before encoding). Also
+noted, not changed: Go adds the mandatory dispatcher/proxyman apps in `Build`; the
+native model always has them, so its decoder cannot reproduce that failure.
+
+### 3. CLI parity against the real binary (72-case differential)
+
+`reference-xray.exe` and the native binary were diffed across 72 command shapes
+(help, unknown commands, flags, defaults, arity, exit codes). Before: **78
+distinct issues**; after: **0 exit-code mismatches** and 30 text-only
+differences, each recorded with a reason (clap's help layout vs Go's flag
+template, native identity line in `version`, random keys/UUIDs, and the
+deliberate `Failed to start:` on stderr).
+
+Implemented, all against real RPCs rather than stubs: the 8 missing `api`
+subcommands (`lso`, `ado`, `rmo`, `adu`, `rmu`, `bi`, `bo`, `sib`), Go's
+unknown-command text and exit 2, Go's single-dash long-flag spellings,
+`convert pb -t/--type` plus its output-extension guard and message ordering,
+`convert json` optional input, `tls ping` optional domain, `lsi --isOnlyTags`
+spelling, `-version`/`-h` v4 rewrites, and the stdout/exit-0 input handling for
+`uuid`/`x25519`/`wg`. One real bug was fixed on the way: `adrules` sent a bare
+`RoutingRule` where the service requires `xray.app.router.Config`, and sent one
+request per rule instead of per file.
+
+### Gates
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` clean.
+- `cargo test --workspace --locked` **44 target summaries, 1576 passed, 0 failed,
+  42 ignored** (+19 tests this increment).
+
+**Not claimed:** platform/release evidence; every inventory row outside these
+matrices remains as previously recorded; the two items in §2 are open.
