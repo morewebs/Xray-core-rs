@@ -726,3 +726,105 @@ fail-closed behaviour is still exercised.
 **Not claimed:** the DoQ Go-client leg above; platform/release evidence; every
 inventory row outside these matrices remains as previously recorded; the
 `header-custom` adapter and the mask types listed in §1 are still rejections.
+
+## October 31, 2026 (later) — sockopt dial path, XHTTP xmux, header-custom
+
+Three more register items closed; the complete driver still exits 0.
+
+### 1. sockopt dial path (register C2–C7)
+
+- **`sockopt.domainStrategy` implemented.** The dial path now runs Go's
+  `DialSystem` order: `addressPortStrategy` first, then `LookupForIP` with the
+  source-dependent family selection and fallback retry, `ForceIP`'s error versus
+  the system-dial fallback, `dice.Roll` when racing is impossible, otherwise
+  `TcpRaceDial`. The runtime injects a `DialResolver` backed by the configured
+  DNS app into both startup and live HandlerService outbound transports.
+  Proven twice: proxy server name resolvable only by that app now dials and
+  relays (the fixture records exactly one query), while an `AsIs` control neither
+  resolves nor relays; and a **circular** config (the proxy outbound resolving
+  its own server name through its own queries) now fails closed with a named
+  re-entrancy error — before the guard it aborted the process with
+  `STATUS_STACK_OVERFLOW` (`0xc00000fd`). A user hitting that needs a routing
+  rule sending the `dns` inbound tag direct.
+- **`sockopt.happyEyeballs` implemented** with Go's `TcpRaceDial` semantics:
+  RFC 8305 `sortIPs` interleave, `tryDelayMs` stagger, `maxConcurrentTry`, first
+  success wins, and a failure frees its slot immediately (Go's `timer.Reset(0)`).
+  Proven with five consecutive fresh dials against
+  `[127.0.0.2 dead, 127.0.0.3 dead, 127.0.0.1 live]` where a refused loopback
+  connect costs ~2 s — a random-pick implementation would pass five times with
+  probability (1/3)^5 — plus paused-clock unit tests for stagger, first-success
+  and the failure-slot acceleration.
+- **Still named rejections, with reasons:** `addressPortStrategy` (no SRV/TXT
+  resolver in std/tokio; the DNS app is A/AAAA only), `trustedXForwardedFor`
+  (native HTTP adapters do not surface request headers; metadata carries only
+  SNI/ALPN), `penetrate` (only XHTTP `downloadSettings`/`dialerProxy` consume it),
+  and sockopt on `kcp`/`mkcp`/`hysteria`/`masque`/`xdrive` (those transports
+  create their own sockets outside the shared dialer/listener). Every prior
+  platform-limit rejection (SO_MARK, TCP_FASTOPEN, tproxy, interface, mptcp,
+  customSockopt, dialerProxy) is untouched.
+
+### 2. XHTTP `xmux` and `downloadSettings` (register C#4)
+
+A verbatim port of Go's `XmuxManager`/`XmuxClient` (`transport/xhttp/xmux.rs`):
+range spellings and Go's error text, `maxConnections`/`maxConcurrency` mutual
+exclusion, the all-zero defaults (3-3 / 600-900 / 1800-3000), seeding, prune
+rules, eager connections, the per-client concurrency filter, uniform pick,
+`leftUsage`, request budgets and `UnreusableAt`, never blocking. The policy is
+shared through a global registry keyed like Go's `globalDialerMap`, with RAII
+running slots and per-request rotation. `downloadSettings` parses the nested full
+`StreamConfig` and opens a **separate downlink client with its own manager**,
+with Go's `Can not use "downloadSettings" in "stream-one" mode.`
+
+Evidence is counting, not acceptance: the manager fixture matches Go's
+`mux_test.go` (8 acquisitions → 4 clients at `maxConnections 4-4`; 64 with
+`cMaxReuseTimes 2-2` → 32; 64 with `maxConcurrency 2-2` → 32 with no client
+above 2), and a real tap shows four concurrent sessions producing
+`client_count()==2`, `running()==[2,2]`, ≥4 TCP connections and slots returning
+to 0 on drop; the downlink GET appears only with the download client's Host.
+The encoder was updated too (see §4), so `xray convert pb` now carries both
+shapes. Nested `address`/`port`/`security`/`tlsSettings`/`realitySettings`/
+`sockopt`/`finalmask` stay named rejections: the native facade receives a single
+`Connector`, and a second destination/TLS/socket/mask needs transport plumbing.
+
+### 3. finalmask `header-custom`
+
+Parser and role-aware adapters for Go's direction-typed mask:
+`clients`/`servers`/`errors` sequences with `delay`, `rand`, `randRange`,
+`capture`, `type` (`array`/`str`/`hex`/`base64`), `reuse`, `transform`
+(`op`/`args`) and `packet`, Go's validation texts and ordering, plus a parity fix
+in the shared byte-slice parser (a bare string `packet` is base64, as Go's
+`json.Unmarshal` into `[]byte` decodes it). Role-less entry points fail closed
+naming the role-aware one, and the TCP chain refuses a `header-custom` combined
+with other masks (Go would route its header through them).
+
+The loaders now **accept** the mask, and the four install points pass the
+direction: `transport.rs` accept → `wrap_tcp_server`, dial → `wrap_tcp_client`,
+`native_udp.rs` → `wrap_client`, `ss2022_udp_runtime.rs` → `new_server`. Wire
+proof: a loopback tap shows `X-HELLO:` + reused `X-HELLO:` + payload and
+`ACK:` + the captured value + payload (so capture/reuse really travelled), and
+the UDP datagram really starts with the 4-byte client header. UDP `standalone`
+mode and `delay` on a UDP item remain named rejections.
+
+### 4. `xray convert pb` defaults and shapes
+
+The FakeDNS default-pool materialisation from the previous increment now has its
+unit matrix (default, `UseIPv4`/`UseIPv6`/aliases, advanced form, explicit root
+wins, no server), a wire-origin round-trip proof (no invented pool), and a
+paired `protobuf_interop` case that loads in both engines. The `xmux` /
+`downloadSettings` encoder hunks landed in the same commit, so the decoder and
+encoder accept the same shapes; only the nested-connector limitations are named
+on both sides.
+
+### Gates
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` clean.
+- `cargo test --workspace --locked` **47 target summaries, 1628 passed, 0 failed,
+  44 ignored** (+41 tests this increment).
+- `python -B rust/interop/run.py` **exit 0**: `interop` 92, `transport_interop` 6,
+  `xhttp_modes` 14, `protobuf_interop` 35, HandlerService 3, RoutingService 1,
+  pinned fixtures 5, plus the DNS and UDP parity records.
+
+**Not claimed:** platform/release evidence; the named rejections listed above;
+the DoQ Go-client leg from the previous increment; every inventory row outside
+these matrices remains as previously recorded.
