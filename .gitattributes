@@ -1,0 +1,19 @@
+# This file itself is line-oriented git configuration; keep it LF everywhere.
+/.gitattributes text eol=lf
+
+# Byte-exact test fixtures must never be line-ending converted.
+#
+# Several tests in this repository compare generated output byte-for-byte
+# against fixtures that were captured from the Go reference implementation
+# (ML-KEM/ML-DSA seeds, ECH configs, PEM certificates, geodata hex dumps).
+# Those fixtures are read with include_str!/include_bytes!, so whatever bytes
+# sit in the working tree become the expected value at compile time. Git's
+# autocrlf conversion rewrites them to CRLF on a Windows checkout and every
+# byte-for-byte assertion then fails even though the Rust output is correct.
+#
+# Fixtures are therefore stored and checked out verbatim on every platform.
+**/fixtures/** -text
+
+# PEM material is line-oriented protocol data; a converted copy is not the
+# same certificate bytes.
+*.pem -text
