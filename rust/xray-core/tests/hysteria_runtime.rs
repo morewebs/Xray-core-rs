@@ -576,7 +576,7 @@ async fn config_congestion_contract_matches_source() {
         let mut masks = with_quic(json!({"congestion": "reno"}));
         masks["inbounds"][0]["streamSettings"]["finalmask"]["tcp"] = json!([{"type": "noise"}]);
         assert!(
-            error(&masks).is_some_and(|message| message.contains("finalmask mask chains")),
+            error(&masks).is_some_and(|message| message.contains("finalmask tcp mask type")),
             "an unwired mask chain must fail by name"
         );
         // A non-hysteria network or missing hysteriaSettings fails like Go's

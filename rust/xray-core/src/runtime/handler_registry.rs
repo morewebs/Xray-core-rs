@@ -625,9 +625,15 @@ impl HandlerStore for StoreHandle {
             | crate::config::Inbound::Shadowsocks2022Relay { udp: true, .. } => {
                 // Relay receives the same socket-owned forwarding lifecycle.
                 for port in raw.port.ports() {
+                    let udp_masks = transport
+                        .finalmask
+                        .as_deref()
+                        .filter(|chain| chain.has_udp())
+                        .map_or(&[][..], |chain| chain.udp_masks());
                     let bound = super::ss2022_udp_runtime::Ss2022UdpListener::bind_inbound(
                         std::net::SocketAddr::new(raw.listen.ip().map_err(error)?, *port),
                         &inbound,
+                        udp_masks,
                     )
                     .map_err(error)?;
                     let dispatcher = self.dispatcher.clone();

@@ -440,7 +440,12 @@ impl Server {
         // UDP listener specs: bound sockets whose serve loops spawn in the
         // root task where the dispatcher and stopping token exist.
         let mut udp_listeners = Vec::new();
-        for (raw, inbound, _) in &seeds {
+        for (raw, inbound, transport) in &seeds {
+            let udp_masks = transport
+                .finalmask
+                .as_deref()
+                .filter(|chain| chain.has_udp())
+                .map_or(&[][..], |chain| chain.udp_masks());
             if let Inbound::Shadowsocks {
                 validator,
                 udp: true,
@@ -500,6 +505,7 @@ impl Server {
                     let bound = ss2022_udp_runtime::Ss2022UdpListener::bind_inbound(
                         SocketAddr::new(raw.listen.ip()?, *port),
                         inbound,
+                        udp_masks,
                     );
                     let bound = match bound {
                         Ok(bound) => bound,

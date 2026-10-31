@@ -22,7 +22,7 @@ pub const GECKO_REASSEMBLY_TTL: Duration = Duration::from_secs(8);
 pub const GECKO_MAX_REASSEMBLY: usize = 4096;
 pub const GECKO_MAX_PER_SOURCE: usize = 8;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Salamander {
     psk: Vec<u8>,
 }

@@ -523,10 +523,38 @@ impl StreamSettings {
             "the hysteria transport requires \"security\": \"tls\""
         );
         if let Some(finalmask) = &self.finalmask {
-            crate::transport::finalmask::FinalMaskSettings::from_value(finalmask)
-                .context("finalmask")?
-                .validate()
+            let settings = crate::transport::finalmask::FinalMaskSettings::from_value(finalmask)
                 .context("finalmask")?;
+            settings.validate().context("finalmask")?;
+            // A configured chain that this transport cannot install must fail
+            // by name rather than silently running unmasked.
+            if let Some(chain) = settings.compile_chain().context("finalmask")? {
+                ensure!(
+                    !chain.has_tcp()
+                        || matches!(
+                            self.network.as_str(),
+                            "" | "tcp"
+                                | "raw"
+                                | "ws"
+                                | "websocket"
+                                | "httpupgrade"
+                                | "grpc"
+                                | "xhttp"
+                                | "splithttp"
+                        ),
+                    "finalmask tcp masks are not installed for the {} transport",
+                    self.network
+                );
+                ensure!(
+                    !chain.has_udp()
+                        || !matches!(
+                            self.network.as_str(),
+                            "kcp" | "mkcp" | "masque" | "hysteria" | "xdrive"
+                        ),
+                    "finalmask udp masks are not installed for the {} transport",
+                    self.network
+                );
+            }
         }
         ensure!(
             !matches!(self.network.as_str(), "kcp" | "mkcp") || self.security != "reality",
@@ -678,6 +706,7 @@ impl StreamSettings {
             httpupgrade: self.httpupgrade()?,
             grpc: self.grpc()?,
             kcp: self.kcp()?,
+            finalmask: self.finalmask_chain()?,
         })
     }
 
@@ -734,7 +763,23 @@ impl StreamSettings {
             httpupgrade: self.httpupgrade()?,
             grpc: self.grpc()?,
             kcp: self.kcp()?,
+            finalmask: self.finalmask_chain()?,
         })
+    }
+
+    /// The compiled streamSettings `finalmask` wire chain (None when absent or
+    /// empty, matching Go's nil-FinalMask fast path).
+    pub(crate) fn finalmask_chain(
+        &self,
+    ) -> Result<Option<std::sync::Arc<crate::transport::finalmask::chain::FinalMaskChain>>> {
+        let Some(value) = &self.finalmask else {
+            return Ok(None);
+        };
+        let chain = crate::transport::finalmask::FinalMaskSettings::from_value(value)
+            .context("finalmask")?
+            .compile_chain()
+            .context("finalmask")?;
+        Ok(chain.map(std::sync::Arc::new))
     }
 
     fn kcp(&self) -> Result<Option<crate::transport::kcp::Config>> {
@@ -1305,6 +1350,22 @@ impl Config {
             );
             let (inbound, transport) =
                 compile_inbound(raw).with_context(|| format!("inbound {:?}", raw.tag))?;
+            // UDP masks are installed on the native Shadowsocks-2022 UDP
+            // listener (Go's inbound-worker FinalMask.ListenPacket). Any other
+            // inbound UDP path is not wired yet, so the config fails by name.
+            if let Some(chain) = transport.finalmask.as_deref() {
+                ensure!(
+                    !chain.has_udp()
+                        || matches!(
+                            inbound,
+                            Inbound::Shadowsocks2022 { .. }
+                                | Inbound::Shadowsocks2022Multi { .. }
+                                | Inbound::Shadowsocks2022Relay { .. }
+                        ),
+                    "finalmask udp masks are not installed for the {:?} inbound",
+                    raw.protocol
+                );
+            }
             // Port 0 binds an ephemeral port (the OS assigns one), matching
             // the runtime tests' convention; explicit ranges validate in the
             // PortSpec parser.
@@ -1328,6 +1389,16 @@ impl Config {
                 .stream_settings
                 .outbound_transport()
                 .with_context(|| format!("outbound {:?}", raw.tag))?;
+            // UDP masks are installed on the native proxy UDP dials
+            // (shadowsocks/shadowsocks-2022/socks). Every other outbound's UDP
+            // socket path is not wired yet, so the config fails by name.
+            if let Some(chain) = transport.finalmask.as_deref() {
+                ensure!(
+                    !chain.has_udp() || matches!(raw.protocol.as_str(), "shadowsocks" | "socks"),
+                    "finalmask udp masks are not installed for the {:?} outbound",
+                    raw.protocol
+                );
+            }
             outbound_transports.push(transport);
             let plan = match &raw.mux {
                 Some(settings) => settings.compile(&raw.protocol)?,
@@ -2068,6 +2139,21 @@ mod wire_origin_fake_dns_tests {
         super::protobuf_encode::to_core_config(&config).unwrap()
     }
 
+    /// Encode a JSON config the way `xray convert pb` does, then drop the
+    /// FakeDNS pool app.
+    ///
+    /// `convert pb` now writes Go's post-processed defaults, so a `fakedns`
+    /// nameserver makes the JSON stage synthesise the pool and the encoded
+    /// config carries the app. A wire config that *lacks* it therefore has to be
+    /// built explicitly: that is the shape a foreign producer (or a Go build
+    /// that did not run `conf.Config.Build`) can emit, and the decoder has to
+    /// fail closed on it rather than invent the dependency.
+    fn wire_encoding_without_pool(text: &str) -> crate::proto::xray::core::Config {
+        let mut core = wire_encoding(text);
+        core.app.retain(|app| !app.r#type.contains("FakeDnsPool"));
+        core
+    }
+
     /// (a) JSON input keeps today's behaviour: the post-processing stage
     /// injects the default pool even though the JSON names no `fakeDns`.
     #[test]
@@ -2089,7 +2175,7 @@ mod wire_origin_fake_dns_tests {
     /// `core.New` fails with "not all dependencies are resolved."
     #[test]
     fn wire_fakedns_nameserver_without_a_pool_app_fails_closed() {
-        let core = wire_encoding(NO_POOL);
+        let core = wire_encoding_without_pool(NO_POOL);
         assert!(
             !core
                 .app

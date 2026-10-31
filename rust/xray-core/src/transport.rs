@@ -47,6 +47,7 @@ pub(crate) enum InboundListener {
     Tcp(
         tokio::net::TcpListener,
         Option<std::sync::Arc<sockopt::CompiledSockopt>>,
+        Option<std::sync::Arc<finalmask::chain::FinalMaskChain>>,
     ),
     Kcp(kcp::KcpListener),
     Unix(unix_listener::UnixListener),
@@ -56,7 +57,7 @@ pub(crate) enum InboundListener {
 impl InboundListener {
     pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         match self {
-            Self::Tcp(listener, _) => listener.local_addr(),
+            Self::Tcp(listener, _, _) => listener.local_addr(),
             Self::Kcp(listener) => Ok(listener.local_addr()),
             // Go's UnixConnWrapper masks both peers as 0.0.0.0 addresses;
             // the socket path itself is not a SocketAddr.
@@ -72,14 +73,21 @@ impl InboundListener {
         &mut self,
     ) -> io::Result<(BoxStream, std::net::SocketAddr, std::net::SocketAddr)> {
         match self {
-            Self::Tcp(listener, options) => {
+            Self::Tcp(listener, options, masks) => {
                 let (stream, source) = listener.accept().await?;
                 stream.set_nodelay(true)?;
                 if let Some(options) = options {
                     options.apply_keepalive(&socket2::SockRef::from(&stream))?;
                 }
                 let bound = stream.local_addr()?;
-                Ok((Box::new(stream), source, bound))
+                // Go's tcp hub wraps each accepted connection with the
+                // streamSettings FinalMask before TLS/REALITY see it
+                // (transport/internet/tcp/hub.go + TCPListener.Accept).
+                let mut stream: BoxStream = Box::new(stream);
+                if let Some(chain) = masks.as_deref().filter(|chain| chain.has_tcp()) {
+                    stream = chain.wrap_tcp(stream);
+                }
+                Ok((stream, source, bound))
             }
             Self::Kcp(listener) => {
                 let (stream, source) = listener.accept().await?;
@@ -133,6 +141,10 @@ pub(crate) struct InboundTransport {
     pub httpupgrade: Option<httpupgrade::HttpUpgradeConfig>,
     pub grpc: Option<grpc::Config>,
     pub kcp: Option<kcp::Config>,
+    /// The compiled streamSettings `finalmask` chain: TCP masks wrap every raw
+    /// accepted transport stream before TLS/REALITY, and UDP masks wrap the
+    /// inbound packet listeners (Go's FinalMask.Listen/ListenPacket).
+    pub finalmask: Option<std::sync::Arc<finalmask::chain::FinalMaskChain>>,
 }
 
 impl InboundTransport {
@@ -175,7 +187,11 @@ impl InboundTransport {
                 socket.bind(&address.into())?;
                 socket.listen(1024)?;
                 let listener = tokio::net::TcpListener::from_std(socket.into())?;
-                Ok(InboundListener::Tcp(listener, self.sockopt.clone()))
+                Ok(InboundListener::Tcp(
+                    listener,
+                    self.sockopt.clone(),
+                    self.finalmask.clone(),
+                ))
             }
         }
     }
@@ -288,6 +304,9 @@ pub struct OutboundTransport {
     pub httpupgrade: Option<httpupgrade::HttpUpgradeConfig>,
     pub grpc: Option<grpc::Config>,
     pub kcp: Option<kcp::Config>,
+    /// The compiled streamSettings `finalmask` chain (see
+    /// [InboundTransport::finalmask]).
+    pub finalmask: Option<std::sync::Arc<finalmask::chain::FinalMaskChain>>,
 }
 
 impl OutboundTransport {
@@ -352,6 +371,7 @@ impl OutboundTransport {
             let tls = self.tls.clone();
             let reality = self.reality.clone();
             let sockopt = self.sockopt.clone();
+            let finalmask = self.finalmask.clone();
             let resolved = resolved.map(|addresses| {
                 std::sync::Arc::<[std::net::SocketAddr]>::from(addresses.to_vec())
             });
@@ -360,6 +380,7 @@ impl OutboundTransport {
                 let tls = tls.clone();
                 let reality = reality.clone();
                 let sockopt = sockopt.clone();
+                let finalmask = finalmask.clone();
                 let resolved = resolved.clone();
                 Box::pin(async move {
                     let operation = async {
@@ -370,6 +391,7 @@ impl OutboundTransport {
                             resolved.as_deref(),
                             require_h2,
                             sockopt.as_deref(),
+                            finalmask.as_deref(),
                         )
                         .await
                         .map(|(stream, _)| stream)
@@ -398,6 +420,7 @@ impl OutboundTransport {
             resolved,
             self.grpc.is_some(),
             self.sockopt.as_deref(),
+            self.finalmask.as_deref(),
         )
         .await?;
         if let Some(config) = &self.grpc {
@@ -527,6 +550,7 @@ async fn open_tcp_tls(
     resolved: Option<&[std::net::SocketAddr]>,
     require_h2: bool,
     options: Option<&sockopt::CompiledSockopt>,
+    finalmask: Option<&finalmask::chain::FinalMaskChain>,
 ) -> anyhow::Result<(BoxStream, std::net::SocketAddr)> {
     use crate::address::Address;
     let stream = if let Some(addresses) = resolved {
@@ -553,7 +577,13 @@ async fn open_tcp_tls(
             .apply_outbound(network, &socket2::SockRef::from(&stream))?;
     }
     let bound = stream.local_addr()?;
-    let mut stream: BoxStream = Box::new(stream);
+    // Go's tcp dialer wraps the raw socket with streamSettings FinalMask before
+    // TLS/REALITY (transport/internet/tcp/dialer.go: FinalMask.DialTCP first).
+    let mut stream: BoxStream = if let Some(chain) = finalmask.filter(|chain| chain.has_tcp()) {
+        chain.wrap_tcp(Box::new(stream))
+    } else {
+        Box::new(stream)
+    };
     if let Some(tls) = tls {
         stream = if require_h2 {
             tls.connect_with_alpn(stream, &destination.address.to_string(), b"h2")
@@ -727,12 +757,12 @@ mod socket_runtime_tests {
             };
             let mut listener = transport.bind(([127, 0, 0, 1], 0).into()).await.unwrap();
             let address = listener.local_addr().unwrap();
-            let InboundListener::Tcp(raw, _) = &listener else {
+            let InboundListener::Tcp(raw, _, _) = &listener else {
                 unreachable!()
             };
             assert_eq!(socket2::SockRef::from(raw).keepalive().unwrap(), enabled);
             let client = tokio::net::TcpStream::connect(address).await.unwrap();
-            let InboundListener::Tcp(raw, options) = &mut listener else {
+            let InboundListener::Tcp(raw, options, _) = &mut listener else {
                 unreachable!()
             };
             let (accepted, _) = raw.accept().await.unwrap();
@@ -764,7 +794,7 @@ mod socket_runtime_tests {
             .bind(([0, 0, 0, 0, 0, 0, 0, 0], 0).into())
             .await
             .unwrap();
-        let InboundListener::Tcp(raw, _) = &listener else {
+        let InboundListener::Tcp(raw, _, _) = &listener else {
             unreachable!()
         };
         assert!(socket2::SockRef::from(raw).only_v6().unwrap());

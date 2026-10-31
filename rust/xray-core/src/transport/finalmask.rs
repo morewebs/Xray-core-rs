@@ -313,10 +313,10 @@ impl Default for QuicParams {
     }
 }
 
-/// Go's `FinalMask` (the streamSettings `finalmask` object). The mask codecs
-/// exist (finalmask::{custom,fragment,noise,salamander}) but the chain install
-/// on a socket is not wired into the transports yet, so a non-empty chain
-/// fails with a named error instead of silently running unmasked.
+/// Go's `FinalMask` (the streamSettings `finalmask` object): the `quicParams`
+/// surface plus the TCP/UDP wire-mask chains. The chains compile into the
+/// installed forms defined in [`chain`]; unsupported Go mask types or knobs
+/// fail by name instead of running the transport unmasked.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct FinalMaskSettings {
@@ -325,29 +325,366 @@ pub struct FinalMaskSettings {
     pub quic_params: Option<QuicParamsSettings>,
 }
 
+/// Go's `Int32Range` (`infra/conf/common.go`): an integer or a `from-to`
+/// string, normalized so `from <= to`. Zero value is `0-0`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Int32Range {
+    pub from: i64,
+    pub to: i64,
+}
+
+impl Int32Range {
+    pub fn fixed(value: i64) -> Self {
+        Self {
+            from: value,
+            to: value,
+        }
+    }
+
+    /// `1`, `"1-2"`, `"-114-514"` and `"5-1"` all parse like Go's
+    /// `Int32Range.UnmarshalJSON` (`ParseRangeString` + `ensureOrder`).
+    pub fn parse(value: &Value) -> Result<Self> {
+        let (from, to) = match value {
+            Value::Null => (0, 0),
+            Value::Number(number) => {
+                let number = number
+                    .as_i64()
+                    .context("range value is not a 32-bit integer")?;
+                (number, number)
+            }
+            Value::String(text) => parse_range_string(text)?,
+            other => bail!("invalid range value: {other}"),
+        };
+        Ok(Self {
+            from: from.min(to),
+            to: from.max(to),
+        })
+    }
+
+    pub fn parse_optional(value: &Option<Value>, default: Self) -> Result<Self> {
+        match value {
+            Some(value) => Self::parse(value),
+            None => Ok(default),
+        }
+    }
+
+    pub(crate) fn sample(self) -> SampleRange {
+        SampleRange {
+            min: u64::try_from(self.from).unwrap_or(0),
+            max: u64::try_from(self.to).unwrap_or(0),
+        }
+    }
+}
+
+/// Go's `ParseRangeString`: `"1-2"`, negative endpoints (`"-114-514"`,
+/// `"-1919--810"`) and a bare integer.
+fn parse_range_string(text: &str) -> Result<(i64, i64)> {
+    if let Ok(value) = text.trim().parse::<i64>() {
+        return Ok((value, value));
+    }
+    let text = text.trim();
+    let start = usize::from(text.starts_with('-'));
+    let Some(split) = text[start..].find('-').map(|index| index + start) else {
+        bail!("invalid range {text:?}");
+    };
+    let (left, right) = (&text[..split], &text[split + 1..]);
+    let from: i64 = left
+        .parse()
+        .with_context(|| format!("invalid range {text:?}"))?;
+    let to: i64 = right
+        .parse()
+        .with_context(|| format!("invalid range {text:?}"))?;
+    Ok((from, to))
+}
+
+/// One `finalmask.tcp`/`finalmask.udp` entry: Go's JSON mask loader reads
+/// `{"type": ..., "settings": ...}` (`NewJSONConfigLoader`).
+struct MaskEntry {
+    kind: String,
+    settings: Value,
+}
+
+impl MaskEntry {
+    fn parse(value: &Value) -> Result<Self> {
+        let object = value.as_object().context("mask entry is not an object")?;
+        let kind = object
+            .get("type")
+            .and_then(Value::as_str)
+            .context("mask entry has no \"type\"")?;
+        let settings = object
+            .get("settings")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        Ok(Self {
+            kind: kind.to_ascii_lowercase(),
+            settings,
+        })
+    }
+}
+
+/// Go's `PraseByteSlice` (`infra/conf/transport_finalmask.go`): the `packet`
+/// field decodes by its companion `type` spelling.
+fn parse_byte_slice(data: &Value, kind: &str) -> Result<Vec<u8>> {
+    match kind.to_ascii_lowercase().as_str() {
+        "" | "array" => match data {
+            Value::Null => Ok(Vec::new()),
+            Value::Array(values) => values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|byte| u8::try_from(byte).ok())
+                        .context("packet is not a byte array")
+                })
+                .collect(),
+            other => bail!("invalid packet array: {other}"),
+        },
+        "str" => Ok(data
+            .as_str()
+            .context("packet is not a string")?
+            .as_bytes()
+            .to_vec()),
+        "hex" => {
+            let text = data.as_str().context("packet is not a hex string")?;
+            let mut out = Vec::with_capacity(text.len() / 2);
+            let mut chars = text.chars();
+            while let Some(high) = chars.next() {
+                let low = chars.next().context("odd-length hex packet")?;
+                let high = high.to_digit(16).context("invalid hex packet")?;
+                let low = low.to_digit(16).context("invalid hex packet")?;
+                out.push((high << 4 | low) as u8);
+            }
+            Ok(out)
+        }
+        "base64" => {
+            let text = data.as_str().context("packet is not a base64 string")?;
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .context("invalid base64 packet")
+        }
+        _ => bail!("unknown packet type"),
+    }
+}
+
+/// Go's `FragmentMask` (`infra/conf/transport_finalmask.go`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct FragmentMask {
+    packets: String,
+    length: Option<Value>,
+    delay: Option<Value>,
+    lengths: Vec<Value>,
+    delays: Vec<Value>,
+    max_split: Option<Value>,
+}
+
+impl FragmentMask {
+    /// `FragmentMask.Build`: `packets` selection, length/delay lists and the
+    /// last-entry minimum check, verbatim.
+    fn compile(&self) -> Result<fragment::Config> {
+        let (packets_from, packets_to) = match self.packets.to_ascii_lowercase().as_str() {
+            "tlshello" => (0, 1),
+            "" => (0, 0),
+            other => {
+                let (from, to) = parse_range_string(other).context("Invalid PacketsFrom")?;
+                if from == 0 {
+                    bail!("PacketsFrom can't be 0");
+                }
+                (
+                    u64::try_from(from).context("Invalid PacketsFrom")?,
+                    u64::try_from(to).context("Invalid PacketsFrom")?,
+                )
+            }
+        };
+        let lengths = if self.lengths.is_empty() {
+            vec![Int32Range::parse_optional(&self.length, Int32Range::default())?.sample()]
+        } else {
+            self.lengths
+                .iter()
+                .map(Int32Range::parse)
+                .map(|range| range.map(Int32Range::sample))
+                .collect::<Result<Vec<_>>>()?
+        };
+        if lengths.last().is_none_or(|range| range.lower() == 0) {
+            bail!("last lengths entry min can't be 0");
+        }
+        let delays_ms = if self.delays.is_empty() {
+            vec![Int32Range::parse_optional(&self.delay, Int32Range::default())?.sample()]
+        } else {
+            self.delays
+                .iter()
+                .map(Int32Range::parse)
+                .map(|range| range.map(Int32Range::sample))
+                .collect::<Result<Vec<_>>>()?
+        };
+        let max_split =
+            Int32Range::parse_optional(&self.max_split, Int32Range::default())?.sample();
+        Ok(fragment::Config {
+            packets_from,
+            packets_to,
+            lengths,
+            delays_ms,
+            max_split,
+        })
+    }
+}
+
+/// Go's `NoiseItem`/`NoiseMask` (`infra/conf/transport_finalmask.go`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct NoiseItemMask {
+    rand: Option<Value>,
+    rand_range: Option<Value>,
+    #[serde(rename = "type")]
+    kind: String,
+    packet: Option<Value>,
+    delay: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct NoiseMask {
+    reset: Option<Value>,
+    noise: Vec<NoiseItemMask>,
+}
+
+impl NoiseMask {
+    fn compile(&self) -> Result<(Vec<noise::Item>, SampleRange)> {
+        let mut items = Vec::with_capacity(self.noise.len());
+        for item in &self.noise {
+            let rand = Int32Range::parse_optional(&item.rand, Int32Range::default())?;
+            let packet =
+                parse_byte_slice(item.packet.as_ref().unwrap_or(&Value::Null), &item.kind)?;
+            // Go: `len(item.Packet) > 0 && item.Rand.To > 0`.
+            if !packet.is_empty() && rand.to > 0 {
+                bail!("len(item.Packet) > 0 && item.Rand.To > 0");
+            }
+            let rand_range = Int32Range::parse_optional(&item.rand_range, Int32Range::fixed(255))?;
+            if rand_range.from < 0 || rand_range.to > 255 {
+                bail!("invalid randRange");
+            }
+            let delay = Int32Range::parse_optional(&item.delay, Int32Range::default())?;
+            let payload = if rand.to > 0 {
+                noise::Payload::Random {
+                    length: rand.sample(),
+                    byte_min: rand_range.from as u8,
+                    byte_max: rand_range.to as u8,
+                }
+            } else {
+                noise::Payload::Packet(packet)
+            };
+            items.push(noise::Item {
+                payload,
+                delay_ms: delay.sample(),
+            });
+        }
+        let reset = Int32Range::parse_optional(&self.reset, Int32Range::default())?;
+        Ok((items, reset.sample()))
+    }
+}
+
+/// Go's `Salamander` mask config (`infra/conf/transport_finalmask.go`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SalamanderMask {
+    password: String,
+    packet_size: Option<Value>,
+}
+
+impl SalamanderMask {
+    fn compile(&self) -> Result<salamander::Salamander> {
+        let packet_size = Int32Range::parse_optional(&self.packet_size, Int32Range::default())?;
+        if packet_size.to > 0 {
+            bail!(
+                "gecko packetSize framing is not installed natively; remove packetSize to use the plain Salamander mask"
+            );
+        }
+        salamander::Salamander::new(self.password.as_bytes()).context("salamander password")
+    }
+}
+
 impl FinalMaskSettings {
     pub fn from_value(value: &Value) -> Result<Self> {
         serde_json::from_value(value.clone()).context("invalid finalmask")
     }
 
+    /// Compile the TCP mask chain (declaration order: the first mask is the
+    /// outermost transform, matching Go's `NewFinalMask` reversal + wrap).
+    fn compile_tcp(&self) -> Result<Vec<chain::TcpMask>> {
+        let mut masks = Vec::with_capacity(self.tcp.len());
+        for entry in &self.tcp {
+            let entry = MaskEntry::parse(entry)?;
+            match entry.kind.as_str() {
+                "fragment" => {
+                    let raw: FragmentMask = serde_json::from_value(entry.settings.clone())
+                        .context("fragment mask settings")?;
+                    masks.push(chain::TcpMask::Fragment(raw.compile()?));
+                }
+                "header-custom" => bail!(
+                    "finalmask tcp mask \"header-custom\" is not installed natively yet; the custom-header codec exists but its transport adapter is not wired"
+                ),
+                other => bail!("finalmask tcp mask type {other:?} is not implemented natively"),
+            }
+        }
+        Ok(masks)
+    }
+
+    /// Compile the UDP mask chain in declaration order.
+    fn compile_udp(&self) -> Result<Vec<chain::UdpMask>> {
+        let mut masks = Vec::with_capacity(self.udp.len());
+        for entry in &self.udp {
+            let entry = MaskEntry::parse(entry)?;
+            match entry.kind.as_str() {
+                "salamander" => {
+                    let raw: SalamanderMask = serde_json::from_value(entry.settings.clone())
+                        .context("salamander mask settings")?;
+                    masks.push(chain::UdpMask::Salamander(raw.compile()?));
+                }
+                "noise" => {
+                    let raw: NoiseMask = serde_json::from_value(entry.settings.clone())
+                        .context("noise mask settings")?;
+                    let (items, reset) = raw.compile()?;
+                    masks.push(chain::UdpMask::Noise { items, reset });
+                }
+                "header-custom" => bail!(
+                    "finalmask udp mask \"header-custom\" is not installed natively yet; the custom-header codec exists but its transport adapter is not wired"
+                ),
+                other => bail!("finalmask udp mask type {other:?} is not implemented natively"),
+            }
+        }
+        Ok(masks)
+    }
+
     pub fn validate(&self) -> Result<&Self> {
-        ensure!(
-            self.tcp.is_empty() && self.udp.is_empty(),
-            "finalmask mask chains are not wired into the transports yet; remove them to run the unmasked transport"
-        );
+        self.compile_masks()?;
         if let Some(quic) = &self.quic_params {
             quic.validate().context("finalmask quicParams")?;
         }
         Ok(self)
     }
 
+    fn compile_masks(&self) -> Result<chain::FinalMaskChain> {
+        let tcp = self.compile_tcp()?;
+        let udp = self.compile_udp()?;
+        Ok(chain::FinalMaskChain { tcp, udp })
+    }
+
     /// The compiled quicParams, or Go's nil-quicParams defaults.
     pub fn compile(&self) -> Result<QuicParams> {
-        self.validate()?;
+        self.compile_masks()?;
         match &self.quic_params {
             Some(quic) => quic.compile(),
             None => Ok(QuicParams::default()),
         }
+    }
+
+    /// The compiled wire-mask chain; `None` when both lists are empty (Go's
+    /// nil `FinalMask` fast paths stay unmasked).
+    pub fn compile_chain(&self) -> Result<Option<chain::FinalMaskChain>> {
+        self.validate()?;
+        let chain = self.compile_masks()?;
+        Ok((!chain.is_empty()).then_some(chain))
     }
 }
 
@@ -482,15 +819,86 @@ mod tests {
     }
 
     #[test]
-    fn finalmask_rejects_mask_chains_and_honors_quic_params() {
-        let masks = FinalMaskSettings::from_value(&serde_json::json!({"tcp": [{"type": "noise"}]}))
-            .unwrap();
-        assert!(masks.validate().is_err());
+    fn finalmask_compiles_go_mask_chains_and_rejects_unknown_types() {
+        // A realistic pair: TLS-hello fragmentation on TCP, salamander + noise
+        // on UDP, with Go's range spellings.
+        let settings = FinalMaskSettings::from_value(&serde_json::json!({
+            "tcp": [{"type": "fragment", "settings": {
+                "packets": "tlshello", "length": "2-3", "delay": "1-2", "maxSplit": 8
+            }}],
+            "udp": [
+                {"type": "salamander", "settings": {"password": "password"}},
+                {"type": "noise", "settings": {
+                    "reset": "5-10",
+                    "noise": [{"rand": "1-4", "randRange": "42-42", "delay": 1}]
+                }}
+            ],
+            "quicParams": {"congestion": "reno"}
+        }))
+        .unwrap();
+        let compiled = settings.compile_chain().unwrap().unwrap();
+        assert!(compiled.has_tcp());
+        assert!(compiled.has_udp());
+        assert_eq!(settings.compile().unwrap().congestion, "reno");
+        // Empty lists keep Go's nil-FinalMask unmasked fast path.
+        let empty = FinalMaskSettings::from_value(&serde_json::json!({
+            "tcp": [], "udp": []
+        }))
+        .unwrap();
+        assert!(empty.compile_chain().unwrap().is_none());
+
+        // Go's failure texts and the named rejections for unwired types.
+        for bad in [
+            serde_json::json!({"tcp": [{"type": "sudoku", "settings": {}}]}),
+            serde_json::json!({"udp": [{"type": "xdns", "settings": {}}]}),
+            serde_json::json!({"tcp": [{"type": "fragment", "settings": {"packets": "0-3"}}]}),
+            serde_json::json!({"tcp": [{"type": "fragment", "settings": {"length": 0}}]}),
+            serde_json::json!({"tcp": [{"type": "fragment", "settings": {"lengths": [2, 0]}}]}),
+            serde_json::json!({"udp": [{"type": "noise", "settings": {"noise": [{"packet": [1], "rand": 2}]}}]}),
+            serde_json::json!({"udp": [{"type": "noise", "settings": {"noise": [{"randRange": "256-300"}]}}]}),
+            serde_json::json!({"udp": [{"type": "salamander", "settings": {"password": "abc"}}]}),
+            serde_json::json!({"udp": [{"type": "salamander", "settings": {"password": "password", "packetSize": "512-1200"}}]}),
+            serde_json::json!({"tcp": [{"type": "header-custom", "settings": {}}]}),
+            serde_json::json!({"udp": [{"type": "header-custom", "settings": {}}]}),
+        ] {
+            assert!(
+                FinalMaskSettings::from_value(&bad)
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "{bad} must fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn finalmask_range_spellings_match_go() {
+        for (text, from, to) in [
+            ("12", 12, 12),
+            ("1-2", 1, 2),
+            ("5-1", 1, 5),
+            ("-114-514", -114, 514),
+            ("-1919--810", -1919, -810),
+        ] {
+            let range = Int32Range::parse(&serde_json::json!(text)).unwrap();
+            assert_eq!((range.from, range.to), (from, to), "{text}");
+        }
+        assert_eq!(
+            Int32Range::parse(&serde_json::json!(7)).unwrap(),
+            Int32Range::fixed(7)
+        );
+        assert!(Int32Range::parse(&serde_json::json!("1-")).is_err());
+        assert!(Int32Range::parse(&serde_json::json!(true)).is_err());
+    }
+
+    #[test]
+    fn finalmask_quic_params_survive_alongside_chains() {
         let plain = FinalMaskSettings::from_value(&serde_json::json!({
-            "tcp": [], "udp": [], "quicParams": {"congestion": "reno"}
+            "quicParams": {"congestion": "reno"}
         }))
         .unwrap();
         assert_eq!(plain.compile().unwrap().congestion, "reno");
+        assert!(plain.compile_chain().unwrap().is_none());
         let empty = FinalMaskSettings::from_value(&serde_json::json!({})).unwrap();
         assert_eq!(
             empty.compile().unwrap().bbr_profile,

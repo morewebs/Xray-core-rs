@@ -271,7 +271,13 @@ async fn proxy_stream(
     Ok(CountedStream::wrap(stream, counters, false))
 }
 
-async fn connect_udp(server: &Destination, transport: &OutboundTransport) -> Result<UdpSocket> {
+/// Dial the proxy server's UDP endpoint with the outbound transport's
+/// `finalmask.udp` chain installed (Go's `internet.Dial` → udp dialer →
+/// `FinalMask.DialUDP`).
+async fn connect_udp(
+    server: &Destination,
+    transport: &OutboundTransport,
+) -> Result<crate::transport::finalmask::chain::MaskedUdpSocket> {
     let endpoint = match &server.address {
         Address::Ip(ip) => SocketAddr::new(*ip, server.port),
         Address::Domain(host) => tokio::net::lookup_host((host.as_str(), server.port))
@@ -292,7 +298,13 @@ async fn connect_udp(server: &Destination, transport: &OutboundTransport) -> Res
             &socket2::SockRef::from(&socket),
         )?;
     }
-    Ok(socket)
+    let masks = transport
+        .finalmask
+        .as_deref()
+        .filter(|chain| chain.has_udp())
+        .map_or(&[][..], |chain| chain.udp_masks());
+    crate::transport::finalmask::chain::MaskedUdpSocket::wrap(socket, masks, true)
+        .map_err(anyhow::Error::from)
 }
 
 enum PacketCodec {
@@ -340,7 +352,7 @@ enum DatagramSession {
     },
     Socket {
         codec: PacketCodec,
-        socket: UdpSocket,
+        socket: crate::transport::finalmask::chain::MaskedUdpSocket,
         control: Option<BoxStream>,
         counters: TrafficCounters,
     },
@@ -444,7 +456,7 @@ impl DatagramSession {
                 }
                 Self::Socket {
                     mut codec,
-                    socket,
+                    mut socket,
                     mut control,
                     counters,
                 } => {

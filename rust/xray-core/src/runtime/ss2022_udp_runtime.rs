@@ -45,6 +45,9 @@ use crate::{
 
 pub(super) struct Ss2022UdpListener {
     socket: Arc<UdpSocket>,
+    /// The inbound transport's `finalmask.udp` chain (Go wraps the inbound
+    /// worker's UDP hub with FinalMask.ListenPacket).
+    masks: crate::transport::finalmask::chain::SharedUdpMasks,
     server: Service,
     user: Arc<str>,
 }
@@ -98,25 +101,34 @@ impl Ss2022UdpListener {
     }
     /// Bind the UDP socket and build the single-user 2022 UDP service. Fails
     /// explicitly so a `tcp,udp` inbound never starts without its UDP half.
-    pub(super) fn bind(address: SocketAddr, account: &Account) -> Result<Self> {
+    pub(super) fn bind(
+        address: SocketAddr,
+        account: &Account,
+        masks: &[crate::transport::finalmask::chain::UdpMask],
+    ) -> Result<Self> {
         Self::bind_service(
             address,
             Service::Single(Box::new(shadowsocks2022::udp::Server::new(account)?)),
             Arc::from(account.email()),
+            masks,
         )
     }
     pub(super) fn bind_inbound(
         address: SocketAddr,
         inbound: &crate::config::Inbound,
+        masks: &[crate::transport::finalmask::chain::UdpMask],
     ) -> Result<Self> {
         match inbound {
-            crate::config::Inbound::Shadowsocks2022 { account, .. } => Self::bind(address, account),
+            crate::config::Inbound::Shadowsocks2022 { account, .. } => {
+                Self::bind(address, account, masks)
+            }
             crate::config::Inbound::Shadowsocks2022Multi { validator, .. } => Self::bind_service(
                 address,
                 Service::Multi(Box::new(shadowsocks2022::udp::MultiServer::new(
                     validator.clone(),
                 )?)),
                 Arc::from(""),
+                masks,
             ),
             crate::config::Inbound::Shadowsocks2022Relay { relay, .. } => Self::bind_service(
                 address,
@@ -124,11 +136,17 @@ impl Ss2022UdpListener {
                     relay.clone(),
                 ))),
                 Arc::from(""),
+                masks,
             ),
             _ => anyhow::bail!("invalid Shadowsocks2022 UDP inbound"),
         }
     }
-    fn bind_service(address: SocketAddr, server: Service, user: Arc<str>) -> Result<Self> {
+    fn bind_service(
+        address: SocketAddr,
+        server: Service,
+        user: Arc<str>,
+        masks: &[crate::transport::finalmask::chain::UdpMask],
+    ) -> Result<Self> {
         let socket = std::net::UdpSocket::bind(address)
             .with_context(|| format!("bind Shadowsocks 2022 UDP listener on {address}"))?;
         socket
@@ -136,6 +154,7 @@ impl Ss2022UdpListener {
             .context("set Shadowsocks 2022 UDP listener non-blocking")?;
         Ok(Self {
             socket: Arc::new(UdpSocket::from_std(socket)?),
+            masks: crate::transport::finalmask::chain::SharedUdpMasks::new(masks)?,
             server,
             user,
         })
@@ -149,6 +168,7 @@ impl Ss2022UdpListener {
     ) -> Result<()> {
         let Ss2022UdpListener {
             socket,
+            masks,
             mut server,
             user,
         } = self;
@@ -179,8 +199,14 @@ impl Ss2022UdpListener {
                 }
                 received = socket.recv_from(&mut packet) => {
                     let (size, source) = received.context("Shadowsocks 2022 UDP listener receive failed")?;
+                    // The inbound transport's FinalMask chain decodes first, as
+                    // Go's FinalMask.ListenPacket wrapper does.
+                    let Some(decoded) = masks.decode(&packet[..size], source) else {
+                        counters.rejected_packets += 1;
+                        continue;
+                    };
                     let unix = unix_now()?;
-                    let accepted = match server.accept_from(source, &packet[..size], unix, Instant::now(), &mut OsRng) {
+                    let accepted = match server.accept_from(source, &decoded, unix, Instant::now(), &mut OsRng) {
                         Ok(accepted) => accepted,
                         Err(error) => {
                             counters.rejected_packets += 1;
@@ -248,12 +274,15 @@ impl Ss2022UdpListener {
                     };
                     if sends.len() >= limits.max_pending { counters.capacity_drops += 1; continue; }
                     let socket = socket.clone();
+                    let masks = masks.clone();
                     let stop = stop.clone();
                     let duration = limits.operation_timeout;
                     sends.spawn(async move {
                         tokio::select! { biased;
                             _ = stop.cancelled() => Ok(SendReport::Cancelled),
-                            result = timeout(duration, socket.send_to(&reply.wire, reply.peer)) => {
+                            result = timeout(duration, crate::transport::finalmask::chain::send_masked(
+                                &socket, &masks, &reply.wire, reply.peer,
+                            )) => {
                                 let sent = result.map_err(|_| timed_out("Shadowsocks 2022 UDP reply send timed out"))??;
                                 if sent != reply.wire.len() { return Err(io::Error::new(io::ErrorKind::WriteZero, "partial Shadowsocks 2022 UDP reply")); }
                                 Ok(SendReport::Downlink(sent))
