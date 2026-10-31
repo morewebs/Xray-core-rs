@@ -97,6 +97,25 @@ fn parse_range_string(text: &str) -> io::Result<(i32, i32)> {
     }
 }
 
+/// Go `Int32Range` parser shared with the XHTTP session-ID length setting:
+/// plain integer, `"from-to"` (negatives allowed), empty string (0), bounds
+/// ordered. The caller applies Go's normalized-getter defaults.
+pub(crate) fn parse_int_range(value: Option<&Value>) -> io::Result<Option<(i32, i32)>> {
+    value
+        .filter(|value| !value.is_null())
+        .map(|value| IntRange::parse(value).map(|range| (range.from, range.to)))
+        .transpose()
+}
+
+/// Go `crypto.RandBetween` over an i32 range (half-open, collapses span 1).
+pub(crate) fn rand_between(from: i32, to: i32) -> i32 {
+    IntRange {
+        from: from.min(to),
+        to: from.max(to),
+    }
+    .rand()
+}
+
 /// Validated `xmux` settings. `None` is Go's nil `*RangeConfig`, which its
 /// normalized getters turn into 0..0; the JSON `Build` path materializes the
 /// documented defaults instead (see [`Config::from_json`]). The derived zero

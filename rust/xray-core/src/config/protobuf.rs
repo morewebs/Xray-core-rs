@@ -1277,7 +1277,21 @@ fn xhttp(mut value: p::transport::internet::splithttp::Config) -> Result<Value> 
             stream(value.download_settings.take())?,
         );
     }
-    supported_rest(value, "XHTTP custom session IDs")?;
+    if !value.session_id_table.is_empty() {
+        output.insert("sessionIDTable".into(), json!(value.session_id_table));
+        value.session_id_table = String::new();
+    }
+    if let Some(range) = value
+        .session_id_length
+        .take()
+        .filter(|range| range.from != 0 || range.to != 0)
+    {
+        output.insert(
+            "sessionIDLength".into(),
+            json!(format!("{}-{}", range.from, range.to)),
+        );
+    }
+    supported_rest(value, "XHTTP protobuf settings")?;
     Ok(output.into())
 }
 
@@ -2618,5 +2632,26 @@ mod tests {
             error.to_string().contains("address/port"),
             "the second-dialer limitation must be named: {error}"
         );
+    }
+
+    #[test]
+    fn xhttp_custom_session_id_settings_project_to_the_native_parser() {
+        use p::transport::internet::splithttp::{
+            Config as SplitHttpConfig, RangeConfig as SplitRange,
+        };
+        let value = xhttp(SplitHttpConfig {
+            session_id_table: "hex".into(),
+            session_id_length: Some(SplitRange { from: 8, to: 16 }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(value["sessionIDTable"], "hex");
+        assert_eq!(value["sessionIDLength"], "8-16");
+        crate::transport::xhttp::Config::from_json(&value).unwrap();
+
+        // Absent fields stay absent so the JSON defaults apply.
+        let value = xhttp(SplitHttpConfig::default()).unwrap();
+        assert!(value.get("sessionIDTable").is_none());
+        assert!(value.get("sessionIDLength").is_none());
     }
 }

@@ -234,6 +234,10 @@ pub struct Config {
     /// Go's `downloadSettings`: a nested full XHTTP stream configuration used
     /// for the server-to-client path only.
     download: Option<Box<Config>>,
+    /// Go's `sessionIDTable` after predefined-name resolution (empty: UUIDs).
+    session_table: String,
+    /// Go's `sessionIDLength` Int32Range, ordered; nil normalizes to 0..0.
+    session_length: Option<(i32, i32)>,
 }
 
 impl Config {
@@ -284,19 +288,9 @@ impl Config {
                 })
         };
         let mode = Mode::parse(&string("mode", "auto")?)?;
-        for key in ["sessionIDTable", "sessionIDLength"] {
-            if settings.get(key).is_some_and(|v| {
-                !v.is_null()
-                    && v != ""
-                    && v != &Value::Object(serde_json::Map::new())
-                    && v != &Value::from(0)
-            }) {
-                return Err(unsupported(format!(
-                    "native XHTTP {key} is not implemented"
-                )));
-            }
-        }
         let xmux = xmux::Config::from_json(settings.get("xmux"))?;
+        let session_length = xmux::parse_int_range(settings.get("sessionIDLength"))?;
+        let session_table = session_table(&string("sessionIDTable", "")?, session_length)?;
         let download = download_settings(settings.get("downloadSettings"))?;
         if download.is_some() && mode == Mode::StreamOne {
             return Err(invalid(
@@ -489,6 +483,8 @@ impl Config {
             stream_up_keepalive: stream_up_keepalive(settings.get("scStreamUpServerSecs"))?,
             xmux,
             download,
+            session_table,
+            session_length,
         };
         validate_header("Host", &config.host)?;
         for key in [
@@ -517,6 +513,24 @@ impl Config {
     /// The nested `downloadSettings` stream used for the downlink, if any.
     pub fn download(&self) -> Option<&Config> {
         self.download.as_deref()
+    }
+
+    /// Go `Config.GenerateSessionID`: a random identifier drawn from the
+    /// resolved `sessionIDTable` with a length from `sessionIDLength`, or a
+    /// UUID when those settings are absent/zero.
+    fn generate_session_id(&self) -> String {
+        let (from, to) = self.session_length.unwrap_or((0, 0));
+        let length = xmux::rand_between(from, to);
+        let table = self.session_table.as_bytes();
+        if !table.is_empty() && length > 0 {
+            let mut id = Vec::with_capacity(length as usize);
+            let mut rng = rand::thread_rng();
+            for _ in 0..length {
+                id.push(table[rng.gen_range(0..table.len())]);
+            }
+            return String::from_utf8(id).expect("validated session-ID tables are ASCII");
+        }
+        uuid::Uuid::new_v4().to_string()
     }
 
     /// Apply the destination/serverName fallback without replacing an explicit host.
@@ -914,6 +928,74 @@ fn stream_up_keepalive(value: Option<&Value>) -> io::Result<Option<SecondsRange>
 /// stream configuration used for the server-to-client path only.
 fn download_settings(value: Option<&Value>) -> io::Result<Option<Box<Config>>> {
     download::settings(value)
+}
+
+/// Go `splithttp.PredefinedTable`, verbatim.
+fn predefined_session_table(name: &str) -> Option<&'static str> {
+    match name {
+        "ALPHABET" => Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        "Alphabet" => Some("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"),
+        "BASE36" => Some("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        "Base62" => Some("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"),
+        "HEX" => Some("0123456789ABCDEF"),
+        "alphabet" => Some("abcdefghijklmnopqrstuvwxyz"),
+        "base36" => Some("0123456789abcdefghijklmnopqrstuvwxyz"),
+        "hex" => Some("0123456789abcdef"),
+        "number" => Some("0123456789"),
+        _ => None,
+    }
+}
+
+/// Go `SplitHTTPConfig.Build`'s session-ID arm: resolve predefined tables, then
+/// require the table/length to span at least 2^31 identifiers, a positive lower
+/// length bound and an all-ASCII table. An empty table skips every check and
+/// leaves UUID generation in place, exactly like the source.
+fn session_table(value: &str, length: Option<(i32, i32)>) -> io::Result<String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    let table = predefined_session_table(value).unwrap_or(value);
+    let (from, to) = length.unwrap_or((0, 0));
+    if !session_room_reaches(table.len(), from, to, 2 << 30) {
+        return Err(invalid("sessionIDTable or sessionIDLength is too small"));
+    }
+    if from <= 0 {
+        return Err(invalid("sessionIDLength.from must be greater than 0"));
+    }
+    if table.bytes().any(|byte| byte >= 0x80) {
+        return Err(invalid("sessionIDTable must contain only ASCII characters"));
+    }
+    Ok(table.to_owned())
+}
+
+/// Go `roomSize`: `sum(base^k for k in from..=to)` compared against a bound,
+/// computed without iterating an attacker-sized range. Go's `big.Int.Exp`
+/// yields 1 for a negative exponent, and `0^0` is 1.
+fn session_room_reaches(table: usize, from: i32, to: i32, threshold: u128) -> bool {
+    if from > to {
+        return false;
+    }
+    // Negative exponents contribute exactly one each.
+    let negative_terms = from.unsigned_abs() as u128;
+    let mut sum = negative_terms.min(threshold);
+    let from = from.max(0);
+    if table >= 2 {
+        // base^k grows monotonically; any exponent >= 31 alone exceeds 2^31.
+        if u32::try_from(to).is_ok_and(|to| to >= 31) {
+            return true;
+        }
+        for exponent in from..=to {
+            sum = sum.saturating_add((table as u128).saturating_pow(exponent.unsigned_abs()));
+            if sum >= threshold {
+                return true;
+            }
+        }
+    } else {
+        // 1^k == 1 and 0^0 == 1, 0^k == 0: the sum is exactly the term count.
+        let count = u128::from(u32::try_from(to.saturating_sub(from)).unwrap_or(u32::MAX)) + 1;
+        sum = sum.saturating_add(count);
+    }
+    sum >= threshold
 }
 
 struct Target {
@@ -1489,7 +1571,7 @@ pub async fn connect(config: Config, connector: Connector) -> io::Result<BoxStre
     if config.mode == Mode::StreamOne {
         return connect_stream_one(config, connector).await;
     }
-    let session = uuid::Uuid::new_v4().to_string();
+    let session = config.generate_session_id();
     // Go holds one XmuxClient for the download side and, when downloadSettings
     // is present, a second one from the nested stream settings for the upload
     // side; without it both directions share one client and one running slot.
@@ -2441,18 +2523,58 @@ mod tests {
 
     #[test]
     fn unsupported_features_and_header_injection_are_rejected() {
-        for value in [
-            json!({"mode":"invalid-mode"}),
-            json!({"sessionIDTable":"number"}),
-        ] {
-            assert_eq!(
-                Config::from_json(&value).unwrap_err().kind(),
-                io::ErrorKind::Unsupported
-            );
-        }
+        assert_eq!(
+            Config::from_json(&json!({"mode":"invalid-mode"}))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
         assert!(Config::from_json(&json!({"headers":{"x-test":"a\r\nb: c"}})).is_err());
         assert!(Config::from_json(&json!({"headers":{"Host":"other"}})).is_err());
         assert!(Config::from_json(&json!({"xPaddingBytes":"0-100"})).is_err());
+    }
+
+    #[test]
+    fn session_id_table_and_length_follow_go_validation_and_generation() {
+        // Predefined names resolve to Go's character sets; the Int32Range is
+        // half-open, so 8-16 yields 8..=15 characters.
+        let parsed = config(json!({"sessionIDTable":"hex", "sessionIDLength":"8-16"}));
+        for _ in 0..16 {
+            let id = parsed.generate_session_id();
+            assert!((8..=15).contains(&id.len()), "unexpected length {id:?}");
+            assert!(
+                id.bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+                "hex table produced {id:?}"
+            );
+        }
+        // A literal table works when its size gives Go's required 2^31 room.
+        let custom = config(json!({"sessionIDTable":"abcdefgh", "sessionIDLength":11}));
+        let id = custom.generate_session_id();
+        assert_eq!(id.len(), 11);
+        assert!(id.bytes().all(|byte| (b'a'..=b'h').contains(&byte)));
+        // Without a table/length Go keeps UUID generation.
+        let fallback = config(json!({"path":"/up"}));
+        assert_eq!(fallback.generate_session_id().len(), 36);
+
+        // Go's refusal set, in Go's order and wording.
+        for (value, message) in [
+            (
+                json!({"sessionIDTable":"number"}),
+                "sessionIDTable or sessionIDLength is too small",
+            ),
+            (
+                json!({"sessionIDTable":"abcdefgh","sessionIDLength":"0-11"}),
+                "sessionIDLength.from must be greater than 0",
+            ),
+            (
+                json!({"sessionIDTable":"éééé","sessionIDLength":11}),
+                "sessionIDTable must contain only ASCII characters",
+            ),
+        ] {
+            let error = Config::from_json(&value).unwrap_err();
+            assert_eq!(error.to_string(), message, "{value}");
+        }
     }
 
     #[test]

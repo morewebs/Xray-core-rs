@@ -2257,6 +2257,12 @@ struct XhttpJson {
     sc_max_buffered_posts: i64,
     #[serde(rename = "serverMaxHeaderBytes")]
     server_max_header_bytes: i32,
+    /// Go's `sessionIDTable` (predefined names are resolved by the transport).
+    #[serde(rename = "sessionIDTable")]
+    session_id_table: String,
+    /// Go's `sessionIDLength` Int32Range.
+    #[serde(rename = "sessionIDLength")]
+    session_id_length: Option<RangeJson>,
     /// Go's `xmux` object, validated and defaulted by the same policy the
     /// decoder and the transport itself use.
     xmux: Option<Value>,
@@ -2355,6 +2361,8 @@ fn xhttp_settings(value: &Value) -> Result<TypedMessage> {
             uplink_chunk_size: range(raw.uplink_chunk_size.as_ref(), "uplinkChunkSize")?,
             sc_max_buffered_posts: raw.sc_max_buffered_posts,
             server_max_header_bytes: raw.server_max_header_bytes,
+            session_id_table: raw.session_id_table,
+            session_id_length: range(raw.session_id_length.as_ref(), "sessionIDLength")?,
             xmux: xmux.map(|ranges| {
                 let pair = |range: Option<(i32, i32)>| {
                     range.map(
@@ -2371,9 +2379,6 @@ fn xhttp_settings(value: &Value) -> Result<TypedMessage> {
                 }
             }),
             download_settings: download,
-            // The decoder still refuses the custom session-ID fields; they stay
-            // at their defaults.
-            ..Default::default()
         },
     ))
 }
@@ -4718,5 +4723,43 @@ mod tests {
             native.download().unwrap().mode(),
             crate::transport::xhttp::Mode::PacketUp
         );
+    }
+
+    #[test]
+    fn xhttp_custom_session_id_settings_encode_and_decode() {
+        let config = Config::from_json(
+            r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"xhttp","xhttpSettings":{"sessionIDTable":"hex","sessionIDLength":"8-16"}}}]}"#,
+        )
+        .unwrap();
+        let bytes = to_bytes(&config).unwrap();
+        let proto = p::core::Config::decode(bytes.as_slice()).unwrap();
+        let sender: p::app::proxyman::SenderConfig = proto.outbound[0]
+            .sender_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let xhttp: p::transport::internet::splithttp::Config =
+            sender.stream_settings.as_ref().unwrap().transport_settings[0]
+                .settings
+                .as_ref()
+                .unwrap()
+                .unpack()
+                .unwrap();
+        assert_eq!(xhttp.session_id_table, "hex");
+        assert_eq!(
+            xhttp.session_id_length.unwrap(),
+            p::transport::internet::splithttp::RangeConfig { from: 8, to: 16 }
+        );
+        // The decoder accepts the shape this encoder wrote back.
+        let decoded = crate::config::protobuf::from_bytes(&bytes).unwrap();
+        let xhttp_settings = decoded.outbounds[0]
+            .stream_settings
+            .xhttp_settings
+            .clone()
+            .expect("xhttpSettings survives the decode");
+        assert_eq!(xhttp_settings["sessionIDTable"], "hex");
+        assert_eq!(xhttp_settings["sessionIDLength"], "8-16");
+        crate::transport::xhttp::Config::from_json(&xhttp_settings).unwrap();
     }
 }
