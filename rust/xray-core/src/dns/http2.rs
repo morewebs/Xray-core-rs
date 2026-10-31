@@ -94,6 +94,9 @@ impl Drop for UseSession {
 struct ReadActivity {
     stream: BoxStream,
     life: Arc<Life>,
+    /// Counts reads that delivered peer bytes, so the pool can tell when the
+    /// connection has consumed the peer's SETTINGS frame.
+    reads: Arc<AtomicUsize>,
 }
 impl AsyncRead for ReadActivity {
     fn poll_read(
@@ -104,6 +107,7 @@ impl AsyncRead for ReadActivity {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buf);
         if buf.filled().len() > before {
+            self.reads.fetch_add(1, Ordering::Release);
             self.life
                 .activity
                 .send_modify(|activity| activity.last_read = Instant::now());
@@ -188,6 +192,7 @@ impl Pool {
                     closed: AtomicBool::new(false),
                     activity,
                 });
+                let reads = Arc::new(AtomicUsize::new(0));
                 let (sender, mut connection) = h2::client::Builder::new()
                     .enable_push(false)
                     .max_header_list_size(16 * 1024)
@@ -195,9 +200,42 @@ impl Pool {
                     .handshake::<_, Bytes>(ReadActivity {
                         stream,
                         life: life.clone(),
+                        reads: Arc::clone(&reads),
                     })
                     .await
                     .context("DNS HTTP/2 handshake failed")?;
+                // h2 finishes its handshake once the client preface is written
+                // and acknowledges the peer's SETTINGS only from the connection
+                // future, so a session published immediately can carry a
+                // request onto the wire ahead of that acknowledgement. Go
+                // acknowledges SETTINGS from its read loop (transport.go
+                // handleSettings), before the round trip writes headers. The
+                // order matters on the wire: a peer that closes right after
+                // answering (e.g. with GOAWAY) resets a socket that still holds
+                // the late acknowledgement, and a Windows reset discards the
+                // GOAWAY that was already received. The peer's SETTINGS is the
+                // first frame it sends (RFC 9113 3.4), so wait for the
+                // connection to consume it before publishing.
+                let mut ended = None;
+                std::future::poll_fn(|cx| {
+                    let before = reads.load(Ordering::Acquire);
+                    match Pin::new(&mut connection).poll(cx) {
+                        Poll::Ready(result) => {
+                            ended = Some(result);
+                            Poll::Ready(())
+                        }
+                        // Reading peer bytes makes the connection acknowledge
+                        // the SETTINGS, and that poll flushes the codec before
+                        // it returns.
+                        Poll::Pending if reads.load(Ordering::Acquire) > before => Poll::Ready(()),
+                        Poll::Pending => Poll::Pending,
+                    }
+                })
+                .await;
+                if let Some(result) = ended {
+                    result.context("DNS HTTP/2 handshake failed")?;
+                    bail!("DNS HTTP/2 peer closed before its SETTINGS frame");
+                }
                 let mut ping = connection
                     .ping_pong()
                     .expect("new h2 connection owns ping handle");
@@ -527,4 +565,234 @@ async fn read_response(response: http::Response<h2::RecvStream>) -> Result<Vec<u
         output = decompressed;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// The HTTP/2 client connection preface (RFC 7540 §3.5).
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const FRAME_SETTINGS: u8 = 0x4;
+    const FRAME_HEADERS: u8 = 0x1;
+    const FRAME_DATA: u8 = 0x0;
+    const FRAME_GOAWAY: u8 = 0x7;
+    const FLAG_END_STREAM: u8 = 0x1;
+    const FLAG_ACK: u8 = 0x1;
+    const FLAG_END_HEADERS: u8 = 0x4;
+
+    /// `:status: 200` as the HPACK static-table index 8.
+    const STATUS_OK: &[u8] = &[0x88];
+
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let length = payload.len() as u32;
+        let mut bytes = Vec::with_capacity(9 + payload.len());
+        bytes.extend_from_slice(&length.to_be_bytes()[1..]);
+        bytes.push(kind);
+        bytes.push(flags);
+        bytes.extend_from_slice(&(stream & 0x7fff_ffff).to_be_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// The frame as the fixture's frame reader classifies it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Seen {
+        Settings,
+        SettingsAck,
+        Headers,
+        Data,
+        GoAway,
+        Other(u8),
+    }
+
+    async fn read_frame(stream: &mut TcpStream) -> Option<(u8, u8, u32, Vec<u8>)> {
+        let mut header = [0_u8; 9];
+        stream.read_exact(&mut header).await.ok()?;
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        let mut payload = vec![0_u8; length];
+        stream.read_exact(&mut payload).await.ok()?;
+        Some((
+            header[3],
+            header[4],
+            u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff,
+            payload,
+        ))
+    }
+
+    /// Everything the fixture observed, in order.
+    #[derive(Default)]
+    struct Fixture {
+        connections: AtomicUsize,
+        frames: Mutex<Vec<(usize, Seen)>>,
+        requests: Mutex<Vec<(usize, Vec<u8>)>>,
+    }
+
+    impl Fixture {
+        fn record(&self, connection: usize, seen: Seen) {
+            self.frames.lock().unwrap().push((connection, seen));
+        }
+
+        fn seen(&self, connection: usize) -> Vec<Seen> {
+            self.frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(index, _)| *index == connection)
+                .map(|(_, seen)| *seen)
+                .collect()
+        }
+    }
+
+    /// The interop fixture's `goaway` case: the first request is answered
+    /// with `GOAWAY(last_stream_id = 0, NO_ERROR)` and the connection is
+    /// closed immediately; later requests are answered on a new connection.
+    async fn goaway_fixture(listener: TcpListener, fixture: Arc<Fixture>) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let connection = fixture.connections.fetch_add(1, Ordering::SeqCst) + 1;
+            let fixture = Arc::clone(&fixture);
+            tokio::spawn(async move {
+                let mut preface = [0_u8; PREFACE.len()];
+                if stream.read_exact(&mut preface).await.is_err() || preface != PREFACE {
+                    return;
+                }
+                if stream
+                    .write_all(&frame(FRAME_SETTINGS, 0, 0, &[]))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    let Some((kind, flags, id, payload)) = read_frame(&mut stream).await else {
+                        return;
+                    };
+                    match kind {
+                        FRAME_SETTINGS => {
+                            if flags & FLAG_ACK != 0 {
+                                fixture.record(connection, Seen::SettingsAck);
+                            } else {
+                                fixture.record(connection, Seen::Settings);
+                                let _ = stream
+                                    .write_all(&frame(FRAME_SETTINGS, FLAG_ACK, 0, &[]))
+                                    .await;
+                            }
+                        }
+                        FRAME_HEADERS => fixture.record(connection, Seen::Headers),
+                        FRAME_DATA => {
+                            fixture.record(connection, Seen::Data);
+                            if flags & FLAG_END_STREAM == 0 {
+                                continue;
+                            }
+                            let number = {
+                                let mut requests = fixture.requests.lock().unwrap();
+                                requests.push((connection, payload));
+                                requests.len()
+                            };
+                            if number == 1 {
+                                fixture.record(connection, Seen::GoAway);
+                                let _ = stream
+                                    .write_all(&frame(
+                                        FRAME_GOAWAY,
+                                        0,
+                                        0,
+                                        &[0, 0, 0, 0, 0, 0, 0, 0],
+                                    ))
+                                    .await;
+                                return;
+                            }
+                            let body = b"dns-answer-bytes";
+                            let _ = stream
+                                .write_all(&frame(FRAME_HEADERS, FLAG_END_HEADERS, id, STATUS_OK))
+                                .await;
+                            let _ = stream
+                                .write_all(&frame(FRAME_DATA, FLAG_END_STREAM, id, body))
+                                .await;
+                        }
+                        other => fixture.record(connection, Seen::Other(other)),
+                    }
+                }
+            });
+        }
+    }
+
+    /// A GOAWAY that names our request as unprocessed must retire the
+    /// connection and replay the idempotent DNS request on a fresh one, like
+    /// Go's `roundTripViaPool` + `handleGoAway` (transport.go). The fixture
+    /// closes as soon as it answers, so the client's SETTINGS acknowledgement
+    /// has to be on the wire before the request: a peer that closes on a
+    /// socket holding the late ack resets the connection, and a Windows reset
+    /// discards the GOAWAY that was already received.
+    #[tokio::test]
+    async fn goaway_on_an_unprocessed_dns_request_retires_and_retries_on_a_new_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fixture = Arc::new(Fixture::default());
+        let server = tokio::spawn(goaway_fixture(listener, Arc::clone(&fixture)));
+        let query = b"the-same-dns-query-bytes".to_vec();
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let pool = Pool::default();
+        let uri: Uri = format!("https://resolver.parity.test:{port}/dns-query")
+            .parse()
+            .unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(10), {
+            let dialed = Arc::clone(&dialed);
+            let query = query.clone();
+            async move {
+                pool.exchange_with_factory(&uri, &query, |_| {
+                    let dialed = Arc::clone(&dialed);
+                    async move {
+                        let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+                        dialed.fetch_add(1, Ordering::SeqCst);
+                        Ok(Box::new(stream) as BoxStream)
+                    }
+                })
+                .await
+            }
+        })
+        .await
+        .expect("a GOAWAY retry must not hang")
+        .expect("the retried query must be answered");
+        assert_eq!(answer, b"dns-answer-bytes");
+        server.abort();
+
+        // The failed request was replayed unchanged on a second connection.
+        assert_eq!(dialed.load(Ordering::SeqCst), 2);
+        let requests = fixture.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1, query);
+        assert_eq!(requests[1].1, query);
+        assert_ne!(requests[0].0, requests[1].0);
+        // The fixture only ever answers with GOAWAY on the first connection.
+        assert_eq!(fixture.seen(requests[0].0).last(), Some(&Seen::GoAway));
+        assert_eq!(
+            fixture
+                .seen(requests[1].0)
+                .iter()
+                .take(4)
+                .copied()
+                .collect::<Vec<_>>(),
+            [Seen::Settings, Seen::SettingsAck, Seen::Headers, Seen::Data]
+        );
+        // Both connections acknowledge the peer's SETTINGS before the request:
+        // Go's read loop writes the ack as it handles SETTINGS, so a request
+        // never reaches the peer ahead of it.
+        for connection in [requests[0].0, requests[1].0] {
+            let seen = fixture.seen(connection);
+            let ack = seen.iter().position(|entry| *entry == Seen::SettingsAck);
+            let headers = seen.iter().position(|entry| *entry == Seen::Headers);
+            assert!(
+                ack.is_some() && ack < headers,
+                "connection {connection} sent the request before its SETTINGS ack: {seen:?}"
+            );
+        }
+    }
 }
