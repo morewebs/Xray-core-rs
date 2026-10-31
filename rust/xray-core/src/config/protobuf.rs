@@ -1250,7 +1250,34 @@ fn xhttp(mut value: p::transport::internet::splithttp::Config) -> Result<Value> 
         );
     }
     value.server_max_header_bytes = 0;
-    supported_rest(value, "XHTTP xmux/downloadSettings/custom session IDs")?;
+    if let Some(xmux) = value.xmux.take() {
+        let mut ranges = Map::new();
+        for (key, range) in [
+            ("maxConcurrency", xmux.max_concurrency),
+            ("maxConnections", xmux.max_connections),
+            ("cMaxReuseTimes", xmux.c_max_reuse_times),
+            ("hMaxRequestTimes", xmux.h_max_request_times),
+            ("hMaxReusableSecs", xmux.h_max_reusable_secs),
+        ] {
+            if let Some(range) = range {
+                ranges.insert(key.into(), json!(format!("{}-{}", range.from, range.to)));
+            }
+        }
+        if xmux.h_keep_alive_period != 0 {
+            ranges.insert("hKeepAlivePeriod".into(), json!(xmux.h_keep_alive_period));
+        }
+        output.insert("xmux".into(), Value::Object(ranges));
+    }
+    // Go's downloadSettings is a full StreamConfig; project it with the same
+    // stream decoder so its unsupported fields (address/port, socket options,
+    // masks, QUIC) are named identically on both sides.
+    if value.download_settings.is_some() {
+        output.insert(
+            "downloadSettings".into(),
+            stream(value.download_settings.take())?,
+        );
+    }
+    supported_rest(value, "XHTTP custom session IDs")?;
     Ok(output.into())
 }
 
@@ -2510,5 +2537,86 @@ mod tests {
         assert_eq!(sniffing.destination_override, ["fakedns+others"]);
         assert!(sniffing.metadata_only);
         assert!(sniffing.route_only);
+    }
+
+    #[test]
+    fn xhttp_xmux_and_download_settings_project_into_the_native_parser() {
+        use p::transport::internet::splithttp::{
+            Config as SplitHttpConfig, RangeConfig as SplitRange, XmuxConfig,
+        };
+        let range = |from: i32, to: i32| Some(SplitRange { from, to });
+        let download = p::transport::internet::StreamConfig {
+            protocol_name: "splithttp".into(),
+            transport_settings: vec![p::transport::internet::TransportConfig {
+                protocol_name: "splithttp".into(),
+                settings: Some(TypedMessage::pack(&SplitHttpConfig {
+                    mode: "packet-up".into(),
+                    path: "/down".into(),
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+        let value = xhttp(SplitHttpConfig {
+            xmux: Some(XmuxConfig {
+                max_connections: range(2, 4),
+                h_max_request_times: range(10, 20),
+                h_max_reusable_secs: range(30, 40),
+                h_keep_alive_period: 45,
+                ..Default::default()
+            }),
+            download_settings: Some(download),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(value["xmux"]["maxConnections"], "2-4");
+        assert_eq!(value["xmux"]["hMaxReusableSecs"], "30-40");
+        assert_eq!(value["xmux"]["hKeepAlivePeriod"], 45);
+        let native = crate::transport::xhttp::Config::from_json(&value).unwrap();
+        let ranges = native.xmux().ranges();
+        assert_eq!(ranges.max_connections, Some((2, 4)));
+        assert_eq!(ranges.h_max_request_times, Some((10, 20)));
+        assert_eq!(ranges.h_max_reusable_secs, Some((30, 40)));
+        assert_eq!(ranges.h_keep_alive_period, 45);
+        let downlink = native.download().expect("downloadSettings projected");
+        assert_eq!(value["downloadSettings"]["network"], "splithttp");
+        assert_eq!(value["downloadSettings"]["xhttpSettings"]["path"], "/down");
+        assert_eq!(downlink.mode(), crate::transport::xhttp::Mode::PacketUp);
+
+        // A protobuf message without xmux projects no key; the JSON Build
+        // defaults then apply, matching Go's `Build` materialization.
+        let value = xhttp(SplitHttpConfig::default()).unwrap();
+        assert!(value.get("xmux").is_none());
+        assert!(value.get("downloadSettings").is_none());
+        assert_eq!(
+            crate::transport::xhttp::Config::from_json(&value)
+                .unwrap()
+                .xmux()
+                .ranges()
+                .max_connections,
+            Some((3, 3))
+        );
+
+        // The nested address/port is refused by the shared stream decoder, the
+        // same named limitation the JSON path reports.
+        let mut addressed = p::transport::internet::StreamConfig {
+            protocol_name: "splithttp".into(),
+            port: 443,
+            ..Default::default()
+        };
+        addressed.address = Some(p::common::net::IpOrDomain {
+            address: Some(p::common::net::ip_or_domain::Address::Domain(
+                "down.example.test".into(),
+            )),
+        });
+        let error = xhttp(SplitHttpConfig {
+            download_settings: Some(addressed),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("address/port"),
+            "the second-dialer limitation must be named: {error}"
+        );
     }
 }

@@ -13,7 +13,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -39,6 +39,46 @@ pub(crate) mod preface;
 pub type ConnectFuture = Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send>>;
 /// Opens a fresh connection to the same XHTTP endpoint for each HTTP request.
 pub type Connector = Arc<dyn Fn() -> ConnectFuture + Send + Sync>;
+
+/// Go's `globalDialerMap`: one `XmuxManager` per (destination, stream settings)
+/// identity. The native facade has no stream-settings pointer to key on, so the
+/// fully normalized settings are the key; `role` keeps the downlink client of a
+/// `downloadSettings` configuration separate from its uplink client, as Go's
+/// second memory stream config does.
+static XMUX_MANAGERS: OnceLock<StdMutex<HashMap<String, Arc<StdMutex<xmux::Manager>>>>> =
+    OnceLock::new();
+
+fn xmux_manager(role: &str, config: &Config) -> Arc<StdMutex<xmux::Manager>> {
+    let key = format!("{role}\u{0}{config:?}");
+    let mut managers = XMUX_MANAGERS
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        managers
+            .entry(key)
+            .or_insert_with(|| Arc::new(StdMutex::new(xmux::Manager::new(config.xmux.clone())))),
+    )
+}
+
+/// Releases one running-connection slot when the tunnel is dropped, Go's
+/// `XmuxClient.DoneRunning` on connection close.
+struct XmuxGuard(Arc<xmux::Client>);
+
+impl Drop for XmuxGuard {
+    fn drop(&mut self) {
+        self.0.done_running();
+    }
+}
+
+fn acquire_xmux_client(manager: &Arc<StdMutex<xmux::Manager>>) -> (Arc<xmux::Client>, XmuxGuard) {
+    let client = manager
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get();
+    client.add_running();
+    (Arc::clone(&client), XmuxGuard(client))
+}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -190,6 +230,10 @@ pub struct Config {
     no_sse: bool,
     no_grpc: bool,
     stream_up_keepalive: Option<SecondsRange>,
+    xmux: xmux::Config,
+    /// Go's `downloadSettings`: a nested full XHTTP stream configuration used
+    /// for the server-to-client path only.
+    download: Option<Box<Config>>,
 }
 
 impl Config {
@@ -240,12 +284,7 @@ impl Config {
                 })
         };
         let mode = Mode::parse(&string("mode", "auto")?)?;
-        for key in [
-            "xmux",
-            "downloadSettings",
-            "sessionIDTable",
-            "sessionIDLength",
-        ] {
+        for key in ["sessionIDTable", "sessionIDLength"] {
             if settings.get(key).is_some_and(|v| {
                 !v.is_null()
                     && v != ""
@@ -256,6 +295,13 @@ impl Config {
                     "native XHTTP {key} is not implemented"
                 )));
             }
+        }
+        let xmux = xmux::Config::from_json(settings.get("xmux"))?;
+        let download = download_settings(settings.get("downloadSettings"))?;
+        if download.is_some() && mode == Mode::StreamOne {
+            return Err(invalid(
+                r#"Can not use "downloadSettings" in "stream-one" mode."#,
+            ));
         }
         let tokenish_padding = matches!(string("xPaddingMethod", "repeat-x")?.as_str(), "tokenish");
         let session_placement = Placement::parse(&string("sessionIDPlacement", "path")?)?;
@@ -441,6 +487,8 @@ impl Config {
             no_sse: boolean("noSSEHeader")?,
             no_grpc: boolean("noGRPCHeader")?,
             stream_up_keepalive: stream_up_keepalive(settings.get("scStreamUpServerSecs"))?,
+            xmux,
+            download,
         };
         validate_header("Host", &config.host)?;
         for key in [
@@ -459,6 +507,16 @@ impl Config {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// The parsed `xmux` policy (Go `XmuxConfig`).
+    pub fn xmux(&self) -> &xmux::Config {
+        &self.xmux
+    }
+
+    /// The nested `downloadSettings` stream used for the downlink, if any.
+    pub fn download(&self) -> Option<&Config> {
+        self.download.as_deref()
     }
 
     /// Apply the destination/serverName fallback without replacing an explicit host.
@@ -480,7 +538,28 @@ impl Config {
             return Err(invalid("invalid XHTTP authority"));
         }
         self.scheme = if secure { "https" } else { "http" }.into();
+        // The downlink shares this connector, so a nested configuration that
+        // does not name its own authority keeps its XHTTP settings and inherits
+        // the outbound authority (Go falls back to the nested TLS serverName,
+        // which the facade's single connector already negotiated).
+        let (host, scheme) = (self.host.clone(), self.scheme.clone());
+        if let Some(download) = self.download.as_mut() {
+            download.inherit_authority(&host, &scheme)?;
+        }
         Ok(self)
+    }
+
+    fn inherit_authority(&mut self, host: &str, scheme: &str) -> io::Result<()> {
+        if self.host.is_empty() {
+            self.host = host.to_owned();
+            self.scheme = scheme.to_owned();
+        }
+        validate_header("Host", &self.host)?;
+        let (host, scheme) = (self.host.clone(), self.scheme.clone());
+        if let Some(download) = self.download.as_mut() {
+            download.inherit_authority(&host, &scheme)?;
+        }
+        Ok(())
     }
 
     fn request(&self, session: &str, sequence: Option<u64>, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -829,6 +908,12 @@ fn stream_up_keepalive(value: Option<&Value>) -> io::Result<Option<SecondsRange>
     } else {
         Some(range)
     })
+}
+
+/// Parse Go's `downloadSettings` (`StreamConfig` in `infra/conf`): a nested
+/// stream configuration used for the server-to-client path only.
+fn download_settings(value: Option<&Value>) -> io::Result<Option<Box<Config>>> {
+    download::settings(value)
 }
 
 struct Target {
@@ -1224,6 +1309,8 @@ struct TaskStream {
     failure: Failure,
     write_done: Option<oneshot::Receiver<io::Result<()>>>,
     write_result: Option<Result<(), (io::ErrorKind, String)>>,
+    /// `XmuxClient.AddRunning` slots held for this tunnel's lifetime.
+    _xmux: Vec<XmuxGuard>,
 }
 impl Drop for TaskStream {
     fn drop(&mut self) {
@@ -1403,14 +1490,31 @@ pub async fn connect(config: Config, connector: Connector) -> io::Result<BoxStre
         return connect_stream_one(config, connector).await;
     }
     let session = uuid::Uuid::new_v4().to_string();
+    // Go holds one XmuxClient for the download side and, when downloadSettings
+    // is present, a second one from the nested stream settings for the upload
+    // side; without it both directions share one client and one running slot.
+    let down_config = config.download.as_deref().unwrap_or(&config);
+    let down_manager = xmux_manager("down", down_config);
+    let (down_client, down_guard) = acquire_xmux_client(&down_manager);
+    down_client.consume_request();
+    let mut guards = vec![down_guard];
+    let (upload_manager, upload_client) = if config.download.is_some() {
+        let manager = xmux_manager("up", &config);
+        let (client, guard) = acquire_xmux_client(&manager);
+        guards.push(guard);
+        (manager, client)
+    } else {
+        (Arc::clone(&down_manager), Arc::clone(&down_client))
+    };
     let mut network = BufReader::new(connector().await?);
     network
         .get_mut()
-        .write_all(&config.request(&session, None, &[])?)
+        .write_all(&down_config.request(&session, None, &[])?)
         .await?;
     network.get_mut().flush().await?;
-    let mut body = response_body(&mut network, config.max_header).await?;
+    let mut body = response_body(&mut network, down_config.max_header).await?;
     let upload_stream = if config.mode == Mode::StreamUp {
+        upload_client.consume_request();
         let mut upload = connector().await?;
         send_response(&mut upload, &config.stream_request(&session)?).await?;
         Some(upload)
@@ -1431,7 +1535,14 @@ pub async fn connect(config: Config, connector: Connector) -> io::Result<BoxStre
                 }
                 None => {
                     write_notified(
-                        upload_packets(&mut upstream, &config, &session, &connector),
+                        upload_packets(
+                            &mut upstream,
+                            &config,
+                            &session,
+                            &connector,
+                            upload_manager,
+                            upload_client,
+                        ),
                         write_done,
                     )
                     .await
@@ -1446,10 +1557,14 @@ pub async fn connect(config: Config, connector: Connector) -> io::Result<BoxStre
         failure,
         write_done: Some(write_completed),
         write_result: None,
+        _xmux: guards,
     }))
 }
 
 async fn connect_stream_one(config: Config, connector: Connector) -> io::Result<BoxStream> {
+    let manager = xmux_manager("stream-one", &config);
+    let (client, guard) = acquire_xmux_client(&manager);
+    client.consume_request();
     let mut network = connector().await?;
     send_response(&mut network, &config.stream_request("")?).await?;
     let (app, bridge) = tokio::io::duplex(65536);
@@ -1478,6 +1593,7 @@ async fn connect_stream_one(config: Config, connector: Connector) -> io::Result<
         failure,
         write_done: Some(write_completed),
         write_result: None,
+        _xmux: vec![guard],
     }))
 }
 
@@ -1514,6 +1630,8 @@ async fn upload_packets<R: AsyncRead + Unpin>(
     config: &Config,
     session: &str,
     connector: &Connector,
+    manager: Arc<StdMutex<xmux::Manager>>,
+    mut client: Arc<xmux::Client>,
 ) -> io::Result<()> {
     let mut sequence = 0u64;
     // Keep writes bounded while honoring a configured smaller packet size.
@@ -1531,6 +1649,14 @@ async fn upload_packets<R: AsyncRead + Unpin>(
             .await;
         }
         previous = Some(tokio::time::Instant::now());
+        // Go dialer: rotate to a fresh XmuxClient when the request budget is
+        // exhausted or the client passed UnreusableAt, decrementing first.
+        if client.consume_request() <= 0 || client.expired(std::time::Instant::now()) {
+            client = manager
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get();
+        }
         let mut upload = BufReader::new(connector().await?);
         upload
             .get_mut()
@@ -1869,6 +1995,7 @@ impl Server {
                 failure,
                 write_done: Some(write_completed),
                 write_result: None,
+                _xmux: Vec::new(),
             })));
         }
     }
@@ -1911,6 +2038,7 @@ impl Server {
             failure,
             write_done: Some(write_completed),
             write_result: None,
+            _xmux: Vec::new(),
         }))
     }
 
@@ -2315,8 +2443,7 @@ mod tests {
     fn unsupported_features_and_header_injection_are_rejected() {
         for value in [
             json!({"mode":"invalid-mode"}),
-            json!({"xmux":{"maxConnections":2}}),
-            json!({"downloadSettings":{ "network":"tcp" }}),
+            json!({"sessionIDTable":"number"}),
         ] {
             assert_eq!(
                 Config::from_json(&value).unwrap_err().kind(),
@@ -2326,6 +2453,84 @@ mod tests {
         assert!(Config::from_json(&json!({"headers":{"x-test":"a\r\nb: c"}})).is_err());
         assert!(Config::from_json(&json!({"headers":{"Host":"other"}})).is_err());
         assert!(Config::from_json(&json!({"xPaddingBytes":"0-100"})).is_err());
+    }
+
+    #[test]
+    fn xmux_go_spellings_and_defaults_reach_the_policy() {
+        let parsed = config(json!({
+            "path": "/up",
+            "xmux": {"maxConnections": "2-4", "hMaxRequestTimes": "10-20", "hKeepAlivePeriod": 45},
+        }));
+        let ranges = parsed.xmux().ranges();
+        assert_eq!(ranges.max_connections, Some((2, 4)));
+        assert_eq!(ranges.h_max_request_times, Some((10, 20)));
+        assert_eq!(ranges.max_concurrency, None);
+        assert_eq!(ranges.h_keep_alive_period, 45);
+        assert_eq!(
+            parsed.xmux().keep_alive_period(),
+            std::time::Duration::from_secs(45)
+        );
+
+        // Absent xmux is Go's all-zero XmuxConfig, which Build turns into the
+        // documented defaults.
+        let defaults = config(json!({"path": "/up"})).xmux().ranges();
+        assert_eq!(defaults.max_connections, Some((3, 3)));
+        assert_eq!(defaults.h_max_request_times, Some((600, 900)));
+        assert_eq!(defaults.h_max_reusable_secs, Some((1800, 3000)));
+
+        // maxConnections and maxConcurrency stay mutually exclusive here too.
+        let error = Config::from_json(&json!({
+            "xmux": {"maxConnections": "2-2", "maxConcurrency": "2-2"},
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "maxConnections cannot be specified together with maxConcurrency"
+        );
+    }
+
+    #[test]
+    fn download_settings_parse_and_select_their_own_path() {
+        let parsed = config(json!({
+            "path": "/up",
+            "downloadSettings": {
+                "network": "xhttp",
+                "xhttpSettings": {"mode":"packet-up", "path":"/down", "host":"down.example.test"},
+            },
+        }));
+        let download = parsed.download().expect("downloadSettings parsed");
+        assert_eq!(download.mode(), Mode::PacketUp);
+        assert_eq!(download.host, "down.example.test");
+        assert_eq!(download.path, "/down/");
+        assert!(parsed.xmux().ranges().max_connections.is_some());
+
+        // The downlink inherits the outbound authority whenever the nested
+        // settings do not name their own host.
+        let inherited = config(json!({
+            "path": "/up",
+            "downloadSettings": {"network":"xhttp", "xhttpSettings":{"path":"/down"}},
+        }));
+        assert_eq!(inherited.download().unwrap().host, "example.test");
+
+        // Go's Build rejects downloadSettings in stream-one mode.
+        let error = Config::from_json(&json!({
+            "mode": "stream-one",
+            "downloadSettings": {"network":"xhttp"},
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Can not use \"downloadSettings\" in \"stream-one\" mode."
+        );
+
+        // Fields that need a second dialer are named, not silently ignored.
+        for key in ["address", "port", "tlsSettings", "sockopt", "finalmask"] {
+            let mut download = json!({"network":"xhttp"});
+            download[key] = json!("fixture");
+            let error = Config::from_json(&json!({"downloadSettings": download})).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{key}");
+            assert!(error.to_string().contains(key), "{key}: {error}");
+        }
     }
 
     #[tokio::test]
@@ -2396,3 +2601,5 @@ pub mod http2;
 #[cfg(test)]
 mod streaming_tests;
 pub mod xmux;
+#[cfg(test)]
+mod xmux_runtime_tests;
