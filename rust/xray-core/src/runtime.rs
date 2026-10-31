@@ -1276,6 +1276,29 @@ async fn handle_stream(
         InboundHandshake::Connect(request, vision, carrier_udp_only) => {
             (request, vision, carrier_udp_only)
         }
+        // Go's plain-HTTP loop: each request on the connection is dispatched to
+        // its own destination and its response framed per request.
+        InboundHandshake::HttpForward(request, keep_alive) => {
+            let Inbound::Http(settings) = inbound else {
+                unreachable!("only the http inbound forwards plain requests")
+            };
+            return protocol::http_inbound::serve(
+                stream,
+                (request, keep_alive),
+                settings,
+                |core, request| {
+                    let sniff = sniff.clone();
+                    Box::pin(async move {
+                        dispatch_common(
+                            core, source, bound, inbound, tag, dispatcher, cancel, request, None,
+                            sniff,
+                        )
+                        .await
+                    })
+                },
+            )
+            .await;
+        }
         InboundHandshake::SocksAssociate(request) => {
             let Inbound::Socks(settings) = inbound else {
                 unreachable!("only SOCKS can associate UDP")
@@ -1894,6 +1917,10 @@ enum InboundHandshake {
     /// account's UUID when the request rode the Vision flow (the body wrap
     /// seed, `proxy.NewTrafficState`).
     Connect(protocol::Request, Option<[u8; 16]>, bool),
+    /// A plain HTTP forward-proxy request together with the client's
+    /// keep-alive request: served by Go's per-request loop, which keeps
+    /// reading requests from the same connection (`protocol::http_inbound`).
+    HttpForward(protocol::Request, bool),
     /// A SOCKS UDP ASSOCIATE with its control-stream protocol.
     SocksAssociate(protocol::socks::AssociateRequest),
     /// A Trojan UDP association: frames over the request's own connection.
@@ -1971,7 +1998,18 @@ async fn proxy_handshake(
                 }
             };
         }
-        Inbound::Http(settings) => protocol::http::handshake(&mut stream, settings).await?,
+        Inbound::Http(settings) => {
+            // Go's HTTP inbound keeps reading requests from one connection
+            // (server.go L111-170); CONNECT keeps the one-shot tunnel path.
+            let (request, keep_alive) =
+                protocol::http::handshake_with_keep_alive(&mut stream, settings).await?;
+            let handshake = if matches!(request.reply, protocol::Reply::HttpForward) {
+                InboundHandshake::HttpForward(request, keep_alive)
+            } else {
+                InboundHandshake::Connect(request, None, false)
+            };
+            return Ok((stream, handshake));
+        }
         Inbound::Vless {
             accounts,
             decryption,

@@ -218,17 +218,59 @@ async fn http_connect_preserves_pipelined_tunnel_data() {
 #[tokio::test]
 async fn http_forward_rewrites_target_and_keeps_credentials_private() {
     timeout(Duration::from_secs(5), async {
-        let echo = echo().await;
-        let server = Server::start(config("http", json!({"accounts":[{"user":"alice","pass":"secret"}]}))).await.unwrap();
+        // The plain forward path now frames the origin's response — the keepalive
+        // loop needs a parseable head — so the rewrite is observed where it
+        // belongs: on the upstream wire. Reflecting a raw echo back would no
+        // longer be a valid response and would (correctly) produce Go's 503.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = listener.local_addr().unwrap();
+        let (captured, upstream) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+                if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = captured.send(bytes);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = stream.shutdown().await;
+        });
+        let server = Server::start(
+            config("http", json!({"accounts":[{"user":"alice","pass":"secret"}]})),
+        )
+        .await
+        .unwrap();
         let mut client = TcpStream::connect(server.local_addresses()[0]).await.unwrap();
-        client.write_all(format!("GET http://{}/path?q=1 HTTP/1.1\r\nHost: wrong.invalid\r\nProxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\nProxy-Connection: keep-alive\r\n\r\n", echo.address).as_bytes()).await.unwrap();
+        client.write_all(format!("GET http://{origin}/path?q=1 HTTP/1.1\r\nHost: wrong.invalid\r\nProxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\nProxy-Connection: keep-alive\r\n\r\n").as_bytes()).await.unwrap();
         client.shutdown().await.unwrap();
-        let mut response = String::new(); client.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("GET /path?q=1 HTTP/1.1\r\n"));
-        assert!(response.contains(&format!("Host: {}\r\n", echo.address)));
-        assert!(!response.contains("Proxy-") && !response.contains("YWxpY2U") && !response.contains("wrong.invalid"));
+        let request = String::from_utf8_lossy(&upstream.await.unwrap()).to_string();
+        assert!(request.starts_with("GET /path?q=1 HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains(&format!("Host: {origin}\r\n")), "{request}");
+        assert!(
+            !request.contains("Proxy-")
+                && !request.contains("YWxpY2U")
+                && !request.contains("wrong.invalid"),
+            "{request}"
+        );
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("Connection: keep-alive\r\n"), "{response}");
         server.shutdown().await.unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

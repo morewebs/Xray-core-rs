@@ -12,6 +12,16 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     settings: &HttpSettings,
 ) -> Result<Request> {
+    Ok(handshake_with_keep_alive(stream, settings).await?.0)
+}
+
+/// Go `proxy/http/server.go` L159 records whether the client asked to keep the
+/// connection (`Proxy-Connection: keep-alive`); the plain-HTTP loop uses it to
+/// decide whether a second request may be read from the same connection.
+pub async fn handshake_with_keep_alive<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    settings: &HttpSettings,
+) -> Result<(Request, bool)> {
     let mut bytes = Vec::new();
     let head_len = loop {
         if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -68,14 +78,17 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     if method == "CONNECT" {
-        return Ok(Request {
-            level: settings.user_level,
-            destination: Destination::parse_authority(target, Some(443))?,
-            user,
-            initial_payload: bytes[head_len..].to_vec(),
-            attributes: Default::default(),
-            reply: Reply::HttpConnect,
-        });
+        return Ok((
+            Request {
+                level: settings.user_level,
+                destination: Destination::parse_authority(target, Some(443))?,
+                user,
+                initial_payload: bytes[head_len..].to_vec(),
+                attributes: Default::default(),
+                reply: Reply::HttpConnect,
+            },
+            false,
+        ));
     }
     // Go's forward path (proxy/http/server.go handlePlainHTTP): a non-proxy
     // request is only a forward-proxy request when the target is an absolute
@@ -171,14 +184,28 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     );
     output.extend_from_slice(b"\r\n");
     output.extend_from_slice(&bytes[head_len..]);
-    Ok(Request {
-        level: settings.user_level,
-        destination: target.destination,
-        user,
-        initial_payload: output,
-        attributes,
-        reply: Reply::HttpForward,
-    })
+    // Go's plain path keeps the connection only when the client asked for it and
+    // the response framing allows another request (server.go L159-167).
+    let keep_alive = request
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("proxy-connection"))
+        .is_some_and(|header| {
+            String::from_utf8_lossy(header.value)
+                .trim()
+                .eq_ignore_ascii_case("keep-alive")
+        });
+    Ok((
+        Request {
+            level: settings.user_level,
+            destination: target.destination,
+            user,
+            initial_payload: output,
+            attributes,
+            reply: Reply::HttpForward,
+        },
+        keep_alive,
+    ))
 }
 
 /// One forward-proxy request after Go's `handlePlainHTTP` derives it.
