@@ -424,3 +424,98 @@ different source is accepted and labelled with the first destination; the native
 direct relay uses a connected socket and filters responses by the admitted
 endpoint (`runtime/udp.rs` documents this tightening). Send-side behaviour is
 identical.
+
+## October 31, 2026 — the Go reference runs again: first real cross-language evidence
+
+The Go toolchain was absent on this host, so every earlier "interop" claim was
+unverifiable here. Go 1.27.3 was installed outside the repository
+(`C:\Users\moreweb\toolchains\go1.27.3`, matching the pinned module's `go 1.27`),
+and `python -B rust/interop/run.py --build-only` built all five peer binaries
+from the pre-removal revision `b032f4c6`. Their digests, the exact toolchain and
+the build flags are recorded in `target/go-reference/REFERENCE-INFO.json`. The
+`xray.exe` this produces is the real Xray 26.9.9 binary, used only as a test
+peer.
+
+### Evidence obtained (all executed here today)
+
+| Matrix | Result |
+|---|---|
+| `interop` (proxy/transport/API process cases) | **92 passed, 0 failed, 4 ignored** — the 4 are the separately-driven HandlerService/RoutingService cases |
+| `transport_interop` | 6 passed |
+| `xhttp_modes` | 14 passed |
+| `protobuf_interop --ignored` | 33 passed |
+| HandlerService / RoutingService (`--ignored`) | 3 passed / 1 passed |
+| pinned component fixtures (`pinned_go`) | 5 passed |
+| `dns_parity.py` | 18 records |
+| `udp_parity.py` | 38 records |
+
+`interop` was clean on three consecutive runs after the port fix and on the
+twelve consecutive runs recorded below, including two deliberately loaded runs.
+
+### Defects the reference found, and their disposition
+
+1. **`webhook::routing_webhook_packet_session_metadata_matches_go` injected
+   `"clients": null` into a SOCKS inbound.** The test read
+   `settings["clients"].as_array_mut()`, and `serde_json`'s index operator
+   inserts a null for a missing key. Go ignores unknown JSON fields; the strict
+   native decoder rejects them, so the process exited 23. The test now probes the
+   map instead of indexing it. Strictness was not relaxed: rejecting unknown
+   fields is the documented posture, and the fixture, not the decoder, was wrong.
+2. **The FakeDNS "recovered target" panic was a fixture-observability artifact,
+   not a behaviour difference.** This host routes `198.18.0.0/15` through a
+   sing-box TUN, so a *preserved* fake target still connected back to the local
+   echo — the old fixture could not distinguish preserved from overridden, and
+   whichever binary ran first was blamed. The fixture now routes the fake pool to
+   the blackhole so a preserved address is dropped deterministically; every
+   assertion is unchanged. A new config-level regression test pins that wire
+   selectors bypass Go's JSON-only `fakedns+others` alias folding.
+   **Separately found and still open:** a wire-origin protobuf config whose DNS
+   app carries a `fakedns` nameserver but no `FakeDnsPool` app is rejected by Go
+   (`core: not all dependencies are resolved`, exit 23) and accepted here
+   (`Configuration OK.`). Closing it needs a config-level wire-origin marker so
+   Go's JSON-only default-injection stages can be skipped and fail closed.
+3. **Port allocation was the dominant harness flake.** Windows excludes ranges
+   inside the dynamic range 49152-65535 for both protocols; measured UDP runs
+   were 398, 199, 135 and 98 consecutive ports, while the OS hands out ephemeral
+   ports consecutively — so a 64-attempt "ask for `:0` again" loop could sit
+   entirely inside one excluded run (WSAEACCES, os error 10013). The Rust
+   fixtures now share `rust/xray/tests/interop/ports.rs` and reserve
+   dual-protocol ports by sampling the range with a stride coprime to its size;
+   the Python parity harness's `free_port()` received the same treatment.
+4. **The SS2022 "raw protobuf relay" failure was not a connect and not a
+   deadline problem.** `os error 10060` is Windows' text for *any* timeout and
+   was the fixture's own 3 s UDP read. Under CPU saturation a loopback UDP
+   datagram is occasionally lost — legal UDP behaviour — and a retransmission
+   through the same association and the same processes is answered (events read
+   `datagram 1 unanswered … datagrams=0 replies=0, fault=none`, never a hop
+   error). The probe now derives every wait from the case deadline, retransmits
+   within it, and prints a visible `NOTE UDP event/detail`; the assertion is
+   unchanged and 12 consecutive full-suite runs were clean, including loaded runs
+   that absorbed events. **No production defect was proven and none was
+   changed** — this is recorded as a fixture-robustness fix, not a parity claim.
+
+### Open, with evidence
+
+- **`dns_http2_parity.py`, case `routed_h2c_goaway`, Rust engine: times out.**
+  The Go engine passes the same case, and `redirect307`, `redirect302`,
+  `redirect_large`, `refused` and the Go engine's `goaway` all pass here. This is
+  the native DNS-over-h2 client's GOAWAY handling and is the next concrete
+  parity target.
+- The harness is not yet green end-to-end: the last full run reached the DNS
+  matrix and stopped at the case above.
+
+### Register and gates
+
+- `rust/notes/PARITY_GAP_REGISTER.md` is new: 103 verified fail-closed
+  rejections with exact message, `file:line`, the Go implementation they stand in
+  for, and a class — 66 are Go features genuinely missing, 37 are deliberate
+  platform/security refusals. It also lists the sites that are *not* gaps
+  (unreachable adapters, stale diagnostics) so a later audit does not
+  rediscover them.
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` clean; `cargo test --workspace --locked` **44 target
+  summaries, 1557 passed, 0 failed, 42 ignored**.
+
+**Not claimed:** the complete driver is not green (the DNS-h2 case above), no
+platform/release evidence was produced, and every inventory row outside the
+matrices listed here remains as previously recorded.
