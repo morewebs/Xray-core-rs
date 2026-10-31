@@ -737,6 +737,24 @@ pub struct DnsApp {
     tag: String,
 }
 
+/// Which configuration pipeline built this DNS app.
+///
+/// Go runs its configure-file post-processing stages only for JSON input:
+/// `conf.Config.Build` calls `PostProcessConfigureFile` (`infra/conf/xray.go:546`),
+/// while `core.LoadConfig("protobuf", …)` hands the decoded `core.Config`
+/// straight to `core.New`. The only registered stage is
+/// `FakeDNSPostProcessingStage` (`infra/conf/init.go:4`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FakeDnsPostProcessing {
+    /// JSON input: `FakeDNSPostProcessingStage` (`infra/conf/fakedns.go:73`)
+    /// synthesises the default pools for a `fakedns` nameserver.
+    Json,
+    /// Wire input: no stage runs, so a `fakedns` nameserver without an engine is
+    /// the unresolved `FakeDNSEngine` dependency that makes Go's `core.New`
+    /// fail with `not all dependencies are resolved.`
+    WireOrigin,
+}
+
 impl DnsApp {
     /// Install the runtime transport after its dispatcher is constructed.
     pub fn attach_network(&self, network: Arc<dyn super::app_network::AppNetwork>) -> Result<()> {
@@ -775,51 +793,76 @@ impl DnsApp {
         geodata: &GeoDataStore,
         fake_dns: Option<std::sync::Arc<super::fakedns::FakeDnsEngine>>,
     ) -> Result<Self> {
-        Self::from_config_with_selectors(config, &SelectorBuilder::Snapshot(geodata), fake_dns)
+        Self::from_config_with_selectors(
+            config,
+            &SelectorBuilder::Snapshot(geodata),
+            fake_dns,
+            FakeDnsPostProcessing::Json,
+        )
     }
 
     pub fn from_value_with_registry_and_fake_dns(
         value: &serde_json::Value,
         registry: Arc<GeoDataRegistry>,
         fake_dns: Option<Arc<super::fakedns::FakeDnsEngine>>,
+        post_processing: FakeDnsPostProcessing,
     ) -> Result<Self> {
         let config = serde_json::from_value::<DnsAppConfig>(value.clone())
             .context("DNS app configuration")?;
-        Self::from_config_with_registry(&config, registry, fake_dns)
+        Self::from_config_with_registry(&config, registry, fake_dns, post_processing)
     }
 
     pub fn from_config_with_registry(
         config: &DnsAppConfig,
         registry: Arc<GeoDataRegistry>,
         fake_dns: Option<Arc<super::fakedns::FakeDnsEngine>>,
+        post_processing: FakeDnsPostProcessing,
     ) -> Result<Self> {
-        Self::from_config_with_selectors(config, &SelectorBuilder::Live(&registry), fake_dns)
+        Self::from_config_with_selectors(
+            config,
+            &SelectorBuilder::Live(&registry),
+            fake_dns,
+            post_processing,
+        )
     }
 
     fn from_config_with_selectors(
         config: &DnsAppConfig,
         geodata: &SelectorBuilder<'_>,
         mut fake_dns: Option<std::sync::Arc<super::fakedns::FakeDnsEngine>>,
+        post_processing: FakeDnsPostProcessing,
     ) -> Result<Self> {
-        // Go's FakeDNSPostProcessingStage: a fakedns nameserver without a
-        // root object gets strategy defaults.
-        if fake_dns.is_none()
-            && config.servers.iter().any(|server| match server {
-                NameServerConfig::Address(address) => address.eq_ignore_ascii_case("fakedns"),
-                NameServerConfig::Options(options) => {
-                    options.address.eq_ignore_ascii_case("fakedns")
+        let fakedns_nameserver = config.servers.iter().any(|server| match server {
+            NameServerConfig::Address(address) => address.eq_ignore_ascii_case("fakedns"),
+            NameServerConfig::Options(options) => options.address.eq_ignore_ascii_case("fakedns"),
+        });
+        match post_processing {
+            // Go's FakeDNSPostProcessingStage: a fakedns nameserver without a
+            // root object gets strategy defaults.
+            FakeDnsPostProcessing::Json => {
+                if fake_dns.is_none() && fakedns_nameserver {
+                    let strategy = resolve_query_strategy(&config.query_strategy);
+                    let (ipv4, ipv6) = match strategy {
+                        QueryStrategy::UseIp4 => (true, false),
+                        QueryStrategy::UseIp6 => (false, true),
+                        _ => (true, true),
+                    };
+                    fake_dns = Some(std::sync::Arc::new(super::fakedns::FakeDnsEngine::new(
+                        &super::fakedns::FakeDnsSettings::defaults(ipv4, ipv6),
+                    )?));
                 }
-            })
-        {
-            let strategy = resolve_query_strategy(&config.query_strategy);
-            let (ipv4, ipv6) = match strategy {
-                QueryStrategy::UseIp4 => (true, false),
-                QueryStrategy::UseIp6 => (false, true),
-                _ => (true, true),
-            };
-            fake_dns = Some(std::sync::Arc::new(super::fakedns::FakeDnsEngine::new(
-                &super::fakedns::FakeDnsSettings::defaults(ipv4, ipv6),
-            )?));
+            }
+            // A decoded `core.Config` never reaches Go's JSON pipeline, so no
+            // stage synthesises the pool and `app/dns/nameserver.go:71-77`
+            // leaves the `FakeDNSEngine` requirement unresolved: `core.New`
+            // fails with "not all dependencies are resolved." Inventing an
+            // engine here would silently accept a configuration the reference
+            // rejects, so name the missing dependency instead.
+            FakeDnsPostProcessing::WireOrigin => ensure!(
+                !fakedns_nameserver || fake_dns.is_some(),
+                "a \"fakedns\" DNS nameserver requires a FakeDnsPool app in a protobuf configuration: \
+                 the FakeDNSEngine dependency is unresolved (Go: \"core: not all dependencies are resolved.\")"
+            ),
         }
         let global_strategy = resolve_query_strategy(&config.query_strategy);
         let query_options = strategy_options(global_strategy, QueryOptions::BOTH);
@@ -1866,7 +1909,7 @@ mod tests {
                 {"address":"127.0.0.1","port":routed.address.port(),"domains":["geosite:route","full:cache.test"],"expectedIPs":["geoip:dns"],"skipFallback":true},
                 {"address":"127.0.0.1","port":fallback.address.port()}
             ]
-        }), registry.clone(), None).unwrap();
+        }), registry.clone(), None, FakeDnsPostProcessing::Json).unwrap();
         assert_eq!(
             app.lookup_ip("old-host.test", QueryOptions::IPV4)
                 .await

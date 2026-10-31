@@ -53,6 +53,18 @@ pub struct Config {
     pub inbounds: Vec<InboundConfig>,
     pub outbounds: Vec<OutboundConfig>,
     pub routing: RoutingConfig,
+    /// Set only by the protobuf decoder (`config::protobuf::from_bytes`): the
+    /// configuration came from a decoded `core.Config`, not from the JSON
+    /// pipeline. Go runs `PostProcessConfigureFile` inside `conf.Config.Build`
+    /// (`infra/conf/xray.go:546`), which a decoded `core.Config` never reaches,
+    /// so JSON-only defaults are skipped for wire-origin configs. The only
+    /// registered stage is `FakeDNSPostProcessingStage` (`infra/conf/init.go:4`).
+    ///
+    /// Public because `Config` is built with functional-update syntax outside
+    /// this crate; `#[serde(skip)]` keeps the marker out of every textual config
+    /// and `Default` keeps it `false` for every non-wire construction.
+    #[serde(skip)]
+    pub wire_origin: bool,
 }
 
 pub use crate::logging::LogConfig;
@@ -1210,7 +1222,16 @@ impl Config {
         };
         // The DNS app is built eagerly so `xray run --test` reports server,
         // hosts and strategy errors before any listener opens. A fakedns
-        // nameserver without a root object gets Go's strategy defaults.
+        // nameserver without a root object gets Go's strategy defaults — but
+        // only for JSON input: Go's `FakeDNSPostProcessingStage` runs inside
+        // `conf.Config.Build` (`infra/conf/xray.go:546`), which a decoded
+        // `core.Config` never reaches. A wire-origin config keeps the missing
+        // FakeDNSEngine and fails closed in the DNS app like Go's `core.New`.
+        let fake_dns_post_processing = if self.wire_origin {
+            crate::dns::app::FakeDnsPostProcessing::WireOrigin
+        } else {
+            crate::dns::app::FakeDnsPostProcessing::Json
+        };
         let fakedns_in_use = self
             .dns
             .as_ref()
@@ -1234,7 +1255,9 @@ impl Config {
             Some(settings) => Some(std::sync::Arc::new(
                 crate::dns::fakedns::FakeDnsEngine::new(settings)?,
             )),
-            None if fakedns_in_use => {
+            None if fakedns_in_use
+                && fake_dns_post_processing == crate::dns::app::FakeDnsPostProcessing::Json =>
+            {
                 let strategy = self
                     .dns
                     .as_ref()
@@ -1263,6 +1286,7 @@ impl Config {
                     value,
                     geodata_registry.clone(),
                     fake_dns_engine.clone(),
+                    fake_dns_post_processing,
                 )
             })
             .transpose()?
@@ -2014,5 +2038,95 @@ mod tun_wireguard_config_tests {
         ))
         .unwrap();
         config.validate().expect("the wireguard inbound compiles");
+    }
+}
+
+/// Go's configure-file post-processing stages run only for JSON input:
+/// `conf.Config.Build` calls `PostProcessConfigureFile` (`infra/conf/xray.go:546`),
+/// while `core.LoadConfig("protobuf", …)` hands the decoded `core.Config`
+/// straight to `core.New`. The only registered stage is
+/// `FakeDNSPostProcessingStage` (`infra/conf/init.go:4`), which supplies the
+/// default pools for a `fakedns` nameserver. A wire-origin configuration must
+/// therefore keep the unresolved `FakeDNSEngine` dependency and fail closed.
+#[cfg(test)]
+mod wire_origin_fake_dns_tests {
+    use super::*;
+    use prost::Message;
+
+    const NO_POOL: &str = r#"{"dns":{"servers":["fakedns"]},
+        "inbounds":[{"protocol":"socks","port":0,"settings":{"auth":"noauth"}}],
+        "outbounds":[{"protocol":"freedom"}]}"#;
+    const WITH_POOL: &str = r#"{"dns":{"servers":["fakedns"]},
+        "fakeDns":{"ipPool":"198.18.0.0/15","poolSize":64},
+        "inbounds":[{"protocol":"socks","port":0,"settings":{"auth":"noauth"}}],
+        "outbounds":[{"protocol":"freedom"}]}"#;
+
+    /// Encode a JSON config the way `xray convert pb` does: no post-processing
+    /// ran, so the pool app appears only when the JSON names one.
+    fn wire_encoding(text: &str) -> crate::proto::xray::core::Config {
+        let config = Config::from_json(text).unwrap();
+        super::protobuf_encode::to_core_config(&config).unwrap()
+    }
+
+    /// (a) JSON input keeps today's behaviour: the post-processing stage
+    /// injects the default pool even though the JSON names no `fakeDns`.
+    #[test]
+    fn json_fakedns_nameserver_keeps_the_post_processed_default_pool() {
+        let config = Config::from_json(NO_POOL).unwrap();
+        assert!(!config.wire_origin);
+        let compiled = config
+            .compile()
+            .expect("JSON input still receives Go's FakeDNS defaults");
+        assert!(
+            compiled.fake_dns.is_some(),
+            "JSON input must keep FakeDNSPostProcessingStage defaults"
+        );
+        assert!(compiled.dns.is_some());
+    }
+
+    /// (b) The same shape on the wire has no pool app, and Go has no stage to
+    /// synthesise one: the `FakeDNSEngine` dependency stays unresolved and
+    /// `core.New` fails with "not all dependencies are resolved."
+    #[test]
+    fn wire_fakedns_nameserver_without_a_pool_app_fails_closed() {
+        let core = wire_encoding(NO_POOL);
+        assert!(
+            !core
+                .app
+                .iter()
+                .any(|app| app.r#type.contains("FakeDnsPool")),
+            "the fixture must not carry a pool app"
+        );
+        let wire = super::protobuf::from_bytes(&core.encode_to_vec()).unwrap();
+        assert!(
+            wire.wire_origin,
+            "the protobuf decoder must mark its origin"
+        );
+        let error = wire
+            .validate()
+            .expect_err("a wire config without the pool app must be rejected");
+        let text = format!("{error:#}");
+        assert!(text.contains("FakeDnsPool"), "{text}");
+        assert!(text.contains("not all dependencies are resolved"), "{text}");
+    }
+
+    /// (c) A wire config that does carry the pool app still compiles: the
+    /// dependency is satisfied by the app, not by an invented default.
+    #[test]
+    fn wire_fakedns_nameserver_with_a_pool_app_still_compiles() {
+        let core = wire_encoding(WITH_POOL);
+        assert!(
+            core.app
+                .iter()
+                .any(|app| app.r#type.contains("FakeDnsPool")),
+            "the fixture must carry the pool app"
+        );
+        let wire = super::protobuf::from_bytes(&core.encode_to_vec()).unwrap();
+        assert!(wire.wire_origin);
+        let compiled = wire
+            .compile()
+            .expect("the explicit pool app satisfies the FakeDNSEngine dependency");
+        assert!(compiled.fake_dns.is_some());
+        assert!(compiled.dns.is_some());
     }
 }

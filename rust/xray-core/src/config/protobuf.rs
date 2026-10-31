@@ -131,6 +131,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Config> {
         .context("protobuf configuration cannot be represented by the native runtime")?;
     // Preserve typed wire-origin metadata; a JSON serialization round trip
     // would erase the serde-skipped distinction from source JSON aliases.
+    config.wire_origin = true;
     config.inbounds = inbounds;
     config.outbounds = outbounds;
     if let Some(geodata) = &mut config.geodata {
