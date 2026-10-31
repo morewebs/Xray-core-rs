@@ -48,7 +48,11 @@ pub(super) fn run(
     fixture: &mut Fixture,
     go: &Path,
 ) -> io::Result<()> {
-    let listener = runtime.block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+    let listener = ports::acquire("remote HTTP policy listener", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })?;
+    listener.set_nonblocking(true)?;
+    let listener = runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
     let address = listener.local_addr()?;
     let observed = Arc::new(Mutex::new(Vec::<Observed>::new()));
     let capture = Arc::clone(&observed);
@@ -154,7 +158,11 @@ fn untrusted_https(
         .map_err(io::Error::other)?;
     let settings:TlsSettings=serde_json::from_value(json!({"alpn":["http/1.1"],"certificates":[{"certificate":certificate.pem().lines().collect::<Vec<_>>(),"key":key.serialize_pem().lines().collect::<Vec<_>>()}]})).map_err(io::Error::other)?;
     let tls = Arc::new(TlsServer::new(&settings).map_err(io::Error::other)?);
-    let listener = runtime.block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+    let listener = ports::acquire("untrusted HTTPS fixture listener", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })?;
+    listener.set_nonblocking(true)?;
+    let listener = runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
     let address = listener.local_addr()?;
     let connections = Arc::new(AtomicU64::new(0));
     let requests = Arc::new(AtomicU64::new(0));

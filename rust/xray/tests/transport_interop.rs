@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::Read as _,
+    io::{self, Read as _},
     net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -48,6 +48,9 @@ const SERVICE: &str = "xray.interop.Transport";
 const FRAME_LENGTHS: [usize; 4] = [1, 8191, 65_537, 196_609];
 const TOTAL_BYTES: usize = 270_338;
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+#[path = "interop/ports.rs"]
+mod ports;
 
 #[derive(Clone, Copy, Debug)]
 enum Case {
@@ -216,8 +219,12 @@ enum PortReservation {
 impl PortReservation {
     fn for_case(case: Case) -> Result<Self> {
         Ok(match case {
-            Case::Kcp => Self::Udp(StdUdpSocket::bind(loopback())?),
-            _ => Self::Tcp(StdTcpListener::bind(loopback())?),
+            Case::Kcp => Self::Udp(ports::acquire("KCP port reservation", || {
+                StdUdpSocket::bind(loopback())
+            })?),
+            _ => Self::Tcp(ports::acquire("transport port reservation", || {
+                StdTcpListener::bind(loopback())
+            })?),
         })
     }
     fn address(&self) -> Result<SocketAddr> {
@@ -271,7 +278,12 @@ fn payloads() -> Vec<Vec<u8>> {
 }
 
 async fn start_transformer() -> Result<(SocketAddr, OwnedTask<usize>)> {
-    let listener = TcpListener::bind(loopback()).await?;
+    // Bind through the shared std retry helper, then adopt the granted listener
+    // into the runtime (`tokio::net::TcpListener::bind` is the same OS call
+    // without the retry).
+    let listener = ports::acquire("transformer listener", || StdTcpListener::bind(loopback()))?;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     let address = listener.local_addr()?;
     let task = OwnedTask::spawn(async move {
         let (mut socket, peer) = listener.accept().await?;
@@ -450,6 +462,35 @@ async fn relay_vless<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// `KcpListener` owns its UDP bind, so it cannot be routed through
+/// `ports::acquire`, which retries synchronous `std` binds. Repeat the same
+/// retryable-error classification and the same attempt budget here; otherwise
+/// the KCP cases keep the Windows excluded-port flake this module exists to
+/// remove.
+async fn bind_kcp() -> io::Result<kcp::KcpListener> {
+    let mut last_error = None;
+    for _ in 0..64 {
+        match kcp::KcpListener::bind(
+            loopback(),
+            kcp::Config::default(),
+            kcp::StreamOptions::default(),
+        )
+        .await
+        {
+            Ok(listener) => return Ok(listener),
+            Err(error) if ports::retryable(&error) => last_error = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(match last_error {
+        Some(error) => io::Error::new(
+            error.kind(),
+            format!("no bindable ephemeral KCP listener after 64 attempts: {error}"),
+        ),
+        None => io::Error::other("no bindable ephemeral KCP listener after 64 attempts"),
+    })
+}
+
 enum NativeServer {
     Kcp(kcp::KcpListener),
     Grpc(TcpListener),
@@ -457,15 +498,13 @@ enum NativeServer {
 impl NativeServer {
     async fn bind(case: Case) -> Result<Self> {
         Ok(match case {
-            Case::Kcp => Self::Kcp(
-                kcp::KcpListener::bind(
-                    loopback(),
-                    kcp::Config::default(),
-                    kcp::StreamOptions::default(),
-                )
-                .await?,
-            ),
-            _ => Self::Grpc(TcpListener::bind(loopback()).await?),
+            Case::Kcp => Self::Kcp(bind_kcp().await?),
+            _ => {
+                let listener =
+                    ports::acquire("gRPC listener", || StdTcpListener::bind(loopback()))?;
+                listener.set_nonblocking(true)?;
+                Self::Grpc(tokio::net::TcpListener::from_std(listener)?)
+            }
         })
     }
     fn address(&self) -> Result<SocketAddr> {
@@ -531,7 +570,9 @@ async fn rust_to_go(case: Case, binary: &Path, fixture: &mut Fixture) -> Result<
     let (target, transformer) = start_transformer().await?;
     let transport_port = PortReservation::for_case(case)?;
     let remote = transport_port.address()?;
-    let ready_port = StdTcpListener::bind(loopback())?;
+    let ready_port = ports::acquire("go server readiness reservation", || {
+        StdTcpListener::bind(loopback())
+    })?;
     let ready = ready_port.local_addr()?;
     let config = go_server_config(case, remote, ready, target);
     // Go cannot inherit portable listener handles; release reservations only
@@ -561,7 +602,9 @@ async fn go_to_rust(case: Case, binary: &Path, fixture: &mut Fixture) -> Result<
     let native = server.address()?;
     let (done, completed) = oneshot::channel();
     let native_task = OwnedTask::spawn(server.serve(case, target, completed));
-    let socks_port = StdTcpListener::bind(loopback())?;
+    let socks_port = ports::acquire("go client SOCKS reservation", || {
+        StdTcpListener::bind(loopback())
+    })?;
     let proxy = socks_port.local_addr()?;
     let config = go_client_config(case, native, proxy);
     drop(socks_port);

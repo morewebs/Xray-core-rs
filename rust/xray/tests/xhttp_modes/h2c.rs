@@ -74,7 +74,9 @@ fn plaintext_cli(engine: &'static str) {
     let outcome = (|| -> io::Result<()> {
         let runtime = tokio::runtime::Runtime::new()?;
         let echo = Echo::start(deadline)?;
-        let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let reserved = ports::acquire("xhttp plaintext server reservation", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
         let server = reserved.local_addr()?;
         let settings = stream_settings("stream-one", true, None);
         let config = json!({"log":{"access":"none","loglevel":"debug"},"inbounds":[{"listen":"127.0.0.1","port":server.port(),"protocol":"vless","settings":{"decryption":"none","clients":[{"id":USER_ID}]},"streamSettings":settings}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":echo.address.port()}]}}]});

@@ -64,7 +64,12 @@ async fn backend(binary: &Path, label: &str) -> Snapshot {
     let deadline = Instant::now() + CASE_TIMEOUT;
     let echo = Echo::start(deadline).unwrap();
     let reservations: Vec<_> = (0..3)
-        .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .map(|_| {
+            ports::acquire("outbound fixture reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })
+            .unwrap()
+        })
         .collect();
     let addresses: Vec<_> = reservations
         .iter()

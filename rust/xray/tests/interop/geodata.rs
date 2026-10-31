@@ -76,11 +76,20 @@ async fn backend(binary: &Path, label: &str) {
     let mut fixture = Fixture::new().unwrap();
     let path = fixture.root.join("geosite.dat");
     asset(&path, "before.geodata.test");
-    let api_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let api_listener = ports::acquire("geodata API reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let api_address = api_listener.local_addr().unwrap();
-    let dns_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dns_listener = ports::acquire("geodata DNS reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let dns_address = dns_listener.local_addr().unwrap();
-    let denied_upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let denied_upstream = ports::acquire("geodata denied-upstream reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let denied_address = denied_upstream.local_addr().unwrap();
     let config = json!({"env":{"XRAY_LOCATION_ASSET":fixture.root},"log":{"access":"none","error":"none"},
         "geodata":{"cron":"@every 1s"},"api":{"tag":"api","listen":api_address.to_string(),"services":["RoutingService"]},

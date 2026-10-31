@@ -32,6 +32,8 @@ mod geodata;
 mod handler;
 #[path = "interop/outbounds.rs"]
 mod outbounds;
+#[path = "interop/ports.rs"]
+mod ports;
 #[path = "interop/routing.rs"]
 mod routing;
 #[path = "interop/shadowsocks2022_users.rs"]
@@ -108,14 +110,23 @@ impl Fixture {
     }
 
     fn check_alive(&mut self) -> io::Result<()> {
+        let mut exited = None;
         for (label, child) in &mut self.children {
             if let Some(status) = child.try_wait()? {
-                return Err(io::Error::other(format!(
-                    "{label} exited before the exchange completed: {status}"
-                )));
+                exited = Some((label.clone(), status));
+                break;
             }
         }
-        Ok(())
+        match exited {
+            // The child's stdout/stderr were redirected to its log file; a bare
+            // exit status says nothing about why it refused to start, so carry
+            // every captured log into the error.
+            Some((label, status)) => Err(io::Error::other(format!(
+                "{label} exited before the exchange completed: {status}{}",
+                self.diagnostics()
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn wait_ready(&mut self, address: SocketAddr, deadline: Instant) -> io::Result<()> {
@@ -165,7 +176,9 @@ struct Echo {
 
 impl Echo {
     fn start(deadline: Instant) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listener = ports::acquire("echo listener", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -462,8 +475,12 @@ fn run(direction: Direction, case: Case) {
     let outcome = (|| -> io::Result<()> {
         let echo = Echo::start(deadline)?;
         // Hold distinct ephemeral reservations until each process is spawned.
-        let server_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let client_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let server_port = ports::acquire("server reservation", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
+        let client_port = ports::acquire("client reservation", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
         let server_address = server_port.local_addr()?;
         let client_address = client_port.local_addr()?;
         let (mut server_config, client_config) = configs(case, server_address, client_address);

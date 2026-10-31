@@ -30,6 +30,9 @@ const HOST: &str = "xhttp-modes.xray.test";
 const CASE_TIMEOUT: Duration = Duration::from_secs(30);
 static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 
+#[path = "interop/ports.rs"]
+mod ports;
+
 #[derive(Clone, Copy, Debug)]
 enum Direction {
     RustToGo,
@@ -135,7 +138,9 @@ struct Echo {
 
 impl Echo {
     fn start(deadline: Instant) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listener = ports::acquire("xhttp echo listener", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -388,8 +393,12 @@ fn run_with_alpn(
     let deadline = Instant::now() + CASE_TIMEOUT;
     let outcome = (|| -> io::Result<()> {
         let echo = Echo::start(deadline)?;
-        let server_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let client_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let server_port = ports::acquire("xhttp server reservation", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
+        let client_port = ports::acquire("xhttp client reservation", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
         let server_address = server_port.local_addr()?;
         let client_address = client_port.local_addr()?;
         let certificates = if secure {

@@ -150,7 +150,10 @@ fn configuration_environment_invalid_os_names_and_values_match_go() {
 #[test]
 fn configuration_environment_native_parent_death_releases_listener() {
     let mut fixture = Fixture::new().unwrap();
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reservation = ports::acquire("native parent-death reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let address = reservation.local_addr().unwrap();
     let config = json!({"env":{"XRAY_ENV_PARENT_LIFETIME":"owned-fixture"},
         "log":{"access":"none","error":"none"},

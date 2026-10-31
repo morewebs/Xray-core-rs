@@ -99,7 +99,9 @@ impl Backend {
         deadline: Instant,
         expected_prefix: Option<Vec<u8>>,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listener = ports::acquire("fallback backend listener", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
         Self::from_listener(
             listener,
             label,
@@ -231,7 +233,9 @@ fn compare(case: Case, tls: bool) {
             ("go", go.as_path()),
             ("rust", Path::new(env!("CARGO_BIN_EXE_xray"))),
         ] {
-            let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let reserved = ports::acquire("fallback server reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
             let server = reserved.local_addr()?;
             let default = Backend::start("default", 0, server, deadline)?;
             let proxy1 = Backend::start("proxy1", 1, server, deadline)?;
@@ -461,7 +465,9 @@ fn compare_unix(case: Case) {
         ] {
             let path = fixture.root.join(format!("{engine}.sock"));
             let _backend = UnixBackend::start(path.clone(), deadline)?;
-            let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let reserved = ports::acquire("Unix fallback server reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
             let server = reserved.local_addr()?;
             let (mut config, _) = configs(case, server, server);
             config["inbounds"][0]["settings"]["fallbacks"] =
@@ -628,7 +634,9 @@ fn compare_serve_alias(case: Case) {
             ("go", go.as_path()),
             ("rust", Path::new(env!("CARGO_BIN_EXE_xray"))),
         ] {
-            let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let reserved = ports::acquire("serve alias server reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
             let server = reserved.local_addr()?;
             let (mut config, _) = configs(case, server, server);
             config["log"] = json!({"loglevel":"debug"});
@@ -702,7 +710,9 @@ fn compare_service_ports(case: Case) {
             ("go", go.as_path()),
             ("rust", Path::new(env!("CARGO_BIN_EXE_xray"))),
         ] {
-            let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let reserved = ports::acquire("service port server reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
             let server = reserved.local_addr()?;
             let (mut config, _) = configs(case, server, server);
             config["inbounds"][0]["settings"]["fallbacks"] = json!([

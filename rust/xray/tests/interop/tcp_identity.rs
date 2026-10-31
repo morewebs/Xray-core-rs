@@ -82,8 +82,12 @@ fn compare(direction: Direction) {
     let deadline = Instant::now() + CASE_TIMEOUT;
     let outcome = (|| -> io::Result<()> {
         let echo = Echo::start(deadline)?;
-        let server_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let client_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let server_port = ports::acquire("TCP identity server reservation", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
+        let client_port = ports::acquire("TCP identity client reservation", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
         let server_address = server_port.local_addr()?;
         let client_address = client_port.local_addr()?;
         let (mut server, client) = configs(Case::Socks(false), server_address, client_address);

@@ -16,7 +16,9 @@ fn http_sniff_attributes_select_outbound_in_rust_and_go() {
         let mut fixture = Fixture::new().unwrap();
         let outcome = (|| -> io::Result<()> {
             let echo = Echo::start(deadline)?;
-            let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let reservation = ports::acquire("HTTP attrs reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
             let address = reservation.local_addr()?;
             let config = json!({"inbounds":[{"listen":"127.0.0.1","port":address.port(),"protocol":"socks","settings":{"auth":"noauth"},"sniffing":{"enabled":true,"destOverride":[]}}],"outbounds":[{"tag":"drop","protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","protocol":["http"],"attrs":{"X-TEST":"^Last$",":method":"^GET$",":path":"^/route\\?q=1$","user-agent":"CaseSensitive"},"outboundTag":"direct"}]}});
             drop(reservation);
@@ -81,10 +83,14 @@ fn plain_http_attributes_preserve_original_url_and_headers_in_rust_and_go() {
         let deadline = Instant::now() + CASE_TIMEOUT;
         let mut fixture = Fixture::new().unwrap();
         let outcome = (|| -> io::Result<()> {
-            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let upstream = ports::acquire("plain HTTP upstream reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
             upstream.set_nonblocking(true)?;
             let target = upstream.local_addr()?;
-            let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let reservation = ports::acquire("plain HTTP proxy reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
             let address = reservation.local_addr()?;
             let config = json!({"inbounds":[{"listen":"127.0.0.1","port":address.port(),"protocol":"http","sniffing":{"enabled":true,"destOverride":["http"]}}],"outbounds":[{"tag":"drop","protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","protocol":["http"],"attrs":{"X-TEST":"^First$",":method":"^GET$",":path":"^/a b$","user-agent":"^$"},"outboundTag":"direct"}]}});
             drop(reservation);

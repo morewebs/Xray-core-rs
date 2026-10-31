@@ -136,9 +136,18 @@ async fn backend(binary: &Path, label: &str, case: Case) -> Snapshot {
     let mut fixture = Fixture::new().unwrap();
     let deadline = Instant::now() + CASE_TIMEOUT;
     let echo = Echo::start(deadline).unwrap();
-    let server_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let client_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let api_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let server_port = ports::acquire("handler server reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
+    let client_port = ports::acquire("handler client reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
+    let api_port = ports::acquire("handler API reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let server_address = server_port.local_addr().unwrap();
     let client_address = client_port.local_addr().unwrap();
     let api_address = api_port.local_addr().unwrap();

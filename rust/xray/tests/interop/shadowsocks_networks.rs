@@ -18,7 +18,10 @@ struct UdpEcho {
 }
 impl UdpEcho {
     fn new(deadline: Instant) -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = ports::acquire("UDP-only echo socket", || {
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        })
+        .unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
@@ -68,7 +71,10 @@ fn password(case: &str) -> String {
     )
 }
 fn exchange(server: SocketAddr, echo: SocketAddr, case: &str, deadline: Instant) {
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socket = ports::acquire("UDP-only probe socket", || {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     socket
         .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
@@ -128,7 +134,10 @@ async fn backend(binary: &Path, label: &str, case: &str, dynamic: bool) {
     let echo = UdpEcho::new(deadline);
     let mut fixture = Fixture::new().unwrap();
     let server_port = super::shadowsocks_users::reserve_tcp_udp().unwrap();
-    let api_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let api_port = ports::acquire("UDP-only API reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let server = server_port.0.local_addr().unwrap();
     let api = api_port.local_addr().unwrap();
     let inbound = json!({"tag":"udp-only","listen":"127.0.0.1","port":server.port(),"protocol":"shadowsocks","settings":{"method":case,"password":password(case),"network":if dynamic {json!("UDP")} else {json!(["UDP","udp"])}}});
@@ -180,15 +189,29 @@ async fn backend(binary: &Path, label: &str, case: &str, dynamic: bool) {
             .await
             .unwrap();
         let release = Instant::now() + Duration::from_secs(2);
+        // AddrInUse is the runtime still owning the port. PermissionDenied
+        // (10013) is Windows excluding the port from every new bind and proves
+        // nothing about ownership, so only the former may be reported as
+        // retention.
+        let mut retained = false;
         loop {
-            if let Ok(socket) = UdpSocket::bind(server) {
-                drop(socket);
-                break;
+            match UdpSocket::bind(server) {
+                Ok(socket) => {
+                    drop(socket);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => retained = true,
+                Err(error) if ports::retryable(&error) => {}
+                Err(error) => panic!("probing the released UDP-only port failed: {error}"),
             }
-            assert!(
-                Instant::now() < release,
-                "RemoveInbound did not release UDP-only port"
-            );
+            if Instant::now() >= release {
+                if retained {
+                    panic!("RemoveInbound did not release UDP-only port");
+                }
+                panic!(
+                    "RemoveInbound release could not be probed: {server} is excluded from new binds, so retention was not proven"
+                );
+            }
             thread::sleep(Duration::from_millis(10));
         }
     }

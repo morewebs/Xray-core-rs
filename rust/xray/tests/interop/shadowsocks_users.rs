@@ -5,38 +5,45 @@ use tonic::transport::Channel;
 use wire::handler_service_client::HandlerServiceClient;
 use xray_proto::xray::{self as p, app::proxyman::command as wire};
 
-/// Reserve both transports together: Windows may exclude a UDP port that its
-/// TCP ephemeral allocator still offers. Keep both sockets until process launch.
+/// Reserve both transports on one port: Windows may exclude a UDP port that its
+/// TCP ephemeral allocator still offers. The exclusion ranges are long —
+/// measured at 398 consecutive UDP ports on this host — and the allocator hands
+/// out *consecutive* numbers, so retrying the whole pair on `:0` walks straight
+/// through one excluded range and exhausts any bounded attempt budget. That is
+/// the intermittent `WSAEACCES` (10013) this fixture used to report as traffic
+/// failure. Sample the dynamic range with a stride coprime to its size instead:
+/// consecutive attempts are then thousands of ports apart and cannot inherit
+/// the previous attempt's excluded neighbourhood.
 pub(super) fn reserve_tcp_udp() -> io::Result<(TcpListener, UdpSocket)> {
+    const DYNAMIC_PORTS: u32 = 16_384; // 49152..=65535
+    const STRIDE: u32 = 7_919; // coprime with DYNAMIC_PORTS
+    const ATTEMPTS: u32 = 64;
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
     let mut last_error = None;
-    for _ in 0..64 {
-        let tcp = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
+    for attempt in 0..ATTEMPTS {
+        let offset = seed.wrapping_add(attempt.wrapping_mul(STRIDE)) % DYNAMIC_PORTS;
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 49_152 + offset as u16));
+        let tcp = match TcpListener::bind(address) {
             Ok(socket) => socket,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                ) =>
-            {
+            Err(error) if ports::retryable(&error) => {
                 last_error = Some(error);
                 continue;
             }
             Err(error) => return Err(error),
         };
-        match UdpSocket::bind(tcp.local_addr()?) {
+        match UdpSocket::bind(address) {
             Ok(udp) => return Ok((tcp, udp)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                last_error = Some(error);
-            }
+            Err(error) if ports::retryable(&error) => last_error = Some(error),
             Err(error) => return Err(error),
         }
     }
-    Err(last_error.expect("every exhausted candidate recorded a bind failure"))
+    let last_error = last_error.expect("every attempt leaves either a socket or a bind error");
+    Err(io::Error::new(
+        last_error.kind(),
+        format!("no port accepted both TCP and UDP after {ATTEMPTS} attempts: {last_error}"),
+    ))
 }
 
 struct UdpEcho {
@@ -46,7 +53,10 @@ struct UdpEcho {
 }
 impl UdpEcho {
     fn start(deadline: Instant) -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = ports::acquire("UDP echo socket", || {
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        })
+        .unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
@@ -261,10 +271,16 @@ async fn backend(binary: &Path, label: &str) -> Snapshot {
     let udp_echo = UdpEcho::start(deadline);
     let mut fixture = Fixture::new().unwrap();
     let server_port = reserve_tcp_udp().unwrap();
-    let api_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let api_port = ports::acquire("API reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let server = server_port.0.local_addr().unwrap();
     let api = api_port.local_addr().unwrap();
-    let client_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client_port = ports::acquire("client reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let first_client = client_port.local_addr().unwrap();
     let (mut config, _) = configs(Case::Shadowsocks("aes-128-gcm"), server, first_client);
     config["inbounds"][0]["tag"] = json!("entry");
@@ -306,7 +322,10 @@ async fn backend(binary: &Path, label: &str) -> Snapshot {
     ];
     let mut addresses = Vec::new();
     for (index, (method, cipher)) in methods.into_iter().enumerate() {
-        let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let reserved = ports::acquire("client reservation", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })
+        .unwrap();
         let address = reserved.local_addr().unwrap();
         let (_, client_config) = configs(Case::Shadowsocks(method), server, address);
         drop(reserved);
@@ -381,14 +400,20 @@ async fn backend(binary: &Path, label: &str) -> Snapshot {
     )
     .unwrap();
     exchange(&mut active);
-    let udp_session = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let udp_session = ports::acquire("UDP session socket", || {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     udp_exchange(&udp_session, server, udp_echo.address, 1, true);
     remove(&mut client, "uSER0@eXAMPLE.test").await;
     // Go's accepted session retains its account after the live list changes.
     exchange(&mut active);
     drop(active);
     udp_exchange(&udp_session, server, udp_echo.address, 2, true);
-    let fresh_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let fresh_udp = ports::acquire("fresh UDP session socket", || {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     udp_exchange(&fresh_udp, server, udp_echo.address, 3, false);
     record(&mut client, &mut snapshot).await;
     authenticate(addresses[0], echo.address, false);
@@ -439,8 +464,12 @@ fn legacy_shadowsocks_raw_pb_empty_accounts_match_go() {
         let mut fixture = Fixture::new().unwrap();
         let outcome = (|| -> io::Result<()> {
             let echo = Echo::start(deadline)?;
-            let server_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-            let client_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let server_port = ports::acquire("server reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
+            let client_port = ports::acquire("client reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
             let server = server_port.local_addr()?;
             let client = client_port.local_addr()?;
             let (mut server_config, client_config) =
@@ -568,7 +597,9 @@ fn legacy_shadowsocks_failed_auth_drainer_matches_go() {
         let deadline = Instant::now() + CASE_TIMEOUT;
         let mut fixture = Fixture::new().unwrap();
         let result = (|| -> io::Result<()> {
-            let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let port = ports::acquire("server reservation", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            })?;
             let server = port.local_addr()?;
             let (mut config, _) = configs(Case::Shadowsocks("aes-128-gcm"), server, server);
             config["inbounds"][0]["settings"]["password"] = json!("password");

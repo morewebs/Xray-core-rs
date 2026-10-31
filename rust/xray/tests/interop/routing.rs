@@ -101,7 +101,10 @@ async fn no_route(
 async fn backend(binary: &Path, label: &str) -> Snapshot {
     let mut fixture = Fixture::new().unwrap();
     let deadline = Instant::now() + CASE_TIMEOUT;
-    let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reserved = ports::acquire("routing API reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let address = reserved.local_addr().unwrap();
     let config = json!({
         "api":{"tag":"api","listen":address.to_string(),"services":["RoutingService"]},
