@@ -2257,6 +2257,12 @@ struct XhttpJson {
     sc_max_buffered_posts: i64,
     #[serde(rename = "serverMaxHeaderBytes")]
     server_max_header_bytes: i32,
+    /// Go's `xmux` object, validated and defaulted by the same policy the
+    /// decoder and the transport itself use.
+    xmux: Option<Value>,
+    /// Go's `downloadSettings`: a nested full `StreamConfig`.
+    #[serde(rename = "downloadSettings")]
+    download_settings: Option<StreamSettings>,
 }
 
 fn xhttp_settings(value: &Value) -> Result<TypedMessage> {
@@ -2294,6 +2300,25 @@ fn xhttp_settings(value: &Value) -> Result<TypedMessage> {
         raw.server_max_header_bytes >= 0,
         "serverMaxHeaderBytes cannot be negative"
     );
+    // Go's `SplitHTTPConfig.Build` validates `xmux` (mutual exclusion, its range
+    // spellings) and materialises the all-zero defaults; the nested
+    // `downloadSettings` goes through the same StreamConfig builder as the
+    // outbound stream itself.
+    let xmux = raw
+        .xmux
+        .as_ref()
+        .map(|value| {
+            crate::transport::xhttp::xmux::Config::from_json(Some(value))
+                .context("invalid XHTTP xmux")
+                .map(|config| config.ranges())
+        })
+        .transpose()?;
+    let download = match raw.download_settings.as_ref() {
+        None => None,
+        Some(settings) => Some(stream_config(settings)?.with_context(|| {
+            "downloadSettings must select a transport (Go's builder defaults it to tcp, which its XHTTP downloader refuses)"
+        })?),
+    };
     Ok(TypedMessage::pack(
         &p::transport::internet::splithttp::Config {
             host: raw.host,
@@ -2330,8 +2355,24 @@ fn xhttp_settings(value: &Value) -> Result<TypedMessage> {
             uplink_chunk_size: range(raw.uplink_chunk_size.as_ref(), "uplinkChunkSize")?,
             sc_max_buffered_posts: raw.sc_max_buffered_posts,
             server_max_header_bytes: raw.server_max_header_bytes,
-            // The decoder rejects xmux/downloadSettings and the custom session-ID
-            // fields; they stay at their defaults.
+            xmux: xmux.map(|ranges| {
+                let pair = |range: Option<(i32, i32)>| {
+                    range.map(
+                        |(from, to)| p::transport::internet::splithttp::RangeConfig { from, to },
+                    )
+                };
+                p::transport::internet::splithttp::XmuxConfig {
+                    max_concurrency: pair(ranges.max_concurrency),
+                    max_connections: pair(ranges.max_connections),
+                    c_max_reuse_times: pair(ranges.c_max_reuse_times),
+                    h_max_request_times: pair(ranges.h_max_request_times),
+                    h_max_reusable_secs: pair(ranges.h_max_reusable_secs),
+                    h_keep_alive_period: ranges.h_keep_alive_period,
+                }
+            }),
+            download_settings: download,
+            // The decoder still refuses the custom session-ID fields; they stay
+            // at their defaults.
             ..Default::default()
         },
     ))
@@ -4222,6 +4263,144 @@ mod tests {
         );
     }
 
+    /// The `FakeDnsPoolMulti` app an encoded core config carries, as
+    /// `(ipPool, lruSize)` pairs; empty when the app is absent.
+    fn fakedns_pools(core: &p::core::Config) -> Vec<(String, i64)> {
+        core.app
+            .iter()
+            .find(|app| app.r#type == "xray.app.dns.fakedns.FakeDnsPoolMulti")
+            .map(|app| {
+                app.unpack::<p::app::dns::fakedns::FakeDnsPoolMulti>()
+                    .expect("decode the FakeDnsPoolMulti app")
+                    .pools
+                    .into_iter()
+                    .map(|pool| (pool.ip_pool, pool.lru_size))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn encoded_fakedns_pools(json: &str) -> Vec<(String, i64)> {
+        let config = Config::from_json(json).expect("parse");
+        fakedns_pools(&to_core_config(&config).expect("encode"))
+    }
+
+    #[test]
+    fn fakedns_nameserver_materialises_go_post_processing_defaults() {
+        // `FakeDNSPostProcessingStage`: both families get 198.18.0.0/15 and
+        // 2001:2::/48 with 32768 slots each.
+        assert_eq!(
+            encoded_fakedns_pools(r#"{"dns":{"servers":["fakedns"]}}"#),
+            vec![
+                ("198.18.0.0/15".to_owned(), 32768),
+                ("2001:2::/48".to_owned(), 32768),
+            ]
+        );
+        // A single-family strategy gets one 65535-slot pool; the stage's alias
+        // list is case-insensitive and spelling-tolerant.
+        for (strategy, expected) in [
+            ("UseIPv4", ("198.18.0.0/15", 65535)),
+            ("use-ip-v6", ("2001:2::/48", 65535)),
+            ("USE_IP4", ("198.18.0.0/15", 65535)),
+            ("use_ip_v6", ("2001:2::/48", 65535)),
+        ] {
+            assert_eq!(
+                encoded_fakedns_pools(&format!(
+                    r#"{{"dns":{{"queryStrategy":"{strategy}","servers":["fakedns"]}}}}"#
+                )),
+                vec![(expected.0.to_owned(), expected.1)],
+                "{strategy}"
+            );
+        }
+        // `USE_SYS` and unknown spellings keep both families.
+        for strategy in ["UseSystem", "not-a-strategy"] {
+            assert_eq!(
+                encoded_fakedns_pools(&format!(
+                    r#"{{"dns":{{"queryStrategy":"{strategy}","servers":["fakedns"]}}}}"#
+                ))
+                .len(),
+                2,
+                "{strategy}"
+            );
+        }
+        // The advanced nameserver object form names the same server, matched
+        // case-insensitively like Go's `strings.EqualFold`.
+        assert_eq!(
+            encoded_fakedns_pools(
+                r#"{"dns":{"servers":[{"address":"FakeDNS","skipFallback":true}]}}"#
+            ),
+            vec![
+                ("198.18.0.0/15".to_owned(), 32768),
+                ("2001:2::/48".to_owned(), 32768),
+            ]
+        );
+        // An explicit root `fakeDns` object wins; defaults are never merged in.
+        assert_eq!(
+            encoded_fakedns_pools(
+                r#"{"dns":{"servers":["fakedns"]},"fakeDns":[{"ipPool":"203.0.113.0/24","poolSize":8}]}"#
+            ),
+            vec![("203.0.113.0/24".to_owned(), 8)]
+        );
+        // No `fakedns` nameserver (or no DNS app) means no stage at all.
+        assert!(encoded_fakedns_pools(r#"{"dns":{"servers":["1.1.1.1"]}}"#).is_empty());
+        assert!(encoded_fakedns_pools(r#"{"outbounds":[{"protocol":"freedom"}]}"#).is_empty());
+    }
+
+    #[test]
+    fn wire_origin_fakedns_nameserver_does_not_gain_default_pools() {
+        // A protobuf carrying the `fakedns` nameserver but no
+        // `FakeDnsPoolMulti` app: Go's protobuf `core.LoadConfig` never runs
+        // the JSON stage, so the FakeDNSEngine dependency stays unresolved.
+        // Re-encoding must keep it that way instead of inventing the pool.
+        let dns = p::app::dns::Config {
+            name_server: vec![p::app::dns::NameServer {
+                address: Some(p::common::net::Endpoint {
+                    network: 3,
+                    address: Some(p::common::net::IpOrDomain {
+                        address: Some(p::common::net::ip_or_domain::Address::Domain(
+                            "fakedns".into(),
+                        )),
+                    }),
+                    port: 53,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let wire = p::core::Config {
+            app: vec![TypedMessage::pack(&dns)],
+            ..Default::default()
+        };
+        let decoded = crate::config::protobuf::from_bytes(&wire.encode_to_vec())
+            .expect("decode the wire config");
+        assert!(decoded.wire_origin);
+        assert!(decoded.fake_dns.is_none());
+
+        let encoded = to_core_config(&decoded).expect("re-encode the wire config");
+        assert!(
+            fakedns_pools(&encoded).is_empty(),
+            "a wire-origin config must not gain the JSON stage's default pools"
+        );
+        assert!(
+            encoded
+                .app
+                .iter()
+                .any(|app| app.r#type == "xray.app.dns.Config")
+        );
+
+        // The wire round trip is stable: encoding the decoded bytes again
+        // changes nothing.
+        let again = crate::config::protobuf::from_bytes(&encoded.encode_to_vec())
+            .expect("decode the re-encoded config");
+        assert!(again.wire_origin);
+        assert!(again.fake_dns.is_none());
+        assert_eq!(
+            to_bytes(&again).expect("encode"),
+            encoded.encode_to_vec(),
+            "the wire-origin protobuf round trip must be idempotent"
+        );
+    }
+
     #[test]
     fn leastload_reverse_burst_and_fakedns_roundtrip() {
         let decoded = roundtrip(
@@ -4450,10 +4629,6 @@ mod tests {
                 "keepalive",
             ),
             (
-                r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"xhttp","xhttpSettings":{"xmux":{"maxConnections":"3"}}}}]}"#,
-                "xmux",
-            ),
-            (
                 r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"xhttp","xhttpSettings":{"downloadSettings":{}}}}]}"#,
                 "downloadSettings",
             ),
@@ -4498,5 +4673,50 @@ mod tests {
         for (json, expected) in cases {
             rejection(json, expected);
         }
+    }
+
+    /// `xmux` and `downloadSettings` are now carried by the encoder with the
+    /// same shapes the decoder accepts, so a config that survives the JSON
+    /// pipeline also survives the protobuf round trip.
+    #[test]
+    fn xhttp_xmux_and_download_settings_encode_to_the_decoder_shapes() {
+        let config = Config::from_json(
+            r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"xhttp","xhttpSettings":{"path":"/up","xmux":{"maxConnections":"2-4","hKeepAlivePeriod":30},"downloadSettings":{"network":"xhttp","xhttpSettings":{"mode":"packet-up","path":"/down"}}}}}]}"#,
+        )
+        .unwrap();
+        let bytes = to_bytes(&config).unwrap();
+        let proto = p::core::Config::decode(bytes.as_slice()).unwrap();
+        let sender: p::app::proxyman::SenderConfig = proto.outbound[0]
+            .sender_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let xhttp: p::transport::internet::splithttp::Config =
+            sender.stream_settings.as_ref().unwrap().transport_settings[0]
+                .settings
+                .as_ref()
+                .unwrap()
+                .unpack()
+                .unwrap();
+        let xmux = xhttp.xmux.expect("xmux encoded");
+        assert_eq!(xmux.max_connections.unwrap().to, 4);
+        assert_eq!(xmux.h_keep_alive_period, 30);
+        let download = xhttp.download_settings.expect("downloadSettings encoded");
+        assert_eq!(download.protocol_name, "splithttp");
+        assert_eq!(download.transport_settings.len(), 1);
+
+        let decoded = crate::config::protobuf::from_bytes(&bytes).unwrap();
+        let xhttp_settings = decoded.outbounds[0]
+            .stream_settings
+            .xhttp_settings
+            .clone()
+            .expect("xhttpSettings survives the decode");
+        let native = crate::transport::xhttp::Config::from_json(&xhttp_settings).unwrap();
+        assert_eq!(native.xmux().ranges().max_connections, Some((2, 4)));
+        assert_eq!(
+            native.download().unwrap().mode(),
+            crate::transport::xhttp::Mode::PacketUp
+        );
     }
 }

@@ -367,3 +367,20 @@ paired_cases!(
     go_protobuf_routing_webhook_loads_in_rust,
     ROUTING_WEBHOOK
 );
+
+// A `fakedns` nameserver with no root `fakeDns` object: Go's `Build` runs
+// `PostProcessConfigureFile`, whose only stage synthesises the default pools,
+// so the marshaled config carries a `FakeDnsPoolMulti` app. The encoder must
+// write it too, or both runtimes reject the result with an unresolved
+// FakeDNSEngine dependency.
+const FAKEDNS_DEFAULT_POOL: &str = r#"{
+    "log":{"access":"none","error":"none"},
+    "dns":{"servers":["fakedns","1.1.1.1"]},
+    "inbounds":[{"listen":"127.0.0.1","port":10800,"tag":"entry","protocol":"socks","settings":{}}],
+    "outbounds":[{"tag":"direct","protocol":"freedom"}]
+}"#;
+paired_cases!(
+    rust_protobuf_fakedns_default_pool_loads_in_go,
+    go_protobuf_fakedns_default_pool_loads_in_rust,
+    FAKEDNS_DEFAULT_POOL
+);
