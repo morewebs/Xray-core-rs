@@ -238,6 +238,13 @@ pub struct Config {
     session_table: String,
     /// Go's `sessionIDLength` Int32Range, ordered; nil normalizes to 0..0.
     session_length: Option<(i32, i32)>,
+    /// Client TLS settings carried from the outbound stream settings by the
+    /// transport layer. Only the HTTP/3 path needs them; `None` for server-side
+    /// and library-only configs.
+    client_tls: Option<crate::transport::tls::TlsSettings>,
+    /// Compiled `quicParams` (Go's nil defaults when absent), carried by the
+    /// transport layer for the HTTP/3 connector.
+    quic: crate::transport::finalmask::QuicParams,
 }
 
 impl Config {
@@ -485,6 +492,8 @@ impl Config {
             download,
             session_table,
             session_length,
+            client_tls: None,
+            quic: crate::transport::finalmask::QuicParams::default(),
         };
         validate_header("Host", &config.host)?;
         for key in [
@@ -510,9 +519,30 @@ impl Config {
         &self.xmux
     }
 
-    /// The nested `downloadSettings` stream used for the downlink, if any.
+    /// Go's `downloadSettings` stream used for the downlink, if any.
     pub fn download(&self) -> Option<&Config> {
         self.download.as_deref()
+    }
+
+    /// Attach the outbound stream-layer state the HTTP/3 connector needs. The
+    /// `xhttpSettings` surface does not carry TLS or `quicParams`; the transport
+    /// layer supplies Go's `streamSettings` TLS/quic params at compile time.
+    pub fn with_transport_settings(
+        mut self,
+        tls: Option<crate::transport::tls::TlsSettings>,
+        quic: crate::transport::finalmask::QuicParams,
+    ) -> Self {
+        self.client_tls = tls;
+        self.quic = quic;
+        self
+    }
+
+    pub fn client_tls(&self) -> Option<&crate::transport::tls::TlsSettings> {
+        self.client_tls.as_ref()
+    }
+
+    pub fn quic(&self) -> &crate::transport::finalmask::QuicParams {
+        &self.quic
     }
 
     /// Go `Config.GenerateSessionID`: a random identifier drawn from the
@@ -2720,6 +2750,7 @@ mod tests {
 
 pub mod download;
 pub mod http2;
+pub mod http3;
 #[cfg(test)]
 mod streaming_tests;
 pub mod xmux;

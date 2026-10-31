@@ -630,14 +630,21 @@ impl StreamSettings {
             let mut settings: crate::transport::tls::TlsSettings =
                 serde_json::from_value(self.tls_settings.clone().unwrap_or_else(empty_object))
                     .context("invalid TLS settings")?;
-            if self.network == "grpc" || self.network == "masque" {
+            if self.network == "grpc" {
                 if settings.alpn.is_empty() {
                     settings.alpn.push("h2".into());
                 }
                 ensure!(
                     settings.alpn.iter().all(|protocol| protocol == "h2"),
-                    "gRPC/MASQUE TLS requires h2-only ALPN"
+                    "gRPC TLS requires h2-only ALPN"
                 );
+            } else if self.network == "masque" {
+                // Go sets NextProtocol only when the JSON `alpn` list is present
+                // and non-empty (infra/conf/transport_security.go), and its
+                // masque dialer selects HTTP/2 only when the list has h2 and
+                // not h3 — every other list, including an absent one, takes the
+                // QUIC/HTTP/3 branch. So the config layer neither injects nor
+                // restricts ALPN here; the transport owns the selection.
             } else if xhttp.is_some() {
                 // XHTTP selects its HTTP version from the original ALPN list.
                 // Empty TLS ALPN uses the source default h2/http1 offer; retain
@@ -756,7 +763,16 @@ impl StreamSettings {
             } else {
                 None
             },
-            xhttp,
+            // XHTTP over HTTP/3 builds its own QUIC endpoint, so it needs the
+            // compiled TLS settings and QUIC parameters. Attach them whenever
+            // TLS is configured — the only way Go selects the h3 path is
+            // exactly `["h3"]` in tlsSettings.alpn.
+            xhttp: match xhttp {
+                Some(config) if tls.is_some() => {
+                    Some(config.with_transport_settings(tls.clone(), self.quic_params()?))
+                }
+                other => other,
+            },
             websocket: self.websocket()?,
             httpupgrade: self.httpupgrade()?,
             grpc: self.grpc()?,

@@ -255,6 +255,10 @@ impl InboundTransport {
             } else {
                 false
             };
+            anyhow::ensure!(
+                metadata.alpn != b"h3",
+                "native XHTTP HTTP/3 inbound is not implemented; remove h3 from the inbound ALPN list (the source serves it over QUIC)"
+            );
             if metadata.alpn == b"h2" || plaintext_h2 {
                 let server = xhttp::http2::Server::handshake(stream, xhttp.config()).await?;
                 return Ok(AcceptedTransport::XhttpH2(server));
@@ -357,11 +361,31 @@ impl OutboundTransport {
                     .as_ref()
                     .map_or("1.1", tls::TlsClient::xhttp_version)
             };
-            anyhow::ensure!(version != "3", "native XHTTP HTTP/3 is not implemented");
             anyhow::ensure!(
                 version != "2" || config.mode() == xhttp::Mode::StreamOne,
                 "native XHTTP HTTP/2 packet-up/stream-up is not implemented"
             );
+            if version == "3" {
+                // Go decides HTTP/3 from `tlsSettings.alpn == ["h3"]` and never
+                // refuses a mode for it: the same handler serves packet-up,
+                // stream-up and stream-one over QUIC.
+                let tls = config.client_tls().cloned().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "native XHTTP HTTP/3 requires the compiled tlsSettings and quicParams; the stream layer did not supply them"
+                    )
+                })?;
+                let server_name = if self.server_name.is_empty() {
+                    destination.address.to_string()
+                } else {
+                    self.server_name.clone()
+                };
+                let remote = format!("{}:{}", destination.address, destination.port);
+                let connector = xhttp::http3::connector(remote, server_name, &tls, config.quic())?;
+                return Ok((
+                    xhttp::http3::connect(config.clone(), connector).await?,
+                    std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                ));
+            }
             let require_h2 = version == "2";
             let authority = if self.server_name.is_empty() {
                 destination.to_string()
