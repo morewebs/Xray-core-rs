@@ -19,6 +19,7 @@ use prost::Message;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::dns::fakedns::FakeDnsSettings;
 use crate::proto::xray::{self as p, common::serial::TypedMessage};
 use crate::router::{PortSpec as RulePortSpec, RoutingConfig, RuleConfig};
 
@@ -129,10 +130,10 @@ pub fn to_core_config(config: &Config) -> Result<p::core::Config> {
             },
         ));
     }
-    if let Some(value) = &config.fake_dns {
+    if let Some(settings) = post_processed_fake_dns(config)? {
         app.push(TypedMessage::pack(
             &p::app::dns::fakedns::FakeDnsPoolMulti {
-                pools: value
+                pools: settings
                     .pools
                     .iter()
                     .map(|pool| p::app::dns::fakedns::FakeDnsPool {
@@ -167,6 +168,64 @@ pub fn to_core_config(config: &Config) -> Result<p::core::Config> {
 /// Marshal to the bytes the `xray convert pb` command writes.
 pub fn to_bytes(config: &Config) -> Result<Vec<u8>> {
     Ok(to_core_config(config)?.encode_to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Go's configure-file post-processing
+// ---------------------------------------------------------------------------
+
+/// The root `fakeDns` object Go's `Build` would emit, including the defaults
+/// its post-processing stage synthesises.
+///
+/// `conf.Config.Build` runs `PostProcessConfigureFile` before it assembles
+/// `core.Config` (`infra/conf/xray.go:546`), and `xray convert pb` writes the
+/// result of `Build` (`core.LoadConfig` for a non-protobuf input). At the
+/// pinned revision exactly one stage is registered - `"FakeDNS"` at
+/// `infra/conf/init.go:4` - whose `Process` (`infra/conf/fakedns.go:73`)
+/// creates the default pools when a `fakedns` DNS server is configured and the
+/// root `fakeDns` object is absent: one pool per enabled family, 32768 slots
+/// each, or a single 65535-slot pool when the DNS query strategy narrows the
+/// families. Without it the marshaled config has a `fakedns` nameserver and no
+/// `FakeDnsPoolMulti` app, and both runtimes reject the result with an
+/// unresolved `FakeDNSEngine` dependency.
+///
+/// A configuration decoded from protobuf (`Config::wire_origin`) never runs the
+/// JSON pipeline: Go's protobuf `core.LoadConfig` unmarshals a `core.Config`
+/// and hands it straight to `core.New`. Re-encoding such a config therefore
+/// must not invent a pool the wire did not carry, so the stage is skipped and
+/// the decoded root object (usually absent) is returned unchanged.
+fn post_processed_fake_dns(config: &Config) -> Result<Option<FakeDnsSettings>> {
+    if config.wire_origin || config.fake_dns.is_some() {
+        return Ok(config.fake_dns.clone());
+    }
+    let Some(value) = &config.dns else {
+        return Ok(None);
+    };
+    let dns: crate::dns::app::DnsAppConfig =
+        serde_json::from_value(value.clone()).context("DNS app configuration")?;
+    let uses_fakedns = dns.servers.iter().any(|server| match server {
+        crate::dns::app::NameServerConfig::Address(address) => {
+            address.eq_ignore_ascii_case("fakedns")
+        }
+        crate::dns::app::NameServerConfig::Options(options) => {
+            options.address.eq_ignore_ascii_case("fakedns")
+        }
+    });
+    if !uses_fakedns {
+        return Ok(None);
+    }
+    // `FakeDNSPostProcessingStage`'s family selection: the IPv4-only and
+    // IPv6-only query-strategy aliases narrow the default pools; every other
+    // strategy (including `USE_SYS` and unknown spellings) keeps both
+    // families. The alias set is the stage's own list.
+    let (ipv4, ipv6) = match dns.query_strategy.to_ascii_lowercase().as_str() {
+        "useip4" | "useipv4" | "use_ip4" | "use_ipv4" | "use_ip_v4" | "use-ip4" | "use-ipv4"
+        | "use-ip-v4" => (true, false),
+        "useip6" | "useipv6" | "use_ip6" | "use_ipv6" | "use_ip_v6" | "use-ip6" | "use-ipv6"
+        | "use-ip-v6" => (false, true),
+        _ => (true, true),
+    };
+    Ok(Some(FakeDnsSettings::defaults(ipv4, ipv6)))
 }
 
 // ---------------------------------------------------------------------------
