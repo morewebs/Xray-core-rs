@@ -310,12 +310,12 @@ fn hash_output(bytes: &[u8]) -> Result<String> {
 }
 
 pub(super) fn hash_file(path: &Path, out: &mut impl Write) -> Result<()> {
-    match fs::read(path)
-        .map_err(anyhow::Error::from)
-        .and_then(|bytes| hash_output(&bytes))
-    {
-        Ok(text) => out.write_all(text.as_bytes())?,
-        Err(error) => writeln!(out, "{error:#}")?,
+    match fs::read(path) {
+        Err(error) => writeln!(out, "{}", super::go_os_error(path, &error))?,
+        Ok(bytes) => match hash_output(&bytes) {
+            Ok(text) => out.write_all(text.as_bytes())?,
+            Err(error) => writeln!(out, "{error:#}")?,
+        },
     }
     Ok(())
 }

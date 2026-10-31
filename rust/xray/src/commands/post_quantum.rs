@@ -51,7 +51,7 @@ fn mlkem_public(seed: [u8; 64]) -> Vec<u8> {
 
 pub(super) fn mlkem768(input: &str) -> Result<String> {
     let Some(seed) = input_seed::<64>(input)? else {
-        return Ok("Invalid length ML-KEM-768 seed.\n".into());
+        return Ok("Invalid length of ML-KEM-768 seed.\n".into());
     };
     let client = mlkem_public(seed);
     Ok(format!(
@@ -64,7 +64,7 @@ pub(super) fn mlkem768(input: &str) -> Result<String> {
 
 pub(super) fn mldsa65(input: &str) -> Result<String> {
     let Some(seed) = input_seed::<32>(input)? else {
-        return Ok("Invalid length ML-DSA-65 seed.\n".into());
+        return Ok("Invalid length of ML-DSA-65 seed.\n".into());
     };
     let key = SigningKey::<MlDsa65>::from_seed(&seed.into());
     Ok(format!(
@@ -138,9 +138,12 @@ mod tests {
         for input in ["!", "A", "AA", "not a seed", "AAAA=", "////"] {
             assert_eq!(
                 mlkem768(input).unwrap(),
-                "Invalid length ML-KEM-768 seed.\n"
+                "Invalid length of ML-KEM-768 seed.\n"
             );
-            assert_eq!(mldsa65(input).unwrap(), "Invalid length ML-DSA-65 seed.\n");
+            assert_eq!(
+                mldsa65(input).unwrap(),
+                "Invalid length of ML-DSA-65 seed.\n"
+            );
         }
         assert_eq!(
             input_seed::<32>(&URL_SAFE_NO_PAD.encode([0; 31])).unwrap(),

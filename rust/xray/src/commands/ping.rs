@@ -189,8 +189,9 @@ async fn probe(
 }
 
 pub(super) async fn run(domain_with_port: &str, ip: &str, out: &mut impl Write) -> Result<()> {
-    writeln!(out, "TLS ping:  {domain_with_port}")?;
+    // Go validates the missing domain before printing anything.
     let (domain, port) = target(domain_with_port)?;
+    writeln!(out, "TLS ping:  {domain_with_port}")?;
     let address = if ip.is_empty() {
         tokio::net::lookup_host((domain.as_str(), port))
             .await

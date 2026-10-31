@@ -19,12 +19,13 @@ use tonic::{
 
 use xray_core::{
     api::wire::{self, stats_service_client::StatsServiceClient},
-    proto::xray::app::log::command::{
-        RestartLoggerRequest, logger_service_client::LoggerServiceClient,
-    },
-    proto::xray::app::router::command::{
-        AddRuleRequest, ListRuleRequest, RemoveRuleRequest,
-        routing_service_client::RoutingServiceClient,
+    proto::xray::app::{
+        log::command::{RestartLoggerRequest, logger_service_client::LoggerServiceClient},
+        proxyman::command::handler_service_client::HandlerServiceClient,
+        router::command::{
+            AddRuleRequest, GetBalancerInfoRequest, ListRuleRequest, OverrideBalancerTargetRequest,
+            RemoveRuleRequest, routing_service_client::RoutingServiceClient,
+        },
     },
 };
 
@@ -38,6 +39,12 @@ pub enum ApiCommand {
     /// Retrieve system statistics.
     #[command(name = "statssys")]
     StatsSys(ConnectionArgs),
+    /// Retrieve balancer information.
+    #[command(name = "bi")]
+    BalancerInfo(BalancerInfoArgs),
+    /// Override the selection target of a balancer.
+    #[command(name = "bo")]
+    BalancerOverride(BalancerOverrideArgs),
     /// Retrieve the online count for a user's email.
     #[command(name = "statsonline")]
     StatsOnline(OnlineArgs),
@@ -62,18 +69,36 @@ pub enum ApiCommand {
     /// Add inbounds from config files (their `inbounds` fields).
     #[command(name = "adi")]
     AddInbounds(AddInboundsArgs),
+    /// Add outbounds from config files (their `outbounds` fields).
+    #[command(name = "ado")]
+    AddOutbounds(AddOutboundsArgs),
     /// Remove inbounds by tag, or by the tags a config file carries.
     #[command(name = "rmi")]
     RemoveInbounds(RemoveInboundsArgs),
+    /// Remove outbounds by tag, or by the tags a config file carries.
+    #[command(name = "rmo")]
+    RemoveOutbounds(RemoveOutboundsArgs),
     /// List the running inbounds.
     #[command(name = "lsi")]
     ListInbounds(ListInboundsArgs),
+    /// List the running outbounds.
+    #[command(name = "lso")]
+    ListOutbounds(ConnectionArgs),
+    /// Add users to inbounds from config files.
+    #[command(name = "adu")]
+    AddInboundUsers(AddInboundUsersArgs),
+    /// Remove users from an inbound by tag.
+    #[command(name = "rmu")]
+    RemoveInboundUsers(RemoveInboundUsersArgs),
     /// Retrieve inbound user(s) by tag, optionally by email.
     #[command(name = "inbounduser")]
     InboundUser(InboundUserArgs),
     /// Retrieve the user count of an inbound.
     #[command(name = "inboundusercount")]
     InboundUserCount(InboundUserCountArgs),
+    /// Block connections by source IP address.
+    #[command(name = "sib")]
+    SourceIpBlock(SourceIpBlockArgs),
     /// Preserve an explicit unsupported-service diagnostic for other commands.
     #[command(external_subcommand)]
     Unsupported(Vec<String>),
@@ -84,7 +109,17 @@ pub struct AddInboundsArgs {
     #[command(flatten)]
     pub connection: ConnectionArgs,
     /// Config files whose `inbounds` fields carry the handlers (stdin with `-`).
-    #[arg(required = true)]
+    #[arg(default_value = "", num_args = 0..)]
+    pub configs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct AddOutboundsArgs {
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+    /// Config files whose `outbounds` fields carry the handlers (stdin when
+    /// absent, like the source CLI).
+    #[arg(default_value = "", num_args = 0..)]
     pub configs: Vec<String>,
 }
 
@@ -92,8 +127,19 @@ pub struct AddInboundsArgs {
 pub struct RemoveInboundsArgs {
     #[command(flatten)]
     pub connection: ConnectionArgs,
-    /// An inbound tag, or a config file whose inbound tags to remove.
-    #[arg(required = true)]
+    /// An inbound tag, or a config file whose inbound tags to remove; absent
+    /// reads the outbounds-style document from stdin like the source CLI.
+    #[arg(default_value = "", num_args = 0..)]
+    pub targets: Vec<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct RemoveOutboundsArgs {
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+    /// An outbound tag, or a config file whose outbound tags to remove; absent
+    /// reads the document from stdin like the source CLI.
+    #[arg(default_value = "", num_args = 0..)]
     pub targets: Vec<String>,
 }
 
@@ -102,8 +148,74 @@ pub struct ListInboundsArgs {
     #[command(flatten)]
     pub connection: ConnectionArgs,
     /// Print only the inbound tags.
-    #[arg(long, default_value_t = false)]
+    #[arg(long = "isOnlyTags", default_value_t = false, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
     pub is_only_tags: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct AddInboundUsersArgs {
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+    /// Config files whose `inbounds` fields carry the users.
+    #[arg(default_value = "", num_args = 0..)]
+    pub configs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct RemoveInboundUsersArgs {
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+    /// The inbound tag.
+    #[arg(long, default_value = "")]
+    pub tag: String,
+    /// The user emails to remove.
+    #[arg(default_value = "")]
+    pub emails: Vec<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct BalancerInfoArgs {
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+    /// Balancer tags; Go queries only the first one (all when absent).
+    #[arg(default_value = "")]
+    pub balancers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct BalancerOverrideArgs {
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+    /// The balancer tag (`-b` in the source CLI).
+    #[arg(short = 'b', long = "balancer", default_value = "")]
+    pub balancer: String,
+    /// Remove the existing override (`-r` in the source CLI).
+    #[arg(short = 'r', long = "remove", default_value_t = false)]
+    pub remove: bool,
+    /// The outbound tag to pin; unused with `-remove`.
+    #[arg(default_value = "")]
+    pub target: String,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct SourceIpBlockArgs {
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+    /// The inbound tag.
+    #[arg(long, default_value = "")]
+    pub inbound: String,
+    /// The outbound tag.
+    #[arg(long, default_value = "")]
+    pub outbound: String,
+    /// The ruleTag written into the generated rule.
+    #[arg(long, default_value = "sourceIpBlock")]
+    pub ruletag: String,
+    /// Remove the ruleTag before adding the new rule.
+    #[arg(long, default_value_t = false)]
+    pub reset: bool,
+    /// Source IPs (stdin with `-`).
+    #[arg(default_value = "")]
+    pub ips: Vec<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -143,8 +255,8 @@ pub struct AddRulesArgs {
     /// Append after the existing rules instead of prepending.
     #[arg(long, default_value_t = false)]
     pub append: bool,
-    /// Config files whose `routing` fields carry the rules (stdin with `-`).
-    #[arg(required = true)]
+    /// Config files whose `routing` fields carry the rules (stdin when absent).
+    #[arg(default_value = "", num_args = 0..)]
     pub configs: Vec<String>,
 }
 
@@ -227,23 +339,107 @@ impl ApiCommand {
             Self::AddRules(args) => &args.connection,
             Self::ListInbounds(args) => &args.connection,
             Self::AddInbounds(args) => &args.connection,
+            Self::AddOutbounds(args) => &args.connection,
             Self::RemoveInbounds(args) => &args.connection,
+            Self::RemoveOutbounds(args) => &args.connection,
+            Self::ListOutbounds(args) => args,
+            Self::AddInboundUsers(args) => &args.connection,
+            Self::RemoveInboundUsers(args) => &args.connection,
+            Self::BalancerInfo(args) => &args.connection,
+            Self::BalancerOverride(args) => &args.connection,
+            Self::SourceIpBlock(args) => &args.connection,
             Self::InboundUser(args) => &args.connection,
             Self::InboundUserCount(args) => &args.connection,
             Self::Unsupported(args) => {
                 let name = args.first().map(String::as_str).unwrap_or("");
-                let service = match name {
-                    "ado" | "rmo" | "lso" | "adu" | "rmu" => "HandlerService",
-                    "bi" | "bo" | "sib" => "RoutingService",
-                    "observatory" | "outboundstatus" => {
-                        "ObservatoryService with a real observation provider"
-                    }
-                    _ => bail!("unsupported API command {name:?}"),
-                };
-                bail!(
-                    "API command {name:?} requires {service}; this CLI integration is not implemented"
-                );
+                return Err(crate::UsageError {
+                    text: format!(
+                        "xray api {name}: unknown command\nRun 'xray help api' for usage.\n"
+                    ),
+                    code: 2,
+                }
+                .into());
             }
+        })
+    }
+
+    /// The stdout lines Go's source commands print before dialing, plus their
+    /// pre-dial validation. They must survive a failed connection attempt.
+    fn prelude(&self) -> Result<Option<String>> {
+        Ok(match self {
+            Self::BalancerInfo(args) => {
+                let tag = args
+                    .balancers
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                tag.is_empty().then(|| "set balancer tag\n".to_owned())
+            }
+            Self::AddInbounds(args) if !args.configs.is_empty() => {
+                // Go loads and decodes every config before dialing.
+                for config_path in &args.configs {
+                    preload_document(config_path)?;
+                }
+                None
+            }
+            Self::AddOutbounds(args) if !args.configs.is_empty() => {
+                let mut outbounds = 0usize;
+                for config_path in &args.configs {
+                    let document = preload_document(config_path)?;
+                    outbounds += document
+                        .get("outbounds")
+                        .and_then(|value| value.as_array())
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                }
+                if outbounds == 0 {
+                    bail!("no valid outbound found");
+                }
+                None
+            }
+            Self::AddInboundUsers(args) if !args.configs.is_empty() => {
+                for config_path in &args.configs {
+                    preload_document(config_path)?;
+                }
+                None
+            }
+            Self::AddInbounds(args) if args.configs.is_empty() => {
+                Some("reading from stdin:\n".into())
+            }
+            Self::AddOutbounds(args) if args.configs.is_empty() => {
+                Some("Reading from STDIN\n".into())
+            }
+            Self::AddRules(args) if args.configs.is_empty() => Some("reading from stdin:\n".into()),
+            Self::RemoveInbounds(args) => {
+                if args.targets.is_empty() {
+                    Some("reading from stdin:\n".into())
+                } else {
+                    let mut tags = Vec::new();
+                    let mut stdin = false;
+                    for target in &args.targets {
+                        if target == "stdin:" || target == "-" {
+                            stdin = true;
+                            continue;
+                        }
+                        tags.extend(document_tags(target, "inbounds", false)?);
+                    }
+                    if tags.is_empty() && !stdin {
+                        bail!("no inbound to remove");
+                    }
+                    if stdin {
+                        None
+                    } else {
+                        Some(format!("removing inbounds: [{}]\n", tags.join(" ")))
+                    }
+                }
+            }
+            Self::RemoveOutbounds(args) if args.targets.is_empty() => {
+                Some("reading from stdin:\n".into())
+            }
+            Self::SourceIpBlock(args) if args.ips.is_empty() => {
+                Some("reading from stdin:\n".into())
+            }
+            _ => None,
         })
     }
 
@@ -268,21 +464,25 @@ impl ApiCommand {
 pub async fn execute(command: ApiCommand) -> Result<String> {
     command.validate()?;
     let args = command.connection()?;
-    ensure!(
-        args.timeout > 0,
-        "failed to dial {}: deadline exceeded",
-        args.server
-    );
+    ensure!(args.timeout > 0, "failed to dial {}", args.server);
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(args.timeout as u64))
         .context("API timeout exceeds the platform's supported range")?;
+    // Go prints these lines before dialing; keep them visible even when the
+    // connection then fails.
+    if let Some(text) = command.prelude()? {
+        use std::io::Write as _;
+        let mut out = std::io::stdout();
+        out.write_all(text.as_bytes())?;
+        out.flush()?;
+    }
     execute_at(command, deadline).await
 }
 
 /// One config-format routing rule (`routing.rules[i]`) → the proto
-/// `RoutingRule` TypedMessage AddRule carries. Domain/ip entries keep the
-/// config spelling; the service's matcher parser handles them on arrival.
-fn rule_to_typed_message(rule: &Value) -> Result<xray_proto::xray::common::serial::TypedMessage> {
+/// `RoutingRule` AddRule carries. Domain/ip entries keep the config spelling;
+/// the service's matcher parser handles them on arrival.
+fn rule_to_proto(rule: &Value) -> Result<xray_proto::xray::app::router::RoutingRule> {
     use xray_proto::xray::app::router::{RoutingRule, routing_rule::TargetTag};
     use xray_proto::xray::common::geodata::{
         Cidr, CidrRule, Domain, DomainRule, IpRule, domain_rule::Value as DomainValue,
@@ -423,6 +623,7 @@ fn rule_to_typed_message(rule: &Value) -> Result<xray_proto::xray::common::seria
         source_ip: rule
             .get("sourceIP")
             .or_else(|| rule.get("sourceIp"))
+            .or_else(|| rule.get("source"))
             .and_then(|value| value.as_array())
             .map(|items| {
                 items
@@ -443,9 +644,17 @@ fn rule_to_typed_message(rule: &Value) -> Result<xray_proto::xray::common::seria
     if let Some(tag) = target_tag {
         proto_rule.target_tag = Some(tag);
     }
-    Ok(xray_proto::xray::common::serial::TypedMessage {
-        r#type: "type.googleapis.com/xray.app.router.RoutingRule".to_owned(),
-        value: prost::Message::encode_to_vec(&proto_rule),
+    Ok(proto_rule)
+}
+
+/// Go's `adrules`/`sib` send a `xray.app.router.Config` TypedMessage that
+/// contains the rules; the service rejects a bare `RoutingRule`.
+fn rules_to_typed_message(
+    rules: Vec<xray_proto::xray::app::router::RoutingRule>,
+) -> xray_proto::xray::common::serial::TypedMessage {
+    xray_proto::xray::common::serial::TypedMessage::pack(&xray_proto::xray::app::router::Config {
+        rule: rules,
+        ..Default::default()
     })
 }
 
@@ -483,7 +692,7 @@ async fn connect(server: &str, deadline: Instant) -> Result<Channel> {
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
-            .with_context(|| format!("failed to dial {server}: deadline exceeded"))?;
+            .with_context(|| format!("failed to dial {server}"))?;
         match timeout_at(
             deadline,
             endpoint.clone().connect_timeout(remaining).connect(),
@@ -494,7 +703,7 @@ async fn connect(server: &str, deadline: Instant) -> Result<Channel> {
             Ok(Err(_)) => {
                 sleep_until((Instant::now() + Duration::from_millis(50)).min(deadline)).await;
             }
-            Err(_) => bail!("failed to dial {server}: deadline exceeded"),
+            Err(_) => bail!("failed to dial {server}"),
         }
     }
 }
@@ -671,58 +880,67 @@ async fn execute_at(command: ApiCommand, deadline: Instant) -> Result<String> {
         }
         ApiCommand::AddRules(args) => {
             let mut client = RoutingServiceClient::new(channel);
-            let mut added = 0usize;
-            for config_path in &args.configs {
-                let raw = if config_path == "-" {
-                    use std::io::Read;
-                    let mut buffer = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut buffer)
-                        .context("cannot read the rule configuration from stdin")?;
-                    buffer
-                } else {
-                    std::fs::read_to_string(config_path).with_context(|| {
-                        format!("cannot read the rule configuration {config_path}")
-                    })?
-                };
-                let document: serde_json::Value = serde_json::from_str(&raw)
-                    .with_context(|| format!("invalid rule configuration {config_path}"))?;
+            let mut output = String::new();
+            let configs = if args.configs.is_empty() {
+                vec!["stdin:".to_owned()]
+            } else {
+                args.configs.clone()
+            };
+            for config_path in &configs {
+                let document = preload_document(config_path)?;
                 let routing = document
                     .get("routing")
                     .context("failed to add routing rule: config did not have \"routing\" field")?;
                 let rules = routing
                     .get("rules")
                     .and_then(|rules| rules.as_array())
-                    .context("the routing field carries no rules")?;
+                    .cloned()
+                    .unwrap_or_default();
+                // Go builds one router Config per file and sends one AddRule
+                // with all of that file's rules (replacement keeps them all).
+                let mut proto_rules = Vec::with_capacity(rules.len());
                 for rule in rules {
-                    let typed = rule_to_typed_message(rule)
-                        .with_context(|| format!("invalid rule in {config_path}"))?;
-                    rpc(
-                        deadline,
-                        "failed to perform AddRule",
-                        client.add_rule(request(
-                            AddRuleRequest {
-                                config: Some(typed),
-                                should_append: args.append,
-                            },
-                            deadline,
-                        )?),
-                    )
-                    .await?;
-                    added += 1;
+                    proto_rules.push(
+                        rule_to_proto(&rule)
+                            .with_context(|| format!("invalid rule in {config_path}"))?,
+                    );
                 }
+                rpc(
+                    deadline,
+                    "failed to perform AddRule",
+                    client.add_rule(request(
+                        AddRuleRequest {
+                            config: Some(rules_to_typed_message(proto_rules)),
+                            should_append: args.append,
+                        },
+                        deadline,
+                    )?),
+                )
+                .await?;
+                output.push_str(&format_json(object(BTreeMap::new()))?);
             }
-            let _ = added;
-            object(BTreeMap::new())
+            if output.is_empty() {
+                output.push_str(&format_json(object(BTreeMap::new()))?);
+            }
+            return Ok(output);
         }
         ApiCommand::AddInbounds(args) => {
-            use xray_proto::xray::app::proxyman::command::{
-                AddInboundRequest, handler_service_client::HandlerServiceClient,
-            };
+            use xray_proto::xray::app::proxyman::command::AddInboundRequest;
             let mut client = HandlerServiceClient::new(channel);
-            for config_path in &args.configs {
+            let mut output = String::new();
+            let configs = if args.configs.is_empty() {
+                vec!["stdin:".to_owned()]
+            } else {
+                args.configs.clone()
+            };
+            for config_path in &configs {
                 let inbounds = read_inbounds(config_path)?;
                 for inbound in inbounds {
+                    let tag = inbound
+                        .get("tag")
+                        .and_then(|tag| tag.as_str())
+                        .unwrap_or_default();
+                    output.push_str(&format!("adding: {tag}\n"));
                     let handler = inbound_to_handler(&inbound)
                         .with_context(|| format!("invalid inbound in {config_path}"))?;
                     rpc(
@@ -736,45 +954,40 @@ async fn execute_at(command: ApiCommand, deadline: Instant) -> Result<String> {
                         )?),
                     )
                     .await?;
+                    output.push_str(&format_json(object(BTreeMap::new()))?);
                 }
             }
-            object(BTreeMap::new())
+            return Ok(output);
         }
         ApiCommand::RemoveInbounds(args) => {
             use xray_proto::xray::app::proxyman::command::{
                 RemoveInboundRequest, handler_service_client::HandlerServiceClient,
             };
             let mut client = HandlerServiceClient::new(channel);
-            for target in &args.targets {
-                // A readable config file contributes its inbound tags; every
-                // other argument is a tag itself, exactly like the source.
-                let tags = match std::fs::read_to_string(target) {
-                    Ok(raw) => serde_json::from_str::<Value>(&raw)
-                        .with_context(|| format!("invalid inbound configuration {target}"))?
-                        .get("inbounds")
-                        .and_then(|inbounds| inbounds.as_array())
-                        .map(|inbounds| {
-                            inbounds
-                                .iter()
-                                .filter_map(|inbound| {
-                                    inbound.get("tag").and_then(|tag| tag.as_str())
-                                })
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default(),
-                    Err(_) => vec![target.clone()],
-                };
-                for tag in tags {
-                    rpc(
-                        deadline,
-                        "failed to perform RemoveInbound",
-                        client.remove_inbound(request(RemoveInboundRequest { tag }, deadline)?),
-                    )
-                    .await?;
-                }
+            let mut output = String::new();
+            let targets = if args.targets.is_empty() {
+                vec!["stdin:".to_owned()]
+            } else {
+                args.targets.clone()
+            };
+            let mut tags = Vec::new();
+            for target in &targets {
+                tags.extend(document_tags(target, "inbounds", true)?);
             }
-            object(BTreeMap::new())
+            if tags.is_empty() {
+                bail!("no inbound to remove");
+            }
+            for tag in tags {
+                output.push_str(&format!("removing: {tag}\n"));
+                rpc(
+                    deadline,
+                    "failed to perform RemoveInbound",
+                    client.remove_inbound(request(RemoveInboundRequest { tag }, deadline)?),
+                )
+                .await?;
+                output.push_str(&format_json(object(BTreeMap::new()))?);
+            }
+            return Ok(output);
         }
         ApiCommand::ListInbounds(args) => {
             use xray_proto::xray::app::proxyman::command::{
@@ -809,6 +1022,319 @@ async fn execute_at(command: ApiCommand, deadline: Instant) -> Result<String> {
                 fields.insert("inbounds".into(), Value::Array(inbounds));
                 fields
             })
+        }
+        ApiCommand::ListOutbounds(_) => {
+            use xray_proto::xray::app::proxyman::command::ListOutboundsRequest;
+            let mut client = HandlerServiceClient::new(channel);
+            let response = rpc(
+                deadline,
+                "failed to list outbounds",
+                client.list_outbounds(request(ListOutboundsRequest {}, deadline)?),
+            )
+            .await?;
+            let outbounds = response
+                .into_inner()
+                .outbounds
+                .into_iter()
+                .map(|outbound| {
+                    object({
+                        let mut fields = Object::new();
+                        text(&mut fields, "tag", outbound.tag);
+                        fields
+                    })
+                })
+                .collect::<Vec<_>>();
+            object({
+                let mut fields = Object::new();
+                fields.insert("outbounds".into(), Value::Array(outbounds));
+                fields
+            })
+        }
+        ApiCommand::AddOutbounds(args) => {
+            use xray_proto::xray::app::proxyman::command::AddOutboundRequest;
+            let mut client = HandlerServiceClient::new(channel);
+            let mut output = String::new();
+            let mut added = 0usize;
+            let configs = if args.configs.is_empty() {
+                vec!["stdin:".to_owned()]
+            } else {
+                args.configs.clone()
+            };
+            for config_path in &configs {
+                let document = preload_document(config_path)?;
+                let outbounds = document
+                    .get("outbounds")
+                    .and_then(|outbounds| outbounds.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for outbound in outbounds {
+                    let tag = outbound
+                        .get("tag")
+                        .and_then(|tag| tag.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    output.push_str(&format!("adding: {tag}\n"));
+                    let fragment = serde_json::json!({ "outbounds": [outbound] }).to_string();
+                    let config = xray_core::Config::from_json(&fragment)
+                        .with_context(|| format!("failed to decode {config_path}"))?;
+                    let core = xray_core::config::protobuf_encode::to_core_config(&config)?;
+                    for handler in core.outbound {
+                        rpc(
+                            deadline,
+                            "failed to add outbound",
+                            client.add_outbound(request(
+                                AddOutboundRequest {
+                                    outbound: Some(handler),
+                                },
+                                deadline,
+                            )?),
+                        )
+                        .await?;
+                        output.push_str(&format_json(object(BTreeMap::new()))?);
+                        added += 1;
+                    }
+                }
+            }
+            if added == 0 {
+                bail!("no valid outbound found");
+            }
+            return Ok(output);
+        }
+        ApiCommand::RemoveOutbounds(args) => {
+            use xray_proto::xray::app::proxyman::command::RemoveOutboundRequest;
+            let mut client = HandlerServiceClient::new(channel);
+            let mut output = String::new();
+            let targets = if args.targets.is_empty() {
+                vec!["stdin:".to_owned()]
+            } else {
+                args.targets.clone()
+            };
+            let mut tags = Vec::new();
+            for target in &targets {
+                tags.extend(document_tags(target, "outbounds", true)?);
+            }
+            if tags.is_empty() {
+                bail!("no outbound to remove");
+            }
+            for tag in tags {
+                output.push_str(&format!("removing: {tag}\n"));
+                rpc(
+                    deadline,
+                    "failed to remove outbound",
+                    client.remove_outbound(request(RemoveOutboundRequest { tag }, deadline)?),
+                )
+                .await?;
+                output.push_str(&format_json(object(BTreeMap::new()))?);
+            }
+            return Ok(output);
+        }
+        ApiCommand::AddInboundUsers(args) => {
+            use xray_proto::xray::app::proxyman::command::{
+                AddUserOperation, AlterInboundRequest, handler_service_client::HandlerServiceClient,
+            };
+            let mut client = HandlerServiceClient::new(channel);
+            let mut output = String::new();
+            let mut success = 0usize;
+            for config_path in &args.configs {
+                let document = preload_document(config_path)?;
+                let inbounds = document
+                    .get("inbounds")
+                    .and_then(|inbounds| inbounds.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for inbound in inbounds {
+                    let tag = inbound
+                        .get("tag")
+                        .and_then(|tag| tag.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    if tag.is_empty() {
+                        continue;
+                    }
+                    output.push_str(&format!("processing inbound: {tag}\n"));
+                    let fragment = serde_json::json!({ "inbounds": [inbound] }).to_string();
+                    let built = xray_core::Config::from_json(&fragment).and_then(|config| {
+                        xray_core::config::protobuf_encode::to_core_config(&config)
+                    });
+                    let core = match built {
+                        Ok(core) => core,
+                        Err(error) => {
+                            output.push_str(&format!("failed to build config: {error:#}\n"));
+                            continue;
+                        }
+                    };
+                    for handler in core.inbound {
+                        let users = match inbound_users(&handler) {
+                            Ok(users) => users,
+                            Err(message) => {
+                                output.push_str(&format!("{message}\n"));
+                                continue;
+                            }
+                        };
+                        for user in users {
+                            if user.email.is_empty() {
+                                continue;
+                            }
+                            output.push_str(&format!("add user: {}\n", user.email));
+                            let operation = xray_proto::xray::common::serial::TypedMessage::pack(
+                                &AddUserOperation { user: Some(user) },
+                            );
+                            match rpc(
+                                deadline,
+                                "failed to perform AlterInbound",
+                                client.alter_inbound(request(
+                                    AlterInboundRequest {
+                                        tag: tag.clone(),
+                                        operation: Some(operation),
+                                    },
+                                    deadline,
+                                )?),
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    output.push_str("result: ok\n");
+                                    success += 1;
+                                }
+                                Err(error) => output.push_str(&format!("{error}\n")),
+                            }
+                        }
+                    }
+                }
+            }
+            output.push_str(&format!("Added {success} user(s) in total.\n"));
+            return Ok(output);
+        }
+        ApiCommand::RemoveInboundUsers(args) => {
+            use xray_proto::xray::app::proxyman::command::{
+                AlterInboundRequest, RemoveUserOperation,
+            };
+            ensure!(!args.tag.is_empty(), "inbound tag not specified");
+            let mut client = HandlerServiceClient::new(channel);
+            let mut output = String::new();
+            let mut success = 0usize;
+            for email in &args.emails {
+                output.push_str(&format!("remove user: {email}\n"));
+                let operation =
+                    xray_proto::xray::common::serial::TypedMessage::pack(&RemoveUserOperation {
+                        email: email.clone(),
+                    });
+                match rpc(
+                    deadline,
+                    "failed to perform AlterInbound",
+                    client.alter_inbound(request(
+                        AlterInboundRequest {
+                            tag: args.tag.clone(),
+                            operation: Some(operation),
+                        },
+                        deadline,
+                    )?),
+                )
+                .await
+                {
+                    Ok(_) => success += 1,
+                    Err(error) => output.push_str(&format!("{error}\n")),
+                }
+            }
+            output.push_str(&format!("Removed {success} user(s) in total.\n"));
+            return Ok(output);
+        }
+        ApiCommand::BalancerInfo(args) => {
+            let mut output = String::new();
+            let tag = match args.balancers.first() {
+                Some(tag) if !tag.is_empty() => tag.clone(),
+                _ => {
+                    // The pre-dial marker is printed by prelude().
+                    String::new()
+                }
+            };
+            let mut client = RoutingServiceClient::new(channel);
+            let response = rpc(
+                deadline,
+                "failed to get health information",
+                client.get_balancer_info(request(GetBalancerInfoRequest { tag }, deadline)?),
+            )
+            .await?;
+            let balancer = response.into_inner().balancer.unwrap_or_default();
+            if args.connection.json {
+                let value = balancer_json(&balancer);
+                output.push_str(&format_json(value)?);
+            } else {
+                output.push_str(&balancer_table(&balancer));
+            }
+            return Ok(output);
+        }
+        ApiCommand::BalancerOverride(args) => {
+            ensure!(!args.balancer.is_empty(), "balancer tag not specified");
+            let mut client = RoutingServiceClient::new(channel);
+            let target = if args.remove {
+                String::new()
+            } else {
+                args.target.clone()
+            };
+            rpc(
+                deadline,
+                "failed to perform balancer health checks",
+                client.override_balancer_target(request(
+                    OverrideBalancerTargetRequest {
+                        balancer_tag: args.balancer.clone(),
+                        target,
+                    },
+                    deadline,
+                )?),
+            )
+            .await?;
+            object(BTreeMap::new())
+        }
+        ApiCommand::SourceIpBlock(args) => {
+            let mut output = String::new();
+            let ips = if args.ips.is_empty() {
+                vec!["stdin:".to_owned()]
+            } else {
+                args.ips.clone()
+            };
+            let inbound_tags = if args.inbound.is_empty() {
+                Vec::new()
+            } else {
+                vec![args.inbound.clone()]
+            };
+            let rule = serde_json::json!({
+                "ruleTag": args.ruletag,
+                "inboundTag": inbound_tags,
+                "outboundTag": args.outbound,
+                "source": ips,
+            });
+            let proto_rule = rule_to_proto(&rule).context("failed to build conf")?;
+            let typed = rules_to_typed_message(vec![proto_rule]);
+            let mut client = RoutingServiceClient::new(channel);
+            if args.reset {
+                rpc(
+                    deadline,
+                    "failed to perform RemoveRule",
+                    client.remove_rule(request(
+                        RemoveRuleRequest {
+                            rule_tag: args.ruletag.clone(),
+                        },
+                        deadline,
+                    )?),
+                )
+                .await?;
+                output.push_str(&format_json(object(BTreeMap::new()))?);
+            }
+            rpc(
+                deadline,
+                "failed to perform AddRule",
+                client.add_rule(request(
+                    AddRuleRequest {
+                        config: Some(typed),
+                        should_append: true,
+                    },
+                    deadline,
+                )?),
+            )
+            .await?;
+            output.push_str(&format_json(object(BTreeMap::new()))?);
+            return Ok(output);
         }
         ApiCommand::InboundUser(args) => {
             use xray_proto::xray::app::proxyman::command::{
@@ -1086,26 +1612,152 @@ fn format_json(value: Value) -> Result<String> {
 // (plain TCP or TLS receivers, and the protocols the decoder carries).
 // ---------------------------------------------------------------------------
 
-/// Read one config file (or `-` for stdin) and return its `inbounds` array.
-fn read_inbounds(config_path: &str) -> Result<Vec<Value>> {
-    let raw = if config_path == "-" {
+/// One config document read from a path, `-`, or `stdin:` (Go's `loadArg`).
+/// Remote HTTP(S) sources are not fetched by this native loader.
+fn read_document_text(path: &str) -> Result<String> {
+    if path == "-" || path == "stdin:" {
         use std::io::Read;
         let mut buffer = String::new();
         std::io::stdin()
             .read_to_string(&mut buffer)
-            .context("cannot read the inbound configuration from stdin")?;
-        buffer
-    } else {
-        std::fs::read_to_string(config_path)
-            .with_context(|| format!("cannot read the inbound configuration {config_path}"))?
+            .context("cannot read the configuration from stdin")?;
+        return Ok(buffer);
+    }
+    ensure!(
+        !path.starts_with("http://") && !path.starts_with("https://"),
+        "remote HTTP configuration sources are not supported by the native loader"
+    );
+    std::fs::read_to_string(path).map_err(|error| {
+        anyhow::anyhow!(
+            "failed to load {path}: {}",
+            crate::commands::go_os_error(std::path::Path::new(path), &error)
+        )
+    })
+}
+
+/// Read and decode one config document before dialing, with Go's messages:
+/// "failed to load <arg>: open <path>: ..." and "failed to decode <arg>: ...".
+fn preload_document(path: &str) -> Result<Value> {
+    let raw = read_document_text(path)?;
+    serde_json::from_str(&raw).with_context(|| format!("failed to decode {path}"))
+}
+
+/// Go's `extractInboundUsers`: users are read from the built inbound's typed
+/// proxy settings for the five protocols that carry them.
+fn inbound_users(
+    handler: &xray_proto::xray::core::InboundHandlerConfig,
+) -> std::result::Result<Vec<xray_proto::xray::common::protocol::User>, String> {
+    let Some(proxy) = &handler.proxy_settings else {
+        return Ok(Vec::new());
     };
-    let document: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("invalid inbound configuration {config_path}"))?;
-    document
+    let type_url = proxy
+        .r#type
+        .trim_start_matches('/')
+        .trim_start_matches("type.googleapis.com/");
+    match type_url {
+        "xray.proxy.vmess.inbound.Config" => proxy
+            .unpack::<xray_proto::xray::proxy::vmess::inbound::Config>()
+            .map(|config| config.user)
+            .map_err(|error| format!("failed to get inbound instance: {error}")),
+        "xray.proxy.vless.inbound.Config" => proxy
+            .unpack::<xray_proto::xray::proxy::vless::inbound::Config>()
+            .map(|config| config.users)
+            .map_err(|error| format!("failed to get inbound instance: {error}")),
+        "xray.proxy.trojan.ServerConfig" => proxy
+            .unpack::<xray_proto::xray::proxy::trojan::ServerConfig>()
+            .map(|config| config.users)
+            .map_err(|error| format!("failed to get inbound instance: {error}")),
+        "xray.proxy.shadowsocks.ServerConfig" => proxy
+            .unpack::<xray_proto::xray::proxy::shadowsocks::ServerConfig>()
+            .map(|config| config.users)
+            .map_err(|error| format!("failed to get inbound instance: {error}")),
+        "xray.proxy.shadowsocks_2022.MultiUserServerConfig" => proxy
+            .unpack::<xray_proto::xray::proxy::shadowsocks_2022::MultiUserServerConfig>()
+            .map(|config| config.users)
+            .map_err(|error| format!("failed to get inbound instance: {error}")),
+        _ => Err("unsupported inbound type".to_owned()),
+    }
+}
+
+/// Go's `showBalancerInfo` table: four-space index rows, `%-4d` index and a
+/// 14-column value.
+fn balancer_table(balancer: &xray_proto::xray::app::router::command::BalancerMsg) -> String {
+    let mut output = String::new();
+    if let Some(override_info) = &balancer.r#override {
+        output.push_str("  - Selecting Override:\n");
+        output.push_str(&format!("    {:<4}{:<14}\n", 1, override_info.target));
+    }
+    output.push_str("  - Selects:\n");
+    if let Some(principle) = &balancer.principle_target {
+        for (index, tag) in principle.tag.iter().enumerate() {
+            output.push_str(&format!("    {:<4}{:<14}\n", index + 1, tag));
+        }
+    }
+    output
+}
+
+/// The `-json` form of `GetBalancerInfoResponse`, in the reflection-JSON
+/// spelling used by the other API commands.
+fn balancer_json(balancer: &xray_proto::xray::app::router::command::BalancerMsg) -> Value {
+    let mut fields = Object::new();
+    if let Some(override_info) = &balancer.r#override {
+        fields.insert(
+            "override".into(),
+            object(BTreeMap::from([(
+                "target".to_owned(),
+                Value::String(override_info.target.clone()),
+            )])),
+        );
+    }
+    if let Some(principle) = &balancer.principle_target
+        && !principle.tag.is_empty()
+    {
+        fields.insert(
+            "principleTarget".into(),
+            object(BTreeMap::from([(
+                "tag".to_owned(),
+                Value::Array(principle.tag.iter().cloned().map(Value::String).collect()),
+            )])),
+        );
+    }
+    object(BTreeMap::from([("balancer".to_owned(), object(fields))]))
+}
+
+/// The `tag` values of one config document's `key` array, or the argument
+/// itself when it is not a readable configuration (Go's `rmi`/`rmo`).
+fn document_tags(target: &str, key: &str, read_stdin: bool) -> Result<Vec<String>> {
+    if (target == "stdin:" || target == "-") && !read_stdin {
+        return Ok(Vec::new());
+    }
+    match read_document_text(target) {
+        Ok(raw) => {
+            let document: Value =
+                serde_json::from_str(&raw).with_context(|| format!("failed to decode {target}"))?;
+            Ok(document
+                .get(key)
+                .and_then(|items| items.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("tag").and_then(|tag| tag.as_str()))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default())
+        }
+        Err(_) => Ok(vec![target.to_owned()]),
+    }
+}
+
+/// Read one config file (or `-`/`stdin:` for stdin) and return its `inbounds` array.
+fn read_inbounds(config_path: &str) -> Result<Vec<Value>> {
+    let document = preload_document(config_path)?;
+    // A document without inbounds contributes nothing, as in the source.
+    Ok(document
         .get("inbounds")
         .and_then(|inbounds| inbounds.as_array())
         .cloned()
-        .context("the configuration carries no inbounds")
+        .unwrap_or_default())
 }
 
 /// One PEM block's DER bytes from a list of JSON certificate lines.
@@ -1725,20 +2377,22 @@ mod tests {
             .to_string(),
             "-all and -email are mutually exclusive"
         );
-        for (name, expected) in [
-            ("ado", "HandlerService"),
-            ("bi", "RoutingService"),
-            ("observatory", "real observation provider"),
-        ] {
-            let command = TestCli::try_parse_from(["api", name, "--server=not-a-server"])
-                .unwrap()
-                .command;
-            assert!(
-                command
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains(expected)
+        // The formerly rejected commands are implemented; only names outside
+        // the source CLI remain Go's unknown-command diagnostic (exit 2).
+        for name in ["ado", "bi", "bo", "rmo", "lso", "adu", "rmu", "sib"] {
+            let command = TestCli::try_parse_from(["api", name]).unwrap().command;
+            assert!(command.validate().is_ok(), "{name} must parse and validate");
+        }
+        for name in ["observatory", "outboundstatus", "bogus"] {
+            let command = TestCli::try_parse_from(["api", name]).unwrap().command;
+            let error = command.validate().unwrap_err();
+            let usage = error
+                .downcast_ref::<crate::UsageError>()
+                .expect("a Go unknown-command usage error");
+            assert_eq!(usage.code, 2);
+            assert_eq!(
+                usage.text,
+                format!("xray api {name}: unknown command\nRun 'xray help api' for usage.\n")
             );
         }
         assert!(endpoint("https://example.com:443").is_err());
@@ -1864,6 +2518,163 @@ mod tests {
         assert_eq!(value["ips"][""], 0);
         assert_eq!(value["ips"]["192.0.2.1"], -1);
         assert!(value.get("name").is_none());
+    }
+
+    #[test]
+    fn balancer_table_and_json_match_the_go_shapes() {
+        use xray_proto::xray::app::router::command::{
+            BalancerMsg, OverrideInfo, PrincipleTargetInfo,
+        };
+        let balancer = BalancerMsg {
+            r#override: Some(OverrideInfo {
+                target: "direct".into(),
+            }),
+            principle_target: Some(PrincipleTargetInfo {
+                tag: vec!["a".into(), "bb".into()],
+            }),
+        };
+        assert_eq!(
+            balancer_table(&balancer),
+            "  - Selecting Override:\n    1   direct        \n  - Selects:\n    1   a             \n    2   bb            \n"
+        );
+        let value = balancer_json(&balancer);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "balancer": {
+                    "override": {"target": "direct"},
+                    "principleTarget": {"tag": ["a", "bb"]},
+                }
+            })
+        );
+        // Zero values are omitted, as Go's reflection JSON is.
+        let empty = BalancerMsg::default();
+        assert_eq!(balancer_table(&empty), "  - Selects:\n");
+        assert_eq!(balancer_json(&empty), serde_json::json!({"balancer": {}}));
+    }
+
+    #[test]
+    fn adu_reads_users_from_the_built_inbound_surface() {
+        let document = serde_json::json!({
+            "inbounds": [{
+                "tag": "vless-in",
+                "listen": "127.0.0.1",
+                "port": 10086,
+                "protocol": "vless",
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": "example", "email": "a@b"}]
+                }
+            }]
+        });
+        let config = xray_core::Config::from_json(&document.to_string()).unwrap();
+        let core = xray_core::config::protobuf_encode::to_core_config(&config).unwrap();
+        let users = inbound_users(&core.inbound[0]).unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].email, "a@b");
+        // Protocols that cannot carry config users report Go's message.
+        let handler = xray_proto::xray::core::InboundHandlerConfig {
+            tag: "plain".into(),
+            receiver_settings: None,
+            proxy_settings: Some(xray_proto::xray::common::serial::TypedMessage::pack(
+                &xray_proto::xray::proxy::http::ServerConfig::default(),
+            )),
+        };
+        assert_eq!(
+            inbound_users(&handler).unwrap_err(),
+            "unsupported inbound type"
+        );
+    }
+
+    #[test]
+    fn sib_rule_carries_source_and_the_router_config_envelope() {
+        let rule = serde_json::json!({
+            "ruleTag": "sourceIpBlock",
+            "inboundTag": ["socks"],
+            "outboundTag": "blocked",
+            "source": ["1.2.3.4", "10.0.0.0/8"],
+        });
+        let proto_rule = rule_to_proto(&rule).unwrap();
+        assert_eq!(proto_rule.rule_tag, "sourceIpBlock");
+        assert_eq!(proto_rule.inbound_tag, ["socks"]);
+        assert_eq!(proto_rule.source_ip.len(), 2);
+        // Go sends an xray.app.router.Config TypedMessage, not a bare rule.
+        let typed = rules_to_typed_message(vec![proto_rule]);
+        assert_eq!(typed.r#type, "xray.app.router.Config");
+        let decoded = typed
+            .unpack::<xray_proto::xray::app::router::Config>()
+            .unwrap();
+        assert_eq!(decoded.rule.len(), 1);
+        assert_eq!(
+            rule_to_proto(&serde_json::json!({
+                "sourceIP": ["192.0.2.1"],
+                "outboundTag": "blocked"
+            }))
+            .unwrap()
+            .source_ip
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn new_api_commands_accept_the_go_flag_spellings() {
+        use std::ffi::OsString;
+        let parse = |args: Vec<&str>| {
+            let argv: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            TestCli::try_parse_from(crate::normalize_arguments(argv))
+        };
+        for args in [
+            vec!["xray", "bi", "pool"],
+            vec!["xray", "bo", "-b", "pool", "direct"],
+            vec!["xray", "bo", "-b", "pool", "-r"],
+            vec!["xray", "ado", "c1.json"],
+            vec!["xray", "rmo", "tag"],
+            vec!["xray", "lso"],
+            vec!["xray", "adu", "c1.json"],
+            vec!["xray", "rmu", "-tag", "in", "a@b"],
+            vec![
+                "xray",
+                "sib",
+                "-outbound",
+                "blocked",
+                "-inbound",
+                "socks",
+                "1.2.3.4",
+            ],
+            vec!["xray", "lsi", "--isOnlyTags=true"],
+        ] {
+            assert!(parse(args.clone()).is_ok(), "rejected {args:?}");
+        }
+        let command = parse(vec!["xray", "lsi", "--isOnlyTags=true"])
+            .unwrap()
+            .command;
+        assert!(matches!(
+            command,
+            ApiCommand::ListInbounds(ListInboundsArgs {
+                is_only_tags: true,
+                ..
+            })
+        ));
+        let command = parse(vec!["xray", "rmu", "-tag", "in", "a@b"])
+            .unwrap()
+            .command;
+        assert!(matches!(
+            command,
+            ApiCommand::RemoveInboundUsers(RemoveInboundUsersArgs { ref tag, ref emails, .. })
+                if tag == "in" && emails == &["a@b".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn remote_document_sources_are_named_not_fetched() {
+        assert!(
+            read_document_text("https://example.com/config.json")
+                .unwrap_err()
+                .to_string()
+                .contains("remote HTTP configuration sources")
+        );
+        assert!(read_document_text("missing-file.json").is_err());
     }
 
     struct MeasuredSystem;
@@ -2139,7 +2950,8 @@ mod tests {
         }))
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("deadline exceeded"));
+        // Go's zero timeout fails during dialing with its plain message.
+        assert_eq!(error.to_string(), format!("failed to dial {address}"));
     }
 
     #[test]

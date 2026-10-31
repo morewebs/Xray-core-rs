@@ -34,7 +34,11 @@ pub enum Command {
     /// Generate an ML-DSA-65 signing seed and REALITY verification key.
     Mldsa65(SeedArgs),
     /// Generate VLESS decryption/encryption configuration pairs.
-    Vlessenc,
+    Vlessenc {
+        /// Go's command ignores trailing positional arguments.
+        #[arg(hide = true, num_args = 0.., value_name = "ARG")]
+        rest: Vec<String>,
+    },
     /// TLS certificate, ECH, certificate hash, and handshake utilities.
     Tls {
         #[command(subcommand)]
@@ -64,7 +68,8 @@ pub enum TlsCommand {
     Ping {
         #[arg(long, default_value = "")]
         ip: String,
-        domain: String,
+        /// Go validates the missing domain itself ("domain not specified").
+        domain: Option<String>,
     },
 }
 
@@ -112,14 +117,13 @@ pub fn execute_to(command: Command, out: &mut impl Write) -> Result<()> {
             out.write_all(output.as_bytes())?;
         }
         Command::Convert { command } => {
-            let output = convert::execute(command)?;
-            out.write_all(output.as_bytes())?;
+            convert::execute_to(&command, out)?;
         }
         Command::Mlkem768(args) => {
             out.write_all(post_quantum::mlkem768(&args.input)?.as_bytes())?
         }
         Command::Mldsa65(args) => out.write_all(post_quantum::mldsa65(&args.input)?.as_bytes())?,
-        Command::Vlessenc => out.write_all(post_quantum::vlessenc()?.as_bytes())?,
+        Command::Vlessenc { .. } => out.write_all(post_quantum::vlessenc()?.as_bytes())?,
         Command::Tls { command } => match command {
             TlsCommand::Cert(args) => certificate::generate(&args, out)?,
             TlsCommand::Ech(args) => out.write_all(ech::run(&args)?.as_bytes())?,
@@ -127,10 +131,21 @@ pub fn execute_to(command: Command, out: &mut impl Write) -> Result<()> {
             TlsCommand::Ping { ip, domain } => tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(ping::run(&domain, &ip, out))?,
+                .block_on(ping::run(domain.as_deref().unwrap_or_default(), &ip, out))?,
         },
     }
     Ok(())
+}
+
+/// Go's `os.PathError` text for a file operation: "open <path>: <message>".
+/// The native `io::Error` Display appends " (os error N)", which Go does not.
+pub(crate) fn go_os_error(path: &std::path::Path, error: &std::io::Error) -> String {
+    let text = error.to_string();
+    let text = match text.find(" (os error ") {
+        Some(index) => text[..index].to_owned(),
+        None => text,
+    };
+    format!("open {}: {text}", path.display())
 }
 
 /// Go's PEM writer uses 64-column base64 and a final LF. In particular the
@@ -203,7 +218,13 @@ mod tests {
             TestCli::try_parse_from(["xray", "vlessenc"])
                 .unwrap()
                 .command,
-            Command::Vlessenc
+            Command::Vlessenc { .. }
+        ));
+        assert!(matches!(
+            TestCli::try_parse_from(["xray", "vlessenc", "extra"])
+                .unwrap()
+                .command,
+            Command::Vlessenc { .. }
         ));
         let cli = TestCli::try_parse_from([
             "xray",
@@ -241,7 +262,39 @@ mod tests {
         };
         assert_eq!(ech.server_name, "example.com");
         assert!(!ech.pem);
-        assert!(TestCli::try_parse_from(["xray", "tls", "ping"]).is_err());
+        // `tls ping` accepts the missing domain and fails in the command, as Go
+        // does ("domain not specified"), not in the argument parser.
+        assert!(TestCli::try_parse_from(["xray", "tls", "ping"]).is_ok());
+        assert!(matches!(
+            TestCli::try_parse_from(["xray", "tls", "ping"])
+                .unwrap()
+                .command,
+            Command::Tls {
+                command: TlsCommand::Ping { domain: None, .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn convert_json_accepts_a_missing_input_like_go() {
+        // Go checks `Flag.NArg() < 1` inside the command ("empty input list");
+        // the parser must not reject it first.
+        assert!(matches!(
+            TestCli::try_parse_from(["xray", "convert", "json"])
+                .unwrap()
+                .command,
+            Command::Convert {
+                command: convert::ConvertCommand::Json { input: None, .. }
+            }
+        ));
+        assert!(matches!(
+            TestCli::try_parse_from(["xray", "convert", "pb", "-t"])
+                .unwrap()
+                .command,
+            Command::Convert {
+                command: convert::ConvertCommand::Protobuf { r#type: true, .. }
+            }
+        ));
     }
 
     #[test]
@@ -254,6 +307,6 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        assert_eq!(out, b"Invalid length ML-KEM-768 seed.\n");
+        assert_eq!(out, b"Invalid length of ML-KEM-768 seed.\n");
     }
 }

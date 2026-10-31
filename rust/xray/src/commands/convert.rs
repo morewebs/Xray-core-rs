@@ -11,9 +11,12 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use clap::{Args, Subcommand};
-use prost_reflect::{DescriptorPool, DynamicMessage};
+use prost_reflect::{DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor};
 use serde_json::Value;
-use std::{io::Read as _, path::PathBuf};
+use std::{
+    io::Read as _,
+    path::{Path, PathBuf},
+};
 
 /// The pool built once from the full descriptor set the proto crate embeds.
 fn pool() -> Result<DescriptorPool> {
@@ -40,8 +43,9 @@ pub enum ConvertCommand {
         /// Insert the `_TypedMessage_` type annotation into the output.
         #[arg(short = 't', long)]
         r#type: bool,
-        /// The TypedMessage file (JSON: {"type", "value"}).
-        input: String,
+        /// The TypedMessage file (JSON: {"type", "value"}); absent is Go's
+        /// "empty input list" error.
+        input: Option<String>,
     },
     /// Merge JSON configs and encode a core.Config protobuf.
     #[command(name = "pb")]
@@ -54,30 +58,68 @@ pub enum ConvertCommand {
         /// Show the merged config as JSON (debugging only).
         #[arg(short = 'd', long)]
         debug: bool,
+        /// Inject type information into the debug output.
+        #[arg(short = 't', long)]
+        r#type: bool,
         /// The JSON config files to merge.
         configs: Vec<String>,
     },
 }
 
+/// Go's `json.Encoder` with `SetIndent("", "    ")` followed by `Println`.
+fn pretty4(value: &Value) -> Result<String> {
+    let pretty = serde_json::to_string_pretty(value)?;
+    let mut output = String::new();
+    for line in pretty.lines() {
+        let spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+        output.extend(std::iter::repeat_n(' ', spaces));
+        output.push_str(line);
+        output.push('\n');
+    }
+    Ok(output
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029"))
+}
+
+#[cfg(test)]
 pub fn execute(command: ConvertCommand) -> Result<String> {
+    let mut out = Vec::new();
+    execute_to(&command, &mut out)?;
+    String::from_utf8(out).context("convert output is not valid UTF-8")
+}
+
+pub fn execute_to(command: &ConvertCommand, out: &mut impl std::io::Write) -> Result<()> {
     match command {
         ConvertCommand::Json { r#type, input } => {
-            let raw = read_input(&input)?;
+            let input = input.as_deref().context("empty input list")?;
+            let raw = read_input(input)?;
             let typed: TypedMessageFile = serde_json::from_str(&raw)
                 .with_context(|| format!("failed to unmarshal the TypedMessage from {input}"))?;
-            let json = typed_message_to_json(&typed, r#type)?;
-            Ok(format!("{}\n", serde_json::to_string_pretty(&json)?))
+            let json = typed_message_to_json(&typed, *r#type)?;
+            out.write_all(pretty4(&json)?.as_bytes())?;
+            Ok(())
         }
         ConvertCommand::Protobuf {
             merged_config_stdin,
             out_pb_file,
             debug,
+            r#type,
             configs,
         } => {
-            // Go: -outpbfile or -debug must be present, and at least one
-            // config input.
-            let out_pb_file = out_pb_file.filter(|file| !file.is_empty());
-            if out_pb_file.is_none() && !debug {
+            // Go prints this line before loading anything, and rejects an
+            // output path whose extension is a configuration format.
+            let out_pb_file = out_pb_file.as_deref().filter(|file| !file.is_empty());
+            if let Some(file) = out_pb_file {
+                match Path::new(file).extension().and_then(|ext| ext.to_str()) {
+                    None | Some("pb" | "protobuf") => {
+                        // The re-executed child prints its own copy.
+                        if !*merged_config_stdin {
+                            writeln!(out, "Output ProtoBuf file is  {file}")?;
+                        }
+                    }
+                    Some(_) => bail!("-outpbfile followed by a possible original config."),
+                }
+            } else if !*debug {
                 bail!("-outpbfile not specified");
             }
             if configs.is_empty() && !merged_config_stdin {
@@ -86,7 +128,7 @@ pub fn execute(command: ConvertCommand) -> Result<String> {
             // Load and merge: later files merge over earlier, inbounds and
             // outbounds matched by tag (the loader's merge, Go's
             // core.LoadConfig).
-            let loaded = if merged_config_stdin {
+            let loaded = if *merged_config_stdin {
                 crate::config_environment::receive(true)?.0
             } else {
                 crate::config_loader::load_runtime(&crate::config_loader::LoadOptions {
@@ -101,10 +143,10 @@ pub fn execute(command: ConvertCommand) -> Result<String> {
                 "pb".into(),
                 "--merged-config-stdin".into(),
             ];
-            if let Some(path) = &out_pb_file {
+            if let Some(path) = out_pb_file {
                 child_args.extend(["--outpbfile".into(), path.into()]);
             }
-            if debug {
+            if *debug {
                 child_args.push("--debug".into());
             }
             if let Some(child) = crate::config_environment::reexecute(&loaded, &child_args, true)? {
@@ -114,8 +156,8 @@ pub fn execute(command: ConvertCommand) -> Result<String> {
                     "native environment child failed: {}",
                     output.status
                 );
-                return String::from_utf8(output.stdout)
-                    .context("native environment child returned invalid UTF-8");
+                out.write_all(&output.stdout)?;
+                return Ok(());
             }
             let merged = loaded
                 .into_config()
@@ -127,23 +169,28 @@ pub fn execute(command: ConvertCommand) -> Result<String> {
                 .context("failed to load config: build-time validation")?;
             let bytes = xray_core::config::protobuf_encode::to_bytes(&merged)
                 .context("failed to marshal the config to protobuf")?;
-            if debug {
+            if *debug {
                 // Go's creflect.MarshalToJson over the marshaled message:
                 // decode the bytes back through the descriptor pool and
-                // print the proto JSON.
+                // print the proto JSON, with `_TypedMessage_` annotations
+                // when -type is set.
                 let pool = pool()?;
                 let descriptor = pool
                     .get_message_by_name("xray.core.Config")
                     .context("the descriptor set carries xray.core.Config")?;
-                let message = DynamicMessage::decode(descriptor, bytes.as_slice())
+                let message = DynamicMessage::decode(descriptor.clone(), bytes.as_slice())
                     .context("decode the marshaled config for debug output")?;
-                let value = serde_json::to_value(&message)?;
-                return Ok(format!("{}\n", serde_json::to_string_pretty(&value)?));
+                let mut value = serde_json::to_value(&message)?;
+                if *r#type {
+                    annotate_typed_messages(&mut value, &descriptor, &pool)?;
+                }
+                out.write_all(pretty4(&value)?.as_bytes())?;
+                return Ok(());
             }
             let file = out_pb_file.expect("checked above");
-            std::fs::write(&file, &bytes)
+            std::fs::write(file, &bytes)
                 .with_context(|| format!("failed to create proto file {file}"))?;
-            Ok(format!("Output ProtoBuf file is  {file}\n"))
+            Ok(())
         }
     }
 }
@@ -160,10 +207,20 @@ fn read_input(input: &str) -> Result<String> {
         let mut buffer = String::new();
         std::io::stdin()
             .read_to_string(&mut buffer)
-            .context("read the TypedMessage from stdin")?;
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to load config: {}",
+                    super::go_os_error(Path::new("stdin:"), &error)
+                )
+            })?;
         return Ok(buffer);
     }
-    std::fs::read_to_string(input).with_context(|| format!("failed to load {input}"))
+    std::fs::read_to_string(input).map_err(|error| {
+        anyhow::anyhow!(
+            "failed to load config: {}",
+            super::go_os_error(Path::new(input), &error)
+        )
+    })
 }
 
 /// Decode one TypedMessage into reflection JSON via the descriptor pool
@@ -191,6 +248,75 @@ fn typed_message_to_json(typed: &TypedMessageFile, insert_type: bool) -> Result<
         map.insert("_TypedMessage_".into(), Value::String(typed.r#type.clone()));
     }
     Ok(json)
+}
+
+/// Go's `marshalTypedMessage` with `insertTypeInfo`: each typed-message field
+/// is replaced by the decoded inner message plus its `_TypedMessage_` type.
+fn annotate_typed_messages(
+    value: &mut Value,
+    descriptor: &MessageDescriptor,
+    pool: &DescriptorPool,
+) -> Result<()> {
+    let Some(object) = value.as_object_mut() else {
+        return Ok(());
+    };
+    for field in descriptor.fields() {
+        let Some(child) = object.get_mut(field.json_name()) else {
+            continue;
+        };
+        if field.is_list() {
+            if let Some(items) = child.as_array_mut() {
+                for item in items {
+                    rewrite_field(item, &field, pool)?;
+                }
+            }
+        } else if field.is_map() {
+            // Typed messages never live in map values of the core config; a
+            // map's JSON object keeps its scalar entries untouched.
+            continue;
+        } else {
+            rewrite_field(child, &field, pool)?;
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_field(value: &mut Value, field: &FieldDescriptor, pool: &DescriptorPool) -> Result<()> {
+    let Kind::Message(message) = field.kind() else {
+        return Ok(());
+    };
+    if message.full_name() == "xray.common.serial.TypedMessage" {
+        let Some(object) = value.as_object_mut() else {
+            return Ok(());
+        };
+        let type_name = object
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let encoded = object
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .context("decode a TypedMessage value for -type output")?;
+        let short = type_name.trim_start_matches("type.googleapis.com/");
+        let inner_descriptor = pool
+            .get_message_by_name(short)
+            .with_context(|| format!("the protobuf type {short:?} is not in the descriptor set"))?;
+        let inner = DynamicMessage::decode(inner_descriptor.clone(), bytes.as_slice())
+            .with_context(|| format!("decode the {short} TypedMessage"))?;
+        let mut inner_value = serde_json::to_value(&inner)?;
+        annotate_typed_messages(&mut inner_value, &inner_descriptor, pool)?;
+        if let Value::Object(map) = &mut inner_value {
+            map.insert("_TypedMessage_".into(), Value::String(type_name));
+        }
+        *value = inner_value;
+        return Ok(());
+    }
+    annotate_typed_messages(value, &message, pool)
 }
 
 #[cfg(test)]
@@ -262,10 +388,14 @@ mod tests {
             merged_config_stdin: false,
             out_pb_file: Some(output.to_string_lossy().into_owned()),
             debug: false,
+            r#type: false,
             configs: vec![dir.to_string_lossy().into_owned()],
         })
         .unwrap();
-        assert!(result.contains("Output ProtoBuf file"), "{result}");
+        assert!(
+            result.starts_with(&format!("Output ProtoBuf file is  {}", output.display())),
+            "{result}"
+        );
         assert!(output.exists(), "the .pb file must be written");
 
         // The loader decodes the .pb back into a validated configuration.
@@ -296,16 +426,34 @@ mod tests {
             merged_config_stdin: false,
             out_pb_file: None,
             debug: false,
+            r#type: false,
             configs: vec!["nonexistent.json".into()],
         })
         .unwrap_err();
         assert!(error.to_string().contains("-outpbfile not specified"));
+
+        // An output path with a config extension is refused before loading.
+        let error = execute(ConvertCommand::Protobuf {
+            merged_config_stdin: false,
+            out_pb_file: Some("out.json".into()),
+            debug: false,
+            r#type: false,
+            configs: vec!["nonexistent.json".into()],
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("-outpbfile followed by a possible original config."),
+            "{error}"
+        );
 
         // At least one config input is required.
         let error = execute(ConvertCommand::Protobuf {
             merged_config_stdin: false,
             out_pb_file: Some("out.pb".into()),
             debug: false,
+            r#type: false,
             configs: Vec::new(),
         })
         .unwrap_err();
@@ -332,6 +480,7 @@ mod tests {
             merged_config_stdin: false,
             out_pb_file: Some(out.to_string_lossy().into_owned()),
             debug: false,
+            r#type: false,
             configs: vec![dir.to_string_lossy().into_owned()],
         })
         .unwrap_err();
@@ -346,5 +495,49 @@ mod tests {
         );
         let _ = std::fs::remove_file(&dir);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn convert_json_requires_an_input_like_go() {
+        let error = execute(ConvertCommand::Json {
+            r#type: false,
+            input: None,
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "empty input list");
+    }
+
+    #[test]
+    fn convert_json_debug_type_annotations_decode_nested_typed_messages() {
+        // The debug -type output replaces each TypedMessage with its decoded
+        // inner message plus the source type name.
+        let pool = pool().unwrap();
+        let descriptor = pool.get_message_by_name("xray.core.Config").unwrap();
+        let socks = xray_proto::xray::proxy::socks::ServerConfig::default();
+        let typed = xray_proto::xray::common::serial::TypedMessage {
+            r#type: "type.googleapis.com/xray.proxy.socks.ServerConfig".into(),
+            value: prost::Message::encode_to_vec(&socks),
+        };
+        let message = DynamicMessage::decode(
+            descriptor.clone(),
+            prost::Message::encode_to_vec(&xray_proto::xray::core::Config {
+                inbound: vec![xray_proto::xray::core::InboundHandlerConfig {
+                    tag: "in".into(),
+                    receiver_settings: None,
+                    proxy_settings: Some(typed),
+                }],
+                ..Default::default()
+            })
+            .as_slice(),
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&message).unwrap();
+        annotate_typed_messages(&mut value, &descriptor, &pool).unwrap();
+        let proxy = &value["inbound"][0]["proxySettings"];
+        assert_eq!(
+            proxy["_TypedMessage_"],
+            "type.googleapis.com/xray.proxy.socks.ServerConfig"
+        );
+        assert!(proxy.get("type").is_none());
     }
 }
