@@ -1,6 +1,6 @@
 [workspace]
 members = ["rust/xray", "rust/xray-core", "rust/xray-proto"]
-exclude = ["vendor/quinn-0.11.12", "vendor/quinn-proto-0.11.18", "vendor/rustls-native-certs-0.8.4"]
+exclude = ["vendor/h3-0.0.8", "vendor/quinn-0.11.12", "vendor/quinn-proto-0.11.18", "vendor/rustls-native-certs-0.8.4"]
 resolver = "3"
 
 [workspace.package]
@@ -81,6 +81,7 @@ strip = "debuginfo"
 rustls-native-certs = { path = "vendor/rustls-native-certs-0.8.4" }
 quinn = { path = "vendor/quinn-0.11.12" }
 quinn-proto = { path = "vendor/quinn-proto-0.11.18" }
+h3 = { path = "vendor/h3-0.0.8" }
 
 [profile.dev]
 debug = 0

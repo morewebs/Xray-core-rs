@@ -1,0 +1,14 @@
+{
+  "crate": "h3",
+  "version": "0.0.8",
+  "upstream_source": "https://static.crates.io/crates/h3/h3-0.0.8.crate",
+  "pristine_archive_bytes": 124655,
+  "pristine_archive_sha256": "10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662bec4a9d016056b3be",
+  "vendored_from": "cargo registry src/index.crates.io-*/h3-0.0.8 (same archive, extracted)",
+  "patched_files": [
+    "src/ext.rs"
+  ],
+  "patch_purpose": "Additive only: expose the \"connect-ip\" extended-CONNECT protocol value (Protocol::CONNECT_IP, Protocol::as_str, FromStr) required by MASQUE CONNECT-IP (draft-ietf-masque-connect-ip), which the published crate only supports as webtransport/connect-udp. No other file or behaviour changes: the extended-CONNECT request/response path, QPACK, control streams and the webtransport/connect-udp values are untouched.",
+  "not_patched": "HTTP/3 datagrams (RFC 9297 quarter-stream-ID framing) are implemented outside this crate, in rust/xray-core/src/transport/masque.rs, over the app-owned quinn::Connection DATAGRAM API (quinn::Connection::send_datagram/read_datagram). No datagram API was added to h3 or h3-quinn, so h3-quinn stays pristine.",
+  "upstream_tests": "cargo test --manifest-path vendor/h3-0.0.8/Cargo.toml (the vendored crate is excluded from the workspace, like the vendored quinn crates)"
+}
