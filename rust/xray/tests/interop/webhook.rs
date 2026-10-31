@@ -28,9 +28,15 @@ struct Capture {
 }
 impl Capture {
     async fn tcp() -> Self {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
+        // `tokio::net::TcpListener::bind` is the std bind plus runtime
+        // adoption, so bind through the shared retrying helper first and adopt
+        // the granted listener instead of binding a possibly excluded port.
+        let listener = ports::acquire("webhook capture listener", || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })
+        .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         let url = format!("http://{}/event", listener.local_addr().unwrap());
         let listener = Arc::new(listener);
         Self::start(url, move || {
@@ -247,10 +253,16 @@ async fn backend(binary: &Path, label: &str) -> Vec<Value> {
     let mut fixture = Fixture::new().unwrap();
     let mut http = Capture::tcp().await;
     let mut unix = Capture::unix(&fixture.root.join("w.sock")).await;
-    let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reserved = ports::acquire("webhook API reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let api = reserved.local_addr().unwrap();
     drop(reserved);
-    let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reserved = ports::acquire("webhook proxy reservation", || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    })
+    .unwrap();
     let proxy = reserved.local_addr().unwrap();
     drop(reserved);
     let config = json!({"inbounds":[{"listen":"127.0.0.1","port":proxy.port(),"tag":"entry","protocol":"vless","settings":{"decryption":"none","clients":[{"id":USER_ID,"email":"session@fixture.test","level":7}]}}],"api":{"tag":"api","listen":api.to_string(),"services":["RoutingService"]},"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"network":"tcp","outboundTag":"blocked","ruleTag":"event","webhook":{"url":http.url,"deduplication":60,"headers":{"Content-Type":"application/fixture","X-Fixture":"owned"}}}]}});
@@ -418,7 +430,15 @@ async fn packet_backend(binary: &Path, go: &Path, label: &str) -> Vec<Value> {
         let client = client_reservation.0.local_addr().unwrap();
         let (mut server_config, mut client_config) = configs(case, server, client);
         let settings = &mut server_config["inbounds"][0]["settings"];
-        if let Some(clients) = settings["clients"].as_array_mut() {
+        // `settings["clients"]` would *insert* a null entry for the protocols
+        // that have no client list, and the strict native decoder rejects the
+        // resulting unknown field (Go silently ignores unknown JSON fields).
+        // Inspect the map instead of indexing it.
+        let has_clients = settings
+            .get("clients")
+            .is_some_and(serde_json::Value::is_array);
+        if has_clients {
+            let clients = settings["clients"].as_array_mut().unwrap();
             clients[0]["email"] = json!("packet@fixture.test");
             clients[0]["level"] = json!(7);
         } else if name == "socks" {
@@ -463,9 +483,12 @@ async fn packet_backend(binary: &Path, go: &Path, label: &str) -> Vec<Value> {
             .wait_ready(client, Instant::now() + CASE_TIMEOUT)
             .unwrap();
         let mut control = tokio::net::TcpStream::connect(client).await.unwrap();
-        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
+        let socket = ports::acquire("webhook SOCKS UDP association socket", || {
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        })
+        .unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let socket = tokio::net::UdpSocket::from_std(socket).unwrap();
         control.write_all(&[5, 1, 0]).await.unwrap();
         let mut greeting = [0; 2];
         control.read_exact(&mut greeting).await.unwrap();

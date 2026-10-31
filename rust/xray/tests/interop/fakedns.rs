@@ -32,7 +32,13 @@ fn run_fake_dns_with_wire(
                     "settings":{"auth":"noauth"},
                     "sniffing":{"enabled":enabled,"destOverride":[override_protocol],"metadataOnly":metadata_only,"routeOnly":true}}],
                 "outbounds":[{"tag":"drop","protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}],
-                "routing":{"rules":[{"type":"field","protocol":["http"],"outboundTag":"direct"}]}
+                // The fake-pool rule makes "the target was preserved" observable
+                // without depending on the host: a preserved fake address is
+                // dropped, while an overridden (sniffed) destination is not.
+                "routing":{"rules":[
+                    {"type":"field","ip":["198.18.0.0/15"],"outboundTag":"drop"},
+                    {"type":"field","protocol":["http"],"outboundTag":"direct"}
+                ]}
             });
             drop(port);
             if raw_protobuf {

@@ -2435,4 +2435,79 @@ mod tests {
             );
         }
     }
+
+    /// Go's protobuf configuration path hands `app.proxyman.SniffingConfig` to
+    /// the dispatcher verbatim: `infra/conf/xray.go`'s `SniffingConfig.Build`
+    /// alias builder (which folds `fakedns+others` into `fakedns`) only runs for
+    /// JSON input. The projection therefore has to keep the wire list and its
+    /// `metadataOnly`/`routeOnly` flags, or a missed FakeDNS lease would start
+    /// overriding the target for a selector Go never matches (`shouldOverride`
+    /// only takes its fake-DNS-missed branch for `p == "fakedns"`).
+    #[test]
+    fn wire_sniffing_selectors_bypass_the_json_alias_builder() {
+        let raw = Config::from_json(
+            &json!({
+                "inbounds": [{
+                    "protocol": "socks",
+                    "port": 0,
+                    "settings": {"auth": "noauth"},
+                    "sniffing": {
+                        "enabled": true,
+                        "destOverride": ["fakedns+others"],
+                        "metadataOnly": true,
+                        "routeOnly": true
+                    }
+                }],
+                "outbounds": [{"protocol": "freedom"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut core = super::super::protobuf_encode::to_core_config(&raw).unwrap();
+        let mut receiver: p::app::proxyman::ReceiverConfig = core.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        // JSON input goes through Go's alias builder, so the wire carries the
+        // canonical spelling.
+        assert_eq!(
+            receiver
+                .sniffing_settings
+                .as_ref()
+                .unwrap()
+                .destination_override,
+            ["fakedns"]
+        );
+        // A raw protobuf producer may carry the composite spelling literally.
+        receiver
+            .sniffing_settings
+            .as_mut()
+            .unwrap()
+            .destination_override = vec!["fakedns+others".to_owned()];
+        core.inbound[0].receiver_settings = Some(TypedMessage::pack(&receiver));
+        let restored = from_bytes(&core.encode_to_vec()).unwrap();
+        let sniffing = restored.inbounds[0].sniffing.as_ref().unwrap();
+        assert!(sniffing.enabled);
+        assert!(sniffing.metadata_only);
+        assert!(sniffing.route_only);
+        assert_eq!(
+            sniffing.wire_destination_override(),
+            Some(["fakedns+others".to_owned()].as_slice())
+        );
+        // `xray convert` re-encoding keeps the literal instead of introducing
+        // the JSON alias, so a decoded wire config round-trips unchanged.
+        let encoded = super::super::protobuf_encode::to_core_config(&restored).unwrap();
+        let receiver: p::app::proxyman::ReceiverConfig = encoded.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let sniffing = receiver.sniffing_settings.unwrap();
+        assert_eq!(sniffing.destination_override, ["fakedns+others"]);
+        assert!(sniffing.metadata_only);
+        assert!(sniffing.route_only);
+    }
 }
