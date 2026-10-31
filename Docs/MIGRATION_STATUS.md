@@ -617,3 +617,112 @@ request per rule instead of per file.
 
 **Not claimed:** platform/release evidence; every inventory row outside these
 matrices remains as previously recorded; the two items in §2 are open.
+
+## October 31, 2026 (later) — finalmask chains, DoQ, and convert-pb defaults
+
+Three further parity gaps closed; the complete driver still exits 0.
+
+### 1. finalmask TCP/UDP mask chains (the gap register's top item)
+
+`finalmask.tcp` and `finalmask.udp` were named rejections, so every Go
+camouflage config that uses them could not run at all, although the codecs
+existed. They now parse, compile and install.
+
+- **Config** (`transport/finalmask.rs`): Go's `Int32Range` (an integer or an
+  `"a-b"` string, normalised so `from <= to`), the `{"type","settings"}` entry
+  loader, packet byte decoding (`""/"array"|"str"|"hex"|"base64"`), and full
+  compilation of `fragment` (TCP), `noise` and `salamander` (UDP) with Go's
+  defaults and error texts. `compile()` still returns `quicParams`; a new
+  `compile_chain()` returns the installed chain.
+- **Installation** (`transport/finalmask/chain.rs`, previously a stub): TCP masks
+  wrap the **raw** transport stream *below* TLS/REALITY, on both the dial
+  (`open_tcp_tls`) and the accept (`InboundListener::accept`) side; UDP masks are
+  a datagram encoder/decoder on the proxy UDP dial path and on the
+  Shadowsocks-2022 inbound listener (startup and `AddInbound`). Composition is
+  Go's: the first-declared mask is outermost, writes traverse declaration order,
+  reads reverse, and a mask's own emissions travel through the masks declared
+  after it.
+- **Fail-closed everywhere else**: `header-custom` (codec exists, adapter not
+  wired), `sudoku`, `xmc`, `mkcp-legacy`, `xdns`, `xicmp`, `realm`, `udphop`,
+  `salamander.packetSize`/Gecko, and any transport/protocol path without an
+  installed packet path are rejected **by name** — never silently unmasked.
+- **Proof that the mask is really applied** (`tests/finalmask_runtime.rs`, 2
+  tests, two native runtimes plus a loopback tap): with Salamander on both sides
+  the tapped datagram is exactly the control wire **+ 8 bytes** (the salt) and
+  decodes back to the control length; with TCP `fragment(length 2, delay 15ms)`
+  the tap sees at least four chunks with a ≥5 ms gap while the payload
+  round-trips. A no-op chain cannot satisfy either assertion.
+
+### 2. DNS-over-QUIC (`quic+local`)
+
+Go's contract, read from `app/dns/nameserver_quic.go` and `nameserver.go` at the
+pinned revision: only `quic+local` (case-insensitive), default port 853, UDP
+destination, ALPN offered as `["http/1.1","h2","doq"]`, the zero TLS config with
+`ServerName` = host, an 8 s handshake idle timeout, quic-go's default 30 s idle,
+**message ID always 0** (RFC 9250), one bidirectional stream per query with the
+two-byte length prefix (write → FIN → read), a cached connection while active,
+and one dial retry.
+
+`dns/doq.rs` implements that on `quinn`, wired through `config/dns.rs`,
+`dns/network.rs`, `dns/resolver.rs` and `dns/app.rs`. A bare `quic://` is still
+rejected, as in Go. The native no-implicit-system-bootstrap rule is preserved: a
+hostname needs explicit pins or a runtime dialer.
+
+**Evidence**: `rust/interop/fixtures/dns_doq/main.go` is a real RFC 9250 server
+built from the pinned tree and its pinned quic-go (manifest sha-pins the source,
+binary, toolchain and reference revision), i.e. the same QUIC stack Go's own DoQ
+client uses. `rust/interop/dns_doq_parity.py` proves the native client against
+it — 3 answers, **1 QUIC connection, 3 streams, 3 replies, wire ID `0000`** — on
+a hostname-plus-pin and a numeric endpoint, plus a stall case where the fixture
+observes the client cancelling the stream inside its 900 ms budget. Three
+consecutive runs green.
+
+**Open, deliberately:** the **Go reference client** leg cannot run against a
+loopback fixture without installing a CA into the user's trust store (Go on
+Windows ignores `SSL_CERT_FILE`, and xray's DoQ client hardcodes the default TLS
+configuration). That is a change to the user's security boundary, so it was not
+done autonomously. The script records the leg as `blocked-trust` and fails if it
+ever silently becomes green. What a user could authorize later:
+`certutil -user -addstore Root <run-dir>\ca.pem`, run the Go leg, then
+`certutil -user -delstore Root <thumbprint>`; the script would install and remove
+it in a `try/finally`.
+
+### 3. `xray convert pb` now writes Go's post-processed defaults
+
+Go's `convert pb` runs `conf.Config.Build`, whose only registered
+post-processing stage at `b032f4c6` injects the FakeDNS default pools for a
+`fakedns` nameserver with no root `fakeDns`. The native encoder read
+`Config.fake_dns`, which stays `None` until compile, so a Rust-encoded `.pb` from
+such a config had no pool app and was rejected by **both** engines.
+
+The encoder now applies exactly that stage before marshaling, guarded by the
+`wire_origin` flag so a config decoded from protobuf never gains a default it did
+not carry. Measured on this host with the pinned Go binary:
+
+| encoder / validator | Go `run -test` | Rust `run -test` |
+|---|---|---|
+| Go `convert pb` | exit 0 | exit 0 |
+| Rust `convert pb` | **exit 0** (was 23) | **exit 0** (was 23) |
+
+The two encoded files are 443 bytes each and both engines accept both; they are
+not byte-identical (protobuf field ordering differs), which is not a parity
+requirement since neither side's marshaling is canonical.
+
+One committed test had to change with it: the round-3
+`wire_fakedns_nameserver_without_a_pool_app_fails_closed` built its "no pool app"
+fixture through the encoder, which now legitimately writes the app. It now
+strips the app explicitly, with a comment saying why, so the decoder's
+fail-closed behaviour is still exercised.
+
+### Gates
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` clean.
+- `cargo test --workspace --locked` **45 target summaries, 1587 passed, 0 failed,
+  42 ignored** (+11 tests this increment).
+- `python -B rust/interop/run.py` **exit 0** (all matrices plus the DNS and UDP
+  parity scripts).
+
+**Not claimed:** the DoQ Go-client leg above; platform/release evidence; every
+inventory row outside these matrices remains as previously recorded; the
+`header-custom` adapter and the mask types listed in §1 are still rejections.
