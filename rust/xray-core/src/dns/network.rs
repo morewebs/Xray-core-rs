@@ -30,6 +30,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use super::{
     DnsAnswer, DnsError, LookupResult, QueryOptions, Question, RecordType, Result, Transport,
     cache::{Cache, CacheKey, Cached},
+    doq::DoqClient,
     encrypted::EncryptedClient,
     read_tcp_message,
     resolver::{answer_from_message, validate_response},
@@ -111,6 +112,7 @@ struct State {
 struct ServerState {
     request: RouteRequest,
     encrypted: Option<EncryptedClient>,
+    doq: Option<DoqClient>,
     cache: Mutex<Cache>,
 }
 
@@ -185,6 +187,12 @@ impl NetworkDns {
                     endpoint.port(),
                     endpoint.host().parse::<IpAddr>().ok(),
                 ),
+                NameServerEndpoint::Doq { endpoint, .. } => (
+                    endpoint.host().to_owned(),
+                    Network::Udp,
+                    endpoint.port(),
+                    endpoint.host().parse::<IpAddr>().ok(),
+                ),
             };
             let mut pins = if let Some(ip) = numeric {
                 let ip = canonical_ip(ip);
@@ -222,18 +230,30 @@ impl NetworkDns {
                 // The enclosing foreground timeout remains server.timeout;
                 // refreshes must not inherit that shorter foreground budget.
                 config.timeout = server.timeout.max(REFRESH_TIMEOUT);
-                if let Some(tls) = binding.tls {
+                if let Some(tls) = binding.tls.clone() {
                     config.tls = tls;
                 }
                 let client = EncryptedClient::new(config).map_err(encrypted_error)?;
                 client.attach_runtime_cancellation(runtime_cancel.clone());
                 Some(client)
             } else {
-                if binding.tls.is_some() {
+                if binding.tls.is_some() && server.doq_client_config().is_none() {
                     return Err(DnsError::InvalidConfig(
                         "TLS binding supplied for classic DNS",
                     ));
                 }
+                None
+            };
+            let doq = if let Some(mut config) = server.doq_client_config() {
+                // Local-only: the pins are the admitted dial candidates, and the
+                // client never falls back to the system resolver.
+                config.bootstrap = pins.clone();
+                config.timeout = server.timeout.max(REFRESH_TIMEOUT);
+                if let Some(tls) = binding.tls {
+                    config.tls = tls;
+                }
+                Some(DoqClient::new(config).map_err(doq_error)?)
+            } else {
                 None
             };
             servers.push(ServerState {
@@ -250,6 +270,7 @@ impl NetworkDns {
                         .into(),
                 },
                 encrypted,
+                doq,
                 cache: Mutex::new(Cache::default()),
             });
         }
@@ -501,6 +522,24 @@ impl State {
                 })
                 .await
                 .map_err(encrypted_error)?
+        } else if let Some(client) = &server.doq {
+            // Local only: the client's admitted pins must match the route so a
+            // connector can never widen the DoQ dial targets.
+            let candidates = client.dial_candidates().map_err(|error| {
+                DnsError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    error.to_string(),
+                ))
+            })?;
+            if candidates.as_slice() != route.candidates() {
+                return Err(DnsError::InvalidConfig(
+                    "DNS-over-QUIC dial targets changed",
+                ));
+            }
+            client
+                .query(&question, &self.cancel)
+                .await
+                .map_err(doq_error)?
         } else {
             self.classic_exchange(&route, &question, self.policy.servers[key.server].client_ip)
                 .await?
@@ -692,6 +731,10 @@ fn encrypted_error(error: anyhow::Error) -> DnsError {
         return copy_error(error);
     }
     DnsError::Io(io::Error::other(format!("{error:#}")))
+}
+
+fn doq_error(error: anyhow::Error) -> DnsError {
+    encrypted_error(error)
 }
 
 fn copy_error(error: &DnsError) -> DnsError {

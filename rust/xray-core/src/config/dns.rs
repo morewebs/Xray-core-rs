@@ -31,6 +31,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{
     dns::{
         self, CacheConfig, DnsError, LookupResult, QueryOptions, ResolverConfig, Upstream,
+        doq::{DoqConfig, DoqEndpoint},
         encrypted::{DialMode, EncryptedConfig, EncryptedEndpoint},
         wire,
     },
@@ -155,6 +156,11 @@ pub enum NameServerEndpoint {
         mode: DialMode,
     },
     Encrypted(EncryptedEndpoint),
+    /// Go's `quic+local` nameserver: DNS-over-QUIC with explicit numeric pins.
+    Doq {
+        endpoint: DoqEndpoint,
+        bootstrap: Vec<IpAddr>,
+    },
 }
 
 impl NameServerEndpoint {
@@ -162,6 +168,7 @@ impl NameServerEndpoint {
         match self {
             Self::Classic { mode, .. } => *mode,
             Self::Encrypted(endpoint) => endpoint.mode(),
+            Self::Doq { .. } => DialMode::Local,
         }
     }
 }
@@ -194,6 +201,30 @@ fn parse_endpoint(address: &str, port: u16) -> Result<NameServerEndpoint> {
                 return Ok(NameServerEndpoint::Encrypted(EncryptedEndpoint::parse(
                     &format!("{}://{rest}", scheme.to_ascii_lowercase()),
                 )?));
+            }
+            "quic+local" => {
+                // The `#ip[,ip]` fragment is the native bootstrap extension the
+                // DoH/DoT nameservers share; the URL itself keeps its identity.
+                let (url, fragment) = match rest.split_once('#') {
+                    Some((url, fragment)) => (url, Some(fragment)),
+                    None => (rest, None),
+                };
+                let endpoint = DoqEndpoint::parse(&format!("quic+local://{url}"))
+                    .with_context(|| format!("DNS nameserver {address:?}"))?;
+                let bootstrap = match fragment {
+                    None => Vec::new(),
+                    Some(fragment) => fragment
+                        .split(',')
+                        .map(|ip| {
+                            ip.parse::<IpAddr>()
+                                .with_context(|| format!("invalid bootstrap address {ip:?}"))
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                };
+                return Ok(NameServerEndpoint::Doq {
+                    endpoint,
+                    bootstrap,
+                });
             }
             _ => bail!("unsupported DNS nameserver scheme {scheme:?}"),
         }
@@ -252,6 +283,23 @@ impl CompiledServer {
             return None;
         };
         let mut config = EncryptedConfig::new(endpoint.clone());
+        config.timeout = self.timeout;
+        config.client_ip = self.client_ip;
+        Some(config)
+    }
+
+    /// Build the DNS-over-QUIC transport configuration for a `quic+local`
+    /// nameserver, with the same timeout and client IP policy as its siblings.
+    pub fn doq_client_config(&self) -> Option<DoqConfig> {
+        let NameServerEndpoint::Doq {
+            endpoint,
+            bootstrap,
+        } = &self.endpoint
+        else {
+            return None;
+        };
+        let mut config = DoqConfig::new(endpoint.clone());
+        config.bootstrap = bootstrap.clone();
         config.timeout = self.timeout;
         config.client_ip = self.client_ip;
         Some(config)
@@ -898,13 +946,35 @@ mod tests {
         assert!(plan.servers[0].encrypted_client_config().is_none());
     }
 
+    /// Go's `quic+local` nameserver: the scheme is accepted with the default
+    /// port 853, keeps the native `#ip` bootstrap extension, and stays a local
+    /// (never routed) endpoint.
+    #[test]
+    fn quic_local_nameservers_are_accepted_with_go_defaults() {
+        let plan = compile(serde_json::json!({"servers":["quic+local://192.0.2.1"]}));
+        assert_eq!(plan.servers[0].endpoint.mode(), DialMode::Local);
+        let transport = plan.servers[0].doq_client_config().unwrap();
+        assert_eq!(transport.endpoint.host(), "192.0.2.1");
+        assert_eq!(transport.endpoint.port(), 853);
+        assert!(transport.bootstrap.is_empty());
+        assert!(plan.servers[0].encrypted_client_config().is_none());
+        assert!(plan.servers[0].classic_resolver_config().is_none());
+
+        let plan = compile(serde_json::json!({
+            "servers":["quic+local://resolver.example:8853/#127.0.0.1,::1"]
+        }));
+        let transport = plan.servers[0].doq_client_config().unwrap();
+        assert_eq!(transport.endpoint.host(), "resolver.example");
+        assert_eq!(transport.endpoint.port(), 8853);
+        assert_eq!(transport.bootstrap, [ip("127.0.0.1"), ip("::1")]);
+    }
+
     #[test]
     fn unsupported_features_and_unknown_json_keys_fail_explicitly() {
         for address in [
             "localhost",
             "fakedns",
             "h2c://192.0.2.1",
-            "quic+local://192.0.2.1",
             "resolver.example",
             "tcp://resolver.example",
         ] {

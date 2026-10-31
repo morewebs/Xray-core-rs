@@ -8,6 +8,7 @@
 pub mod app;
 pub mod app_network;
 mod cache;
+pub mod doq;
 pub mod fakedns;
 mod http2;
 pub mod network;

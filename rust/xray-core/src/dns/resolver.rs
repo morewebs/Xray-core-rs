@@ -43,6 +43,9 @@ pub enum ServerLink {
     /// DNS-over-HTTPS / DNS-over-TLS; the client restores the caller's
     /// original query ID so the shared validation applies unchanged.
     Encrypted(std::sync::Arc<super::encrypted::EncryptedClient>),
+    /// DNS-over-QUIC (`quic+local`); the client reuses one QUIC connection and
+    /// restores the caller's query ID like the other encrypted transports.
+    Doq(std::sync::Arc<super::doq::DoqClient>),
     /// Go's `fakedns` nameserver: leases fake pool addresses directly,
     /// never touching the network.
     FakeDns(std::sync::Arc<super::fakedns::FakeDnsEngine>),
@@ -62,6 +65,10 @@ impl std::fmt::Debug for ServerLink {
                 .finish(),
             Self::Encrypted(client) => formatter
                 .debug_tuple("Encrypted")
+                .field(&client.endpoint().host())
+                .finish_non_exhaustive(),
+            Self::Doq(client) => formatter
+                .debug_tuple("Doq")
                 .field(&client.endpoint().host())
                 .finish_non_exhaustive(),
             Self::FakeDns(_) => formatter.debug_tuple("FakeDns").finish_non_exhaustive(),
@@ -229,6 +236,7 @@ impl Resolver {
             ServerLink::Classic(upstream) => upstream.address.port() == 0,
             ServerLink::Domain { destination, .. } => destination.port == 0,
             ServerLink::Encrypted(client) => client.endpoint().port() == 0,
+            ServerLink::Doq(client) => client.endpoint().port() == 0,
             ServerLink::FakeDns(_) => false,
         }) {
             return Err(DnsError::InvalidConfig("nameserver port is zero"));
@@ -442,6 +450,9 @@ impl Resolver {
                 ServerLink::Encrypted(client) => client
                     .generated_query(id, &question)
                     .map_err(|error| DnsError::Unsupported(error.to_string()))?,
+                ServerLink::Doq(client) => client
+                    .generated_query(id, &question)
+                    .map_err(|error| DnsError::Unsupported(error.to_string()))?,
                 _ => wire::encode_query(id, &question, self.inner.config.client_ip)?,
             };
             let cancel = self
@@ -590,6 +601,23 @@ impl Resolver {
                             client.exchange(&bytes, &cancel).await
                         };
                         response
+                            .map_err(|error| DnsError::Unsupported(error.to_string()))
+                            .and_then(|reply| {
+                                let message = wire::decode(&reply)?;
+                                validate_response(&message, id, &question)?;
+                                Ok(message)
+                            })
+                    }
+                    ServerLink::Doq(client) => {
+                        // Local-only: an explicit numeric pin or a numeric host
+                        // is required; a hostname never reaches the system
+                        // resolver here.
+                        client
+                            .dial_candidates()
+                            .map_err(|error| DnsError::Unsupported(error.to_string()))?;
+                        client
+                            .exchange(&bytes, &cancel)
+                            .await
                             .map_err(|error| DnsError::Unsupported(error.to_string()))
                             .and_then(|reply| {
                                 let message = wire::decode(&reply)?;

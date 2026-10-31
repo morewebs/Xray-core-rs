@@ -387,9 +387,10 @@ fn parse_upstream(
             "https" | "https+local" | "h2c" | "h2c+local" | "tls" | "tls+local" => {
                 Ok(super::ServerLink::Encrypted(build_encrypted(address)?))
             }
-            "quic" | "quic+local" => bail!(
-                "DNS nameserver scheme {scheme:?} (DNS-over-QUIC) is rejected by design; \
-                 use https or tls"
+            "quic+local" => Ok(super::ServerLink::Doq(build_doq(address)?)),
+            "quic" => bail!(
+                "DNS nameserver scheme {scheme:?} is not supported; only quic+local is \
+                 DNS-over-QUIC in the Go reference"
             ),
             _ => bail!("unsupported DNS nameserver scheme {scheme:?}"),
         };
@@ -418,6 +419,35 @@ fn classic_link(
             transport,
         },
     }
+}
+
+/// Go's `quic+local` nameserver. The native `#ip` bootstrap extension pins the
+/// QUIC dial addresses without changing the TLS verification name, matching the
+/// DoH/DoT nameserver rule that a hostname needs explicit numeric pins.
+fn build_doq(address: &str) -> Result<std::sync::Arc<super::doq::DoqClient>> {
+    let (url, fragment) = match address.split_once('#') {
+        Some((url, fragment)) => (url, Some(fragment)),
+        None => (address, None),
+    };
+    let bootstrap = match fragment {
+        None => Vec::new(),
+        Some(fragment) => fragment
+            .split(',')
+            .map(|ip| {
+                ip.parse::<IpAddr>()
+                    .with_context(|| format!("invalid bootstrap address {ip:?}"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
+    let endpoint = super::doq::DoqEndpoint::parse(url)
+        .with_context(|| format!("DNS nameserver {address:?}"))?;
+    let mut config = super::doq::DoqConfig::new(endpoint);
+    config.bootstrap = bootstrap;
+    config.timeout = Duration::from_secs(5);
+    Ok(std::sync::Arc::new(
+        super::doq::DoqClient::new(config)
+            .with_context(|| format!("DNS nameserver {address:?}"))?,
+    ))
 }
 
 /// Preserve the URL's routed/local mode. The native `#ip` bootstrap extension
@@ -929,6 +959,9 @@ impl DnsApp {
                         format!("TLS://{}", client.endpoint().host())
                     }
                 },
+                Some(super::ServerLink::Doq(client)) => {
+                    format!("QUIC://{}", client.endpoint().host())
+                }
                 Some(super::ServerLink::FakeDns(_)) => "FAKEDNS://pool".to_owned(),
             };
 
@@ -2513,7 +2546,7 @@ mod tests {
     fn unsupported_options_and_malformed_config_are_rejected() {
         for bad in [
             serde_json::json!({"servers": ["192.0.2.1"], "typo": true}),
-            serde_json::json!({"servers": ["quic+local://192.0.2.1"]}),
+            serde_json::json!({"servers": ["quic://192.0.2.1"]}),
             serde_json::json!({"servers": ["192.0.2.1"], "hosts": {"bad.test": "#4096"}}),
             serde_json::json!({"servers": ["192.0.2.1"], "hosts": {"bad.test": "not a domain!"}}),
             serde_json::json!({"servers": ["192.0.2.1"], "clientIp": "dns.example"}),
@@ -2539,6 +2572,8 @@ mod tests {
             serde_json::json!({"servers": ["192.0.2.1"]}),
             serde_json::json!({"servers": ["udp://192.0.2.1:5353", "tcp://192.0.2.2:53", "tcp+local://[2001:db8::1]:53", "2001:db8::2"]}),
             serde_json::json!({"servers": [{"address": "192.0.2.1", "port": 5353}], "queryStrategy": "UseIP", "tag": "dns-tag", "clientIp": "203.0.113.8", "hosts": {"a.test": "b.test"}}),
+            serde_json::json!({"servers": ["quic+local://192.0.2.1"]}),
+            serde_json::json!({"servers": ["quic+local://resolver.example:8853/#127.0.0.1"]}),
         ] {
             assert!(DnsApp::from_value(&good).is_ok(), "rejected {good}");
         }
