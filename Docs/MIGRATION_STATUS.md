@@ -948,3 +948,126 @@ untested. The remaining work is specified in-tree:
 **Not claimed:** the keepalive loop, HTTP/3 for either transport, the DoQ
 Go-client leg, platform/release evidence, and any inventory row outside these
 matrices.
+
+## October 31, 2026 (later) — the keepalive loop, XHTTP/3 and MASQUE/3
+
+All three designs recorded last increment were implemented and evidenced. The
+driver exits 0 and `interop` grew to 93 cases.
+
+### 1. HTTP proxy keepalive loop (landed)
+
+`protocol/http_inbound::serve` now runs Go's per-request loop: it reads one
+request per iteration, dispatches **each request to its own destination**, and
+frames each response independently — hop-by-hop stripped, `Content-Length` first,
+then `Connection: keep-alive` + `Keep-Alive: timeout=60` +
+`Proxy-Connection: keep-alive` **replacing** the origin's values (Go's
+`Header.Set`), else `Connection: close`; 1xx verbatim; Go's 503 for an unreadable
+response; the loop continues only while the client sent
+`Proxy-Connection: keep-alive` **and** the response stayed keep-alive.
+
+The runtime seam ended up smaller than granted: one
+`InboundHandshake::HttpForward(Request, bool)` variant, its construction, and one
+`handle_stream` arm. The planned `http_forward_exchange` helper was unnecessary
+(the loop takes a callback) and would have forced a visibility widening, so it
+was dropped and `dispatch_common` is untouched.
+
+**Narrowed and documented:** a request whose body bytes are still on the wire
+(`Content-Length` beyond the read-ahead, or any `Transfer-Encoding: chunked`,
+which is unconditionally one-shot) keeps the one-shot path and the connection
+closes with the response.
+
+**Evidence:** committed
+`http_attrs::plain_http_keepalive_serves_two_destinations_on_one_connection` —
+two origins, one client connection, two absolute-URI requests with different
+targets, driven through both binaries with **byte-identical replies**, printing
+`INTEROP PASSED plain HTTP keepalive: two targets on one connection in both
+cores, replies byte-identical`. Writing it exposed two real defects in the new
+loop, both fixed: `read_head` swallowed body bytes that arrived in the same read
+as the response head (now replayed through a `Replayed` reader, including across
+a 1xx head), and the response head emitted `\n` instead of CRLF and appended
+rather than replaced the keep-alive headers.
+
+### 2. XHTTP over HTTP/3 — outbound complete (landed)
+
+`transport/xhttp/http3.rs` implements Go's contract: a caller-owned quinn
+connector built from the **compiled** `tlsSettings` + `quicParams` (ALPN forced
+`["h3"]`, early data off, flow-control windows, idle timeout, keepalive, stream
+limits, PMTU switch, `reno`/`bbr` congestion), exactly one QUIC connection per
+XHTTP session reused for the downlink GET and every upload stream across
+packet-up, stream-up and stream-one, Xmux running slots/rotation and
+`downloadSettings` honoured, and an ALPN assertion
+(`HandshakeData.protocol == "h3"`). Every non-honorable case is a named error
+(`force-brutal`, non-standard BBR profiles, missing compiled settings, TLS/QUIC
+build failures) — no silent h1/h2 fallback.
+
+**Evidence:** `tests/xhttp_h3_go.rs` runs the **real Go reference as an XHTTP/3
+server** (`listening QUIC for XHTTP/3` verified in its log): a 120,000-byte
+packet-up VLESS session and a 60,000-byte stream-one session, each asserting ALPN
+`h3` and `connections_opened == 1` for the downlink GET plus all uploads (a
+second session opens exactly one more connection). 2 passed.
+
+**Inbound h3 remains a named rejection** — `native XHTTP HTTP/3 inbound is not
+implemented; remove h3 from the inbound ALPN list (the source serves it over
+QUIC)`. A native QUIC/h3 listener feeding the existing session machinery is the
+recorded next step.
+
+### 3. MASQUE over HTTP/3 (landed, with a documented teardown gap)
+
+Using the vendored `h3` patch: `transport/masque/h3_impl.rs` provides the h3
+client (forced `h3` ALPN, datagram-enabled QUIC, extended CONNECT carrying
+`connect-ip` + `Capsule-Protocol: ?1`, per-target path template, duplex bridges)
+and the `H3Hub` server half with the real `quinn::Connection` plumbed through,
+quarter-stream-id from `RequestStream::send_id().index()` on accept and from the
+client's request ordinal, and an RFC 9297 datagram tunnel over
+`quinn::Connection::send_datagram/read_datagram`. `masque.rs` gained the h2/h3
+dispatch on Go's `usesHTTP2` rule, the capsule-vs-datagram `DatagramTunnel`, and
+`Hub::bind_h3`.
+
+**Evidence (`tests/masque_h3_transport.rs`, 2 passed):** native `MasqueClient`
+over h3 against native `Hub::bind_h3`; a TCP target relays a payload over the h3
+request stream, a UDP target sends an RFC 9297 datagram and receives the echo, a
+UDP tap counts datagrams both ways, and the hub counters show **1 QUIC
+connection** carrying **2 CONNECT requests**. It is explicitly **not** a
+two-runtime test (there is no MASQUE inbound in this tree) and **not** Go interop
+(the reference has no MASQUE listener).
+
+**Known gap, reported not papered over:** h3 stream teardown is not prompt — a
+client FIN completes a server-side bridge only when the QUIC connection closes or
+idles out, so the arm test aborts the hub bridge after the exchange while
+datagram tunnels close explicitly. A prompt FIN/close path mirroring Go's
+`Conn.Close` is the recorded follow-up.
+
+### 4. A silent masque ALPN divergence, fixed
+
+`config.rs` used to inject `alpn: ["h2"]` for masque when the list was absent and
+to reject anything else with `gRPC/MASQUE TLS requires h2-only ALPN`. Go does
+neither: it sets `NextProtocol` only when the JSON list is present and non-empty,
+and its masque dialer takes the QUIC branch whenever the list lacks h2 **or**
+contains h3. So an absent list silently produced HTTP/2 here where the reference
+produces HTTP/3. The gRPC rule is now gRPC-only, and masque neither injects nor
+restricts ALPN — the transport owns the selection, matching
+`infra/conf/transport_security.go` and `usesHTTP2`.
+
+### 5. Two stale tests repaired (not by the agents who wrote them)
+
+- `tests/proxy.rs::http_forward_rewrites_target_and_keeps_credentials_private`
+  observed the rewrite through a reflecting echo, which the new response framing
+  correctly turns into a 503; it now captures the **upstream** request and
+  asserts the rewrite there, plus a properly framed `200` with
+  `Connection: keep-alive`.
+- `tests/masque_congestion.rs::masque_http3_branch_is_a_named_rejection` asserted
+  the h3 refusal that is now implemented; it is now a positive acceptance test of
+  Go's h3 ALPN shape.
+
+### Gates
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` clean (vendored h3 stays lint-capped).
+- `cargo test --workspace --locked` **48 target summaries, 1648 passed, 0 failed,
+  44 ignored** (+8 tests this increment).
+- `python -B rust/interop/run.py` **exit 0**: `interop` **93**, `transport_interop`
+  6, `xhttp_modes` 14, `protobuf_interop` 35, HandlerService 3, RoutingService 1,
+  pinned fixtures 5, plus the DNS and UDP parity records.
+
+**Not claimed:** inbound XHTTP/3, prompt h3 stream teardown, the DoQ Go-client
+leg, platform/release evidence, and any inventory row outside these matrices.
