@@ -828,3 +828,123 @@ on both sides.
 **Not claimed:** platform/release evidence; the named rejections listed above;
 the DoQ Go-client leg from the previous increment; every inventory row outside
 these matrices remains as previously recorded.
+
+## October 31, 2026 (later) — session IDs, HTTP proxy request parity, and the h3 dependency
+
+Two items landed and two large ones converged at a recorded design rather than
+half-wired code. The driver still exits 0.
+
+### 1. XHTTP custom session IDs (landed)
+
+`sessionIDTable`/`sessionIDLength` are no longer rejected. The parser takes Go's
+`Int32Range` syntax, resolves its nine predefined tables
+(`ALPHABET/Alphabet/BASE36/Base62/HEX/alphabet/base36/hex/number`), and validates
+exactly like `SplitHTTPConfig.Build`: the `>= 2<<30` room check
+(`sessionIDTable or sessionIDLength is too small`), `sessionIDLength.from must be
+greater than 0`, `sessionIDTable must contain only ASCII characters`, and an
+empty table falling back to UUIDs. The room check is computed without iterating
+attacker-sized ranges while preserving Go's `0^0 = 1` semantics.
+`Config::generate_session_id()` mirrors `GenerateSessionID` (half-open
+`RandBetween`, uniform draws from the resolved table) and feeds the existing
+path/query/header/cookie placement. The protobuf decoder and encoder carry both
+fields with a JSON→pb→JSON→native round-trip test.
+
+### 2. HTTP proxy request-side parity (landed, measured against the binary)
+
+The request side now matches Go byte for byte, with the expectations **captured
+by running both binaries against the same raw request** rather than read off the
+source:
+
+- non-transparent origin-form → Go's exact 400
+  (`Connection: close` + `Proxy-Connection: close` + `Content-Length: 0`);
+- `allowTransparent` forwards origin-form to the `Host` authority;
+- URL authority wins over `Host`, and the scheme default port is 80, or **443 for
+  an `https` URL** (Go still forwards plaintext);
+- `RemoveHopByHopHeaders` is now applied to the **upstream write** as well —
+  previously `Proxy-Authenticate`, `TE`, `Trailers`, `Upgrade` and
+  Connection-named headers leaked upstream;
+- 407 is Go's exact `Proxy-Authenticate: Basic realm="proxy"` block;
+- **no `X-Forwarded-For` is added** on this path, because Go does not (XFF exists
+  only on the sockopt `trustedXForwardedFor` path) — confirmed by grep, not
+  assumed.
+
+**Open, with the design in the tree:** the keepalive loop itself — per-request
+routing on one client connection, response framing (`Connection: keep-alive`,
+`Keep-Alive: timeout=60`, `Proxy-Connection: keep-alive` when Content-Length is
+known, close otherwise), and 503 on an unreadable response. The measurements
+show the remaining gap precisely: the native upstream bytes are already
+identical to Go's, but the reply is relayed verbatim (leaking the origin's hops)
+and the client connection closes after one response.
+`rust/xray-core/src/protocol/http_inbound.rs` now carries that contract, the
+measured oracle bytes and the three additive seams (`handshake_with_keep_alive`,
+`http_forward_exchange` wrapping `dispatch_common` unchanged, and the
+`Inbound::Http` + `Reply::HttpForward` route in `handle_stream`) as module
+documentation only — the stub's pre-existing `#[allow(dead_code)]` was removed.
+That loop is the next round's first item.
+
+### 3. The `h3` dependency: vendored, one additive patch
+
+Both HTTP/3 items (XHTTP h3 and MASQUE h3) turned out to be blocked on the crate,
+not on the design, and the research is worth recording because it changes what a
+config can even express:
+
+- Go has **no `httpVersion` setting**. The XHTTP version is derived only from the
+  TLS ALPN list: exactly `["h3"]` → HTTP/3, no TLS or exactly `["http/1.1"]` →
+  1.1, anything else (and REALITY) → 2. The server selects h3 iff
+  `NextProtos == ["h3"]`. No mode/version combination is refused.
+- The Go reference really does serve XHTTP/3: a live run with
+  `tlsSettings.alpn: ["h3"]` logs `listening QUIC for XHTTP/3` and binds UDP, so
+  a Go-server ↔ Rust-client h3 interop case is feasible.
+- Go has **no MASQUE inbound** (`proxy/masque` is outbound only), so MASQUE
+  evidence must be the native transport-level `Hub` + client loopback proof.
+- `h3` 0.0.8 is the newest published version and exposes neither a `connect-ip`
+  protocol value nor HTTP/3 datagrams — the two things MASQUE-over-h3 needs.
+
+So `vendor/h3-0.0.8/` was added (pristine 0.0.8, licence and
+`.cargo_vcs_info.json` kept) with a **one-file, purely additive** patch:
+`src/ext.rs` gains a `connect-ip` `Protocol` value, `as_str` and `FromStr` arms.
+No QPACK, control-stream, request-path or webtransport/connect-udp change;
+`h3-quinn` stays pristine because HTTP/3 datagram framing will live in
+`transport/masque.rs` over quinn's own DATAGRAM API. `SOURCE-PROVENANCE.json`
+records upstream 0.0.8, the archive size (124,655 B), its sha256
+(`10872b55…b3be`), the patched-file list and the purpose. `Cargo.toml` gained one
+`exclude` entry and one `[patch.crates-io]` line; `Cargo.lock` changed only the
+`h3` stanza (path source instead of registry+checksum). The vendored crate is
+excluded from the workspace, so `clippy -D warnings` does not lint it (same as
+the long-standing vendored quinn crates), and upstream's own test target is not
+runnable from a standalone copy because the published crate `#[path]`-includes
+sibling `h3-quinn` source — the patch was verified with the workspace build.
+
+### 4. Recorded but not landed: HTTP/3 for XHTTP and MASQUE
+
+Both were scoped, researched and stopped at the evidence bar rather than landed
+untested. The remaining work is specified in-tree:
+
+- **XHTTP/3**: `transport/xhttp/http3.rs` — a quinn connector owned by the
+  caller (endpoint/TLS/quicParams/packet masks), one reused QUIC connection for
+  the downlink GET and all upload streams, h3 request/response streaming for all
+  three modes, an ALPN assertion
+  (`HandshakeData.protocol == "h3"`), plus the `transport.rs` hook replacing
+  today's `native XHTTP HTTP/3 is not implemented` rejection and the Go-server
+  h3 relay test (the reference serves it, so that evidence is available).
+- **MASQUE/3**: `transport/masque/h3_impl.rs` (client dial with forced `h3` ALPN,
+  datagram-enabled QUIC, extended CONNECT carrying `connect-ip` +
+  `Capsule-Protocol: ?1`, per-target path template reuse, duplex bridge, RFC 9297
+  datagrams with the quarter-stream-id from `RequestStream::send_id()` on accept
+  and the client's request ordinal), the h2/h3 dispatch in `masque.rs`,
+  `Hub::bind_h3`, and the loopback counting-tap test. Go's contract for all of it
+  is recorded above.
+
+### Gates
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` clean (vendored h3 excluded, as designed).
+- `cargo test --workspace --locked` **47 target summaries, 1640 passed, 0 failed,
+  44 ignored** (+12 tests this increment).
+- `python -B rust/interop/run.py` **exit 0**: `interop` 92, `transport_interop` 6,
+  `xhttp_modes` 14, `protobuf_interop` 35, HandlerService 3, RoutingService 1,
+  pinned fixtures 5, plus the DNS and UDP parity records.
+
+**Not claimed:** the keepalive loop, HTTP/3 for either transport, the DoQ
+Go-client leg, platform/release evidence, and any inventory row outside these
+matrices.
