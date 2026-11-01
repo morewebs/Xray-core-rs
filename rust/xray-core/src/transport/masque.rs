@@ -6,11 +6,11 @@
 //! Go reference: transport/internet/masque/{dialer,conn,config}.go, http2.go,
 //! and connectip/{client,request,http2}.go. Go dials either HTTP/3 (quic-go)
 //! or HTTP/2 depending on the TLS `nextProtocol` list; this port implements
-//! the HTTP/2 branch only (`usesHTTP2` in dialer.go): a TLS stream
+//! both branches (`usesHTTP2` in dialer.go selects them): a TLS stream
 //! negotiated with ALPN `h2` carrying one extended-CONNECT tunnel per
-//! connection target. HTTP/3-only options (QUIC congestion control,
-//! datagram frames, BBR...) are parsed and rejected with explicit errors,
-//! never silently ignored.
+//! connection target, or the QUIC/HTTP/3 branch in `h3_impl`. QUIC-layer
+//! options (congestion control, BBR, window sizes...) are not `masqueSettings`
+//! fields in Go either; they are refused by name rather than silently ignored.
 //!
 //! Deviation required by the per-target stream-settings model: Go's
 //! CONNECT-IP tunnel forwards raw IP flows and carries no per-connection
@@ -227,9 +227,12 @@ fn optional_headers<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-/// HTTP/3-only options that never belong in `masqueSettings`; they arrive from
-/// the QUIC layer (`streamSettings.QuicParams`) in Go and are rejected with a
-/// message that names them instead of the generic unknown-field error.
+/// QUIC-layer options that do not belong in `masqueSettings`: Go's
+/// `MasqueConfig` carries only `host`, `path` and `headers` and silently
+/// drops unknown keys, while these live in `streamSettings.quicParams` and
+/// are read by the QUIC dialer (`dialer.go` `quicConfig`). This port has no
+/// `quicParams` wiring for MASQUE yet, so the values would have no effect;
+/// they are refused by name instead of being ignored.
 const HTTP3_ONLY_KEYS: &[&str] = &[
     "congestion",
     "bbrProfile",
@@ -261,8 +264,10 @@ impl Settings {
                 .any(|option| option.eq_ignore_ascii_case(key))
             {
                 bail!(
-                    "MASQUE option \"{key}\" is HTTP/3-only (QUIC); \
-                     HTTP/2 MASQUE does not support it"
+                    "MASQUE option \"{key}\" is a QUIC-layer setting \
+                     (streamSettings.quicParams in Go), not a masqueSettings field; \
+                     masqueSettings carries only host, path and headers, and this \
+                     transport does not apply QUIC parameters yet"
                 );
             }
         }
@@ -1442,12 +1447,15 @@ mod tests {
         ] {
             assert!(Settings::from_value(&settings).is_err(), "{settings}");
         }
-        // HTTP/3-only options are named explicitly.
+        // QUIC-layer options are refused by name: they belong to
+        // streamSettings.quicParams in Go (Go's masqueSettings silently drops
+        // unknown keys), and this transport does not apply them yet.
         for key in ["congestion", "bbrProfile", "brutalUp"] {
             let error = Settings::from_value(&json!({ key: "bbr" }))
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("HTTP/3"), "{error}");
+            assert!(error.contains("quicParams"), "{error}");
+            assert!(error.contains(key), "{error}");
         }
     }
 

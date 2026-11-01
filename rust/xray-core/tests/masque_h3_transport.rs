@@ -156,9 +156,16 @@ async fn spawn_tap(upstream: SocketAddr) -> Tap {
 /// Serves the hub: a TCP request is bridged to the echo server, a UDP request
 /// echoes each datagram back through its tunnel. Returns how many requests it
 /// accepted (the wire-level stream count).
-fn serve_hub(mut hub: masque::H3Hub, echo: SocketAddr) -> (JoinHandle<()>, Arc<AtomicU64>) {
+/// served, the accepted-request count, and the TCP bridges that have completed
+/// (a client FIN must resolve the hub-side bridge promptly, not at idle time).
+fn serve_hub(
+    mut hub: masque::H3Hub,
+    echo: SocketAddr,
+) -> (JoinHandle<()>, Arc<AtomicU64>, Arc<AtomicU64>) {
     let requests = Arc::new(AtomicU64::new(0));
     let accepted = requests.clone();
+    let tcp_bridges_done = Arc::new(AtomicU64::new(0));
+    let tcp_done = tcp_bridges_done.clone();
     let task = tokio::spawn(async move {
         loop {
             let Ok(request) = bounded(hub.accept()).await else {
@@ -169,8 +176,10 @@ fn serve_hub(mut hub: masque::H3Hub, echo: SocketAddr) -> (JoinHandle<()>, Arc<A
                 masque::RequestHandle::Stream(mut tunnel) => {
                     let echo = tokio::net::TcpStream::connect(echo).await;
                     let Ok(mut echo) = echo else { continue };
+                    let tcp_done = tcp_done.clone();
                     tokio::spawn(async move {
                         let _ = tokio::io::copy_bidirectional(&mut tunnel, &mut echo).await;
+                        tcp_done.fetch_add(1, Ordering::Relaxed);
                     });
                 }
                 masque::RequestHandle::Datagram(mut tunnel) => {
@@ -190,7 +199,7 @@ fn serve_hub(mut hub: masque::H3Hub, echo: SocketAddr) -> (JoinHandle<()>, Arc<A
             }
         }
     });
-    (task, requests)
+    (task, requests, tcp_bridges_done)
 }
 
 /// A masque outbound config in the shape a user writes; `alpn` is omitted
@@ -229,7 +238,7 @@ async fn h3_carries_tcp_relay_and_udp_datagrams_on_one_connection() {
             .expect("bind the h3 hub");
         let hub_address = hub.local_addr();
         let connections = hub.connection_counter();
-        let (_hub_task, requests) = serve_hub(hub, echo.address);
+        let (_hub_task, requests, tcp_done) = serve_hub(hub, echo.address);
         let tap = spawn_tap(hub_address).await;
 
         let client = masque::MasqueClient::dial(
@@ -251,6 +260,20 @@ async fn h3_carries_tcp_relay_and_udp_datagrams_on_one_connection() {
         stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"h3-tcp-payload");
         stream.shutdown().await.unwrap();
+        // Prompt teardown: Go's `connectip.Conn.Close` queues a FIN and the
+        // peer's read loop ends on it, so the hub-side bridge must complete on
+        // the client FIN - not when the QUIC connection closes or idles out.
+        bounded(async {
+            while tcp_done.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            tcp_done.load(Ordering::Relaxed),
+            1,
+            "the client FIN must resolve the hub-side bridge"
+        );
 
         // UDP target: RFC 9297 datagrams on the same QUIC connection.
         let mut tunnel = client

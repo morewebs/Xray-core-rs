@@ -124,6 +124,11 @@ fn bind_for(address: SocketAddr) -> SocketAddr {
 /// Bridge one client request stream to the byte-stream interface the transport
 /// uses. The stream's own `split()` gives independent send/recv halves, so the
 /// two duplex pumps never share a mutable stream.
+///
+/// Each pump drops its duplex endpoint before returning: `tokio::join!` keeps a
+/// completed future (and everything it captured) alive until both pumps finish,
+/// so the reader would otherwise never see EOF and a peer FIN would stall
+/// `copy_bidirectional` until the QUIC connection closed.
 fn bridge_client_stream(
     stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
 ) -> super::BoxStream {
@@ -131,7 +136,7 @@ fn bridge_client_stream(
     let (out_client, mut out_server) = tokio::io::duplex(64 * 1024);
     let (in_client, mut in_server) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let to_peer = async {
+        let to_peer = async move {
             let mut buffer = vec![0u8; WRITE_CHUNK];
             loop {
                 let count = match out_server.read(&mut buffer).await {
@@ -147,13 +152,15 @@ fn bridge_client_stream(
                 }
             }
             let _ = send.finish().await;
+            drop(out_server);
         };
-        let from_peer = async {
+        let from_peer = async move {
             while let Ok(Some(chunk)) = recv.recv_data().await {
                 if in_server.write_all(chunk.chunk()).await.is_err() {
                     break;
                 }
             }
+            drop(in_server);
         };
         tokio::join!(to_peer, from_peer);
     });
@@ -171,7 +178,7 @@ fn bridge_server_stream(
     let (out_client, mut out_server) = tokio::io::duplex(64 * 1024);
     let (in_client, mut in_server) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let to_peer = async {
+        let to_peer = async move {
             let mut buffer = vec![0u8; WRITE_CHUNK];
             loop {
                 let count = match out_server.read(&mut buffer).await {
@@ -187,13 +194,15 @@ fn bridge_server_stream(
                 }
             }
             let _ = send.finish().await;
+            drop(out_server);
         };
-        let from_peer = async {
+        let from_peer = async move {
             while let Ok(Some(chunk)) = recv.recv_data().await {
                 if in_server.write_all(chunk.chunk()).await.is_err() {
                     break;
                 }
             }
+            drop(in_server);
         };
         tokio::join!(to_peer, from_peer);
     });

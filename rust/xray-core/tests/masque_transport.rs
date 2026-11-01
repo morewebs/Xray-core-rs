@@ -254,12 +254,8 @@ async fn masque_without_tls_settings_fails_before_dialing() {
 }
 
 /// The h3 twin of `bridge_session`: accepts one request on an `H3Hub`, asserts
-/// its extended-CONNECT target, and bridges the tunnel to the echo server.
-///
-/// The hub-side bridge is left running rather than awaited: the h3 adapter
-/// surfaces a peer's FIN only when the QUIC connection closes or idles out (a
-/// known teardown gap, reported with task-23), so the test aborts it after the
-/// payload exchange instead of asserting a prompt EOF.
+/// its extended-CONNECT target, and bridges the tunnel to the echo server. The
+/// bridge ends on the peer's FIN exactly like the HTTP/2 twin.
 fn bridge_session_h3(
     mut hub: masque::H3Hub,
     expected: masque::Target,
@@ -304,5 +300,6 @@ async fn masque_transport_arm_dials_the_quic_branch_for_an_h3_alpn() {
         .await
         .expect("echo read");
     assert_eq!(&echoed, b"h3 arm payload");
-    server.abort();
+    stream.shutdown().await.unwrap();
+    bounded(server).await.expect("server task");
 }
