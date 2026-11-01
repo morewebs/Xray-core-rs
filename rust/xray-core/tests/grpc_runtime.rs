@@ -237,18 +237,28 @@ async fn configured_outbound_grpc_chains_transfer_plain_and_tls() {
 }
 
 #[test]
-fn rejects_misplaced_settings_keepalive_and_non_h2_alpn() {
+fn rejects_misplaced_settings_and_non_h2_alpn_but_accepts_go_keepalive() {
     for stream in [
         json!({"network":"tcp","grpcSettings":{}}),
-        json!({"network":"grpc","grpcSettings":{"idle_timeout":1}}),
-        json!({"network":"grpc","grpcSettings":{"health_check_timeout":1}}),
-        json!({"network":"grpc","grpcSettings":{"permit_without_stream":true}}),
         json!({"network":"grpc","grpcSettings":{"unknown_option":true}}),
         json!({"network":"grpc","security":"tls","tlsSettings":{"alpn":["http/1.1"]}}),
         json!({"network":"grpc","security":"tls","tlsSettings":{"alpn":["h2","http/1.1"]}}),
     ] {
         let config = front_config("127.0.0.1:443".parse().unwrap(), stream.clone());
         assert!(config.validate().is_err(), "{stream}");
+    }
+    // The three keepalive fields are Go's own spellings
+    // (infra/conf/transport_method.go) and are now implemented, so a gRPC
+    // stream carrying them must validate instead of being refused.
+    for stream in [
+        json!({"network":"grpc","grpcSettings":{"idle_timeout":1}}),
+        json!({"network":"grpc","grpcSettings":{"health_check_timeout":1}}),
+        json!({"network":"grpc","grpcSettings":{"permit_without_stream":true}}),
+    ] {
+        let config = front_config("127.0.0.1:443".parse().unwrap(), stream.clone());
+        config
+            .validate()
+            .unwrap_or_else(|error| panic!("{stream} must validate: {error:#}"));
     }
 }
 

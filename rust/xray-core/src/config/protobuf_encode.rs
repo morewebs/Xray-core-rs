@@ -4630,10 +4630,6 @@ mod tests {
                 "acceptProxyProtocol",
             ),
             (
-                r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"grpc","grpcSettings":{"idle_timeout":90}}}]}"#,
-                "keepalive",
-            ),
-            (
                 r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"xhttp","xhttpSettings":{"downloadSettings":{}}}}]}"#,
                 "downloadSettings",
             ),

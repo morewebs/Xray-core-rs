@@ -12,8 +12,12 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     task::{Context, Poll, ready},
+    time::{Duration, Instant},
 };
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -35,6 +39,14 @@ use crate::address::{Address, Destination};
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const WRITE_CHUNK_BYTES: usize = 16 * 1024;
 const ACCEPT_QUEUE: usize = 64;
+/// grpc-go `internal.KeepaliveMinPingTime`: a client ping interval below ten
+/// seconds is raised to ten (`keepalive.ClientParameters.Time` docs).
+const CLIENT_MIN_PING: Duration = Duration::from_secs(10);
+/// grpc-go server minimum (`keepalive.ServerParameters.Time`: "If set below 1s,
+/// a minimum value of 1s will be used instead").
+const SERVER_MIN_PING: Duration = Duration::from_secs(1);
+/// grpc-go default keepalive acknowledgement deadline for both roles.
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -52,20 +64,41 @@ pub struct Config {
 }
 
 impl Config {
-    /// Negative values have the same disabled/default meaning as Go's Build.
-    /// Configured keepalive must not silently degrade into no keepalive.
+    /// Go `infra/conf/transport_method.go` L587-597 (`GRPCConfig.Build`) only
+    /// normalizes non-positive values to zero and validates nothing else, so the
+    /// keepalive fields need no rejection: they are mapped by
+    /// [`Config::client_keep_alive`]/[`Config::server_keep_alive`] below.
     pub fn validate(&self) -> io::Result<()> {
-        if self.idle_timeout > 0 || self.health_check_timeout > 0 || self.permit_without_stream {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "gRPC HTTP/2 keepalive is not implemented; idle_timeout, health_check_timeout, and permit_without_stream must be disabled",
-            ));
-        }
         if !self.authority.is_empty() {
             validate_authority(&self.authority)?;
         }
         user_agent(self)?;
         Ok(())
+    }
+
+    /// Client keepalive, Go `transport/internet/grpc/dial.go` L120-126: applied
+    /// when any of the three fields is set, and mapped straight onto
+    /// `keepalive.ClientParameters{Time, Timeout, PermitWithoutStream}`.
+    pub fn client_keep_alive(&self) -> Option<KeepAlive> {
+        let enabled =
+            self.idle_timeout > 0 || self.health_check_timeout > 0 || self.permit_without_stream;
+        enabled.then(|| KeepAlive {
+            time: keepalive_time(self.idle_timeout, CLIENT_MIN_PING),
+            timeout: keepalive_timeout(self.health_check_timeout),
+            permit_without_stream: self.permit_without_stream,
+        })
+    }
+
+    /// Server keepalive, Go `transport/internet/grpc/hub.go` L88-93: applied when
+    /// either timeout is set and mapped onto `keepalive.ServerParameters{Time,
+    /// Timeout}`; `permit_without_stream` is client-only there.
+    pub fn server_keep_alive(&self) -> Option<KeepAlive> {
+        let enabled = self.idle_timeout > 0 || self.health_check_timeout > 0;
+        enabled.then(|| KeepAlive {
+            time: keepalive_time(self.idle_timeout, SERVER_MIN_PING),
+            timeout: keepalive_timeout(self.health_check_timeout),
+            permit_without_stream: false,
+        })
     }
 
     pub fn paths(&self) -> Paths {
@@ -90,6 +123,36 @@ impl Config {
             return name.clone();
         }
         destination.to_string()
+    }
+}
+
+/// One role''s keepalive schedule, after grpc-go''s clamps and defaults.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeepAlive {
+    /// Ping after this much connection inactivity (`ClientParameters.Time` /
+    /// `ServerParameters.Time`).
+    pub time: Duration,
+    /// Wait this long for the ping acknowledgement, then close
+    /// (`ClientParameters.Timeout` / `ServerParameters.Timeout`).
+    pub timeout: Duration,
+    /// grpc-go `ClientParameters.PermitWithoutStream`: when false, no ping is
+    /// sent while the client has no active RPC.
+    pub permit_without_stream: bool,
+}
+
+/// Go stores whole seconds; non-positive means "unset", and grpc-go raises the
+/// interval to its per-role minimum.
+fn keepalive_time(seconds: i32, minimum: Duration) -> Duration {
+    Duration::from_secs(seconds.max(0) as u64).max(minimum)
+}
+
+/// grpc-go substitutes a 20-second deadline when keepalive is on and the value
+/// is not explicitly set.
+fn keepalive_timeout(seconds: i32) -> Duration {
+    if seconds > 0 {
+        Duration::from_secs(seconds as u64)
+    } else {
+        KEEPALIVE_TIMEOUT
     }
 }
 
@@ -273,9 +336,104 @@ fn unescape_message(bytes: &[u8]) -> String {
 }
 
 struct Driver(JoinHandle<()>);
+impl Driver {
+    /// grpc-go closes the transport when a keepalive ping is not acknowledged
+    /// within `ClientParameters.Timeout`/`ServerParameters.Timeout`.
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
 impl Drop for Driver {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Liveness shared between the HTTP/2 driver, its tunnels and the keepalive
+/// task: when the connection last carried activity, and how many client RPCs are
+/// open (grpc-go stops pinging without RPCs unless `PermitWithoutStream`).
+#[derive(Clone)]
+struct Liveness {
+    epoch: Instant,
+    activity: Arc<AtomicU64>,
+    streams: Arc<AtomicUsize>,
+}
+
+impl Liveness {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            activity: Arc::new(AtomicU64::new(0)),
+            streams: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn touch(&self) {
+        let millis = self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.activity.store(millis, Ordering::Relaxed);
+    }
+
+    fn idle_time(&self) -> Duration {
+        let idle = self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        Duration::from_millis(idle.saturating_sub(self.activity.load(Ordering::Relaxed)))
+    }
+
+    fn open_stream(&self) {
+        self.streams.fetch_add(1, Ordering::Relaxed);
+        self.touch();
+    }
+
+    fn close_stream(&self) {
+        self.streams.fetch_sub(1, Ordering::Relaxed);
+        self.touch();
+    }
+
+    fn active_streams(&self) -> usize {
+        self.streams.load(Ordering::Relaxed)
+    }
+}
+
+/// Send HTTP/2 PINGs on an idle connection and close it when the peer stops
+/// acknowledging them (grpc-go `keepalive` client/server behaviour).
+///
+/// NOT IMPLEMENTED, with the reason: grpc-go's server-side `EnforcementPolicy`
+/// (default `MinTime` 5 minutes, and GOAWAY for a client that pings with no open
+/// stream) cannot be expressed here because h2 0.4.19 acknowledges peer PINGs
+/// inside the connection task and never surfaces them to the application. That
+/// policy is not configurable through Xray (`hub.go` passes only Time/Timeout),
+/// so no Xray-configurable behaviour is lost - only the library default differs.
+async fn keep_alive(
+    keepalive: KeepAlive,
+    liveness: Liveness,
+    mut pings: h2::PingPong,
+    driver: Arc<Driver>,
+) {
+    // Wake often enough to honour the interval without a timer per field change.
+    let tick = keepalive
+        .time
+        .min(Duration::from_secs(1))
+        .max(Duration::from_millis(50));
+    loop {
+        tokio::time::sleep(tick).await;
+        if !keepalive.permit_without_stream && liveness.active_streams() == 0 {
+            continue;
+        }
+        if liveness.idle_time() < keepalive.time {
+            continue;
+        }
+        match tokio::time::timeout(keepalive.timeout, pings.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_pong)) => liveness.touch(),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "gRPC keepalive ping failed");
+                driver.abort();
+                return;
+            }
+            Err(_elapsed) => {
+                tracing::debug!("gRPC keepalive ping was not acknowledged");
+                driver.abort();
+                return;
+            }
+        }
     }
 }
 
@@ -287,6 +445,7 @@ pub struct Client {
     config: Config,
     authority: String,
     driver: Arc<Driver>,
+    liveness: Liveness,
 }
 
 impl Client {
@@ -294,6 +453,18 @@ impl Client {
         io: BoxStream,
         config: Config,
         fallback_authority: &str,
+    ) -> io::Result<Self> {
+        let keepalive = config.client_keep_alive();
+        Self::handshake_with(io, config, fallback_authority, keepalive).await
+    }
+
+    /// Production handshake with the keepalive schedule Go would derive; tests
+    /// pass their own so the grpc-go minimum-ping clamp does not slow them down.
+    async fn handshake_with(
+        io: BoxStream,
+        config: Config,
+        fallback_authority: &str,
+        keepalive: Option<KeepAlive>,
     ) -> io::Result<Self> {
         config.validate()?;
         let authority = if config.authority.is_empty() {
@@ -308,17 +479,30 @@ impl Client {
         if config.initial_windows_size >= 65_535 {
             builder.initial_window_size(config.initial_windows_size as u32);
         }
-        let (sender, connection) = builder.handshake(io).await.map_err(h2_error)?;
+        let (sender, mut connection) = builder.handshake(io).await.map_err(h2_error)?;
+        // grpc-go `dial.go` L120-126 enables keepalive pings on the client
+        // connection; h2 takes the PING handle from that connection.
+        let pings = connection.ping_pong();
         let driver = Arc::new(Driver(tokio::spawn(async move {
             if let Err(error) = connection.await {
                 tracing::debug!(%error, "gRPC client HTTP/2 connection ended");
             }
         })));
+        let liveness = Liveness::new();
+        if let (Some(keepalive), Some(pings)) = (keepalive, pings) {
+            tokio::spawn(keep_alive(
+                keepalive,
+                liveness.clone(),
+                pings,
+                driver.clone(),
+            ));
+        }
         Ok(Self {
             sender,
             config,
             authority,
             driver,
+            liveness,
         })
     }
 
@@ -354,6 +538,7 @@ impl Client {
         let (response, send) = sender
             .send_request(request.body(()).map_err(invalid)?, false)
             .map_err(h2_error)?;
+        self.liveness.open_stream();
         Ok(Tunnel::new(
             mode,
             Role::Client,
@@ -361,7 +546,8 @@ impl Client {
             None,
             Some(response),
             Some(self.driver.clone()),
-        ))
+        )
+        .with_liveness(self.liveness.clone()))
     }
 }
 
@@ -378,10 +564,22 @@ pub struct Accepted {
 pub struct Server {
     incoming: mpsc::Receiver<io::Result<Accepted>>,
     driver: Arc<Driver>,
+    liveness: Liveness,
 }
 
 impl Server {
     pub async fn handshake(io: BoxStream, config: Config) -> io::Result<Self> {
+        let keepalive = config.server_keep_alive();
+        Self::handshake_with(io, config, keepalive).await
+    }
+
+    /// Production handshake with the keepalive schedule Go would derive; tests
+    /// pass their own so a sub-second interval can be exercised.
+    async fn handshake_with(
+        io: BoxStream,
+        config: Config,
+        keepalive: Option<KeepAlive>,
+    ) -> io::Result<Self> {
         config.validate()?;
         let mut builder = h2::server::Builder::new();
         builder
@@ -389,6 +587,10 @@ impl Server {
             .max_send_buffer_size(WRITE_CHUNK_BYTES * 2);
         // Xray hub.go does not apply initial_windows_size on the server.
         let mut connection = builder.handshake::<_, Bytes>(io).await.map_err(h2_error)?;
+        // Go `hub.go` L88-93: the server pings an idle connection when either
+        // timeout is configured; h2 exposes the PING handle for it.
+        let pings = connection.ping_pong();
+        let liveness = Liveness::new();
         let (incoming_tx, incoming) = mpsc::channel(ACCEPT_QUEUE);
         let driver = Arc::new(Driver(tokio::spawn(async move {
             let mut closing = false;
@@ -436,13 +638,27 @@ impl Server {
                 }
             }
         })));
-        Ok(Self { incoming, driver })
+        if let (Some(keepalive), Some(pings)) = (keepalive, pings) {
+            tokio::spawn(keep_alive(
+                keepalive,
+                liveness.clone(),
+                pings,
+                driver.clone(),
+            ));
+        }
+        Ok(Self {
+            incoming,
+            driver,
+            liveness,
+        })
     }
 
     pub async fn accept(&mut self) -> io::Result<Option<Accepted>> {
         match self.incoming.recv().await {
             Some(Ok(mut accepted)) => {
                 accepted.stream.driver = Some(self.driver.clone());
+                accepted.stream.liveness = Some(self.liveness.clone());
+                self.liveness.touch();
                 Ok(Some(accepted))
             }
             Some(Err(error)) => Err(error),
@@ -598,6 +814,8 @@ pub struct Tunnel {
     terminal_error: Option<(io::ErrorKind, String)>,
     // Drop after stream handles, keeping the HTTP/2 driver alive for I/O.
     driver: Option<Arc<Driver>>,
+    /// Keepalive activity and RPC counting for the connection this tunnel is on.
+    liveness: Option<Liveness>,
 }
 
 impl Tunnel {
@@ -624,6 +842,20 @@ impl Tunnel {
             initial_status: None,
             terminal_error: None,
             driver,
+            liveness: None,
+        }
+    }
+
+    /// Attach the connection's keepalive bookkeeping (client tunnels only).
+    fn with_liveness(mut self, liveness: Liveness) -> Self {
+        self.liveness = Some(liveness);
+        self
+    }
+
+    /// Any stream traffic is connection activity for keepalive purposes.
+    fn touch(&self) {
+        if let Some(liveness) = &self.liveness {
+            liveness.touch();
         }
     }
 
@@ -678,6 +910,7 @@ impl Tunnel {
             }
             let data = self.pending.split_to(length);
             self.send.send_data(data, false).map_err(h2_error)?;
+            self.touch();
         }
         Poll::Ready(Ok(()))
     }
@@ -736,6 +969,7 @@ impl Tunnel {
                 }
                 let amount = buf.remaining().min(data.len());
                 buf.put_slice(&data.split_to(amount));
+                self.touch();
                 return Poll::Ready(Ok(()));
             }
             if let Some(decoded) = self.decoder.next()? {
@@ -882,6 +1116,11 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         if !self.write_closed || (self.role == Role::Client && !self.read_closed) {
             self.send.send_reset(h2::Reason::CANCEL);
+        }
+        if self.role == Role::Client
+            && let Some(liveness) = &self.liveness
+        {
+            liveness.close_stream();
         }
     }
 }
@@ -1109,24 +1348,26 @@ mod tests {
     }
 
     #[test]
-    fn json_names_and_unsupported_keepalive_are_explicit() {
+    fn json_names_and_keepalive_fields_follow_go_build() {
         let c: Config = serde_json::from_str(r#"{"serviceName":"service","multiMode":true,"initial_windows_size":-1,"idle_timeout":-3,"user_agent":"golang"}"#).unwrap();
         assert_eq!(c.service_name, "service");
         assert!(c.multi_mode);
         c.validate().unwrap();
-        for field in [
-            "idle_timeout",
-            "health_check_timeout",
-            "permit_without_stream",
-        ] {
-            let value = if field == "permit_without_stream" {
-                "true"
-            } else {
-                "1"
-            };
-            let c: Config = serde_json::from_str(&format!("{{\"{field}\":{value}}}")).unwrap();
-            assert_eq!(c.validate().unwrap_err().kind(), io::ErrorKind::Unsupported);
-        }
+        // Go's Build normalizes a non-positive timeout to "unset".
+        assert!(c.client_keep_alive().is_none());
+
+        // Go's snake_case spellings are accepted and now mapped, not rejected.
+        let c: Config = serde_json::from_str(
+            r#"{"idle_timeout":30,"health_check_timeout":5,"permit_without_stream":true}"#,
+        )
+        .unwrap();
+        c.validate().unwrap();
+        let keepalive = c.client_keep_alive().unwrap();
+        assert_eq!(keepalive.time, Duration::from_secs(30));
+        assert_eq!(keepalive.timeout, Duration::from_secs(5));
+        assert!(keepalive.permit_without_stream);
+        // camelCase is not Go's spelling and unknown keys stay hard errors.
+        assert!(serde_json::from_str::<Config>(r#"{"idleTimeout":30}"#).is_err());
         assert!(serde_json::from_str::<Config>(r#"{"unknown_socket_option":true}"#).is_err());
     }
 
@@ -1653,5 +1894,225 @@ mod tests {
             assert_eq!(valid.read(&mut [0u8; 1]).await.unwrap(), 0);
         })
         .await;
+    }
+    /// grpc-go's clamps, defaults and the two different enable gates.
+    #[test]
+    fn go_keepalive_gates_clamps_and_defaults() {
+        let off = Config::default();
+        assert!(off.client_keep_alive().is_none());
+        assert!(off.server_keep_alive().is_none());
+        let permit = Config {
+            permit_without_stream: true,
+            ..Config::default()
+        };
+        assert_eq!(
+            permit.client_keep_alive(),
+            Some(KeepAlive {
+                time: CLIENT_MIN_PING,
+                timeout: KEEPALIVE_TIMEOUT,
+                permit_without_stream: true,
+            })
+        );
+        assert!(permit.server_keep_alive().is_none());
+        let configured = Config {
+            idle_timeout: 2,
+            health_check_timeout: 3,
+            ..Config::default()
+        };
+        assert_eq!(
+            configured.client_keep_alive(),
+            Some(KeepAlive {
+                time: CLIENT_MIN_PING,
+                timeout: Duration::from_secs(3),
+                permit_without_stream: false,
+            })
+        );
+        assert_eq!(
+            configured.server_keep_alive(),
+            Some(KeepAlive {
+                time: Duration::from_secs(2),
+                timeout: Duration::from_secs(3),
+                permit_without_stream: false,
+            })
+        );
+        let large = Config {
+            idle_timeout: 40,
+            health_check_timeout: -5,
+            ..Config::default()
+        };
+        let keepalive = large.client_keep_alive().unwrap();
+        assert_eq!(keepalive.time, Duration::from_secs(40));
+        assert_eq!(keepalive.timeout, KEEPALIVE_TIMEOUT);
+        for config in [permit, configured, large] {
+            config.validate().unwrap();
+        }
+    }
+
+    /// Observe client PING frames on the wire; h2 answers the ACKs.
+    struct PingTap {
+        inner: BoxStream,
+        seen: Arc<AtomicUsize>,
+        carry: Vec<u8>,
+    }
+
+    impl PingTap {
+        fn new(inner: BoxStream, seen: Arc<AtomicUsize>) -> Self {
+            Self {
+                inner,
+                seen,
+                carry: Vec::new(),
+            }
+        }
+
+        /// HTTP/2 PING is an 8-byte payload with type 6; ACK is flag bit 0.
+        fn scan(&mut self, bytes: &[u8]) {
+            let mut window = std::mem::take(&mut self.carry);
+            window.extend_from_slice(bytes);
+            let mut found = 0;
+            let mut index = 0;
+            while index + 5 <= window.len() {
+                if window[index..index + 4] == [0, 0, 8, 6] && window[index + 4] & 0x01 == 0 {
+                    found += 1;
+                    index += 5;
+                } else {
+                    index += 1;
+                }
+            }
+            self.seen.fetch_add(found, Ordering::Relaxed);
+            let keep = window.len().saturating_sub(4);
+            self.carry = window[keep..].to_vec();
+        }
+    }
+
+    impl AsyncRead for PingTap {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let before = buf.filled().len();
+            ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+            let delta = buf.filled()[before..].to_vec();
+            this.scan(&delta);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PingTap {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    /// An idle h2 peer that counts the client's pings.
+    async fn ping_peer(keepalive: Option<KeepAlive>) -> (Client, Arc<AtomicUsize>, JoinHandle<()>) {
+        let pings = Arc::new(AtomicUsize::new(0));
+        let counter = pings.clone();
+        let (a, b) = tokio::io::duplex(8192);
+        let driver = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .handshake::<_, Bytes>(Box::new(PingTap::new(Box::new(b) as BoxStream, counter)))
+                .await
+                .unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let client = Client::handshake_with(
+            Box::new(a) as BoxStream,
+            config(),
+            "example.test",
+            keepalive,
+        )
+        .await
+        .unwrap();
+        (client, pings, driver)
+    }
+
+    const FAST: Duration = Duration::from_millis(300);
+
+    /// grpc-go: `PermitWithoutStream=false` suppresses pings while no RPC is
+    /// open; `true` keeps pinging.
+    #[tokio::test]
+    async fn client_keepalive_follows_permit_without_stream_like_go() {
+        let (client, pings, _driver) = ping_peer(Some(KeepAlive {
+            time: FAST,
+            timeout: Duration::from_secs(2),
+            permit_without_stream: false,
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(
+            pings.load(Ordering::Relaxed),
+            0,
+            "no open RPC must suppress client pings"
+        );
+        let tunnel = client.open().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            pings.load(Ordering::Relaxed) >= 1,
+            "an open RPC must make an idle connection ping"
+        );
+        drop(tunnel);
+
+        let (client, pings, _driver) = ping_peer(Some(KeepAlive {
+            time: FAST,
+            timeout: Duration::from_secs(2),
+            permit_without_stream: true,
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            pings.load(Ordering::Relaxed) >= 1,
+            "permit_without_stream pings with no open RPC"
+        );
+        drop(client);
+    }
+
+    /// Both roles configured the way Go configures them: an idle connection
+    /// survives the idle period and still relays a stream afterwards.
+    #[tokio::test]
+    async fn idle_connection_survives_with_keepalive_both_roles() {
+        let keepalive = KeepAlive {
+            time: FAST,
+            timeout: Duration::from_secs(2),
+            permit_without_stream: true,
+        };
+        let (a, b) = tokio::io::duplex(8192);
+        // Both handshakes must run concurrently: each waits for the other's
+        // HTTP/2 preface, exactly as the `pair()` helper does.
+        let (client, server) = tokio::join!(
+            Client::handshake_with(
+                Box::new(a) as BoxStream,
+                config(),
+                "example.test",
+                Some(keepalive)
+            ),
+            Server::handshake_with(Box::new(b) as BoxStream, config(), Some(keepalive)),
+        );
+        let client = client.unwrap();
+        let server = server.unwrap();
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let mut tunnel = client.open().await.unwrap();
+        let mut server = server;
+        let mut accepted = loop {
+            if let Some(accepted) = server.accept().await.unwrap() {
+                break accepted.stream;
+            }
+        };
+        tunnel.write_all(b"ping").await.unwrap();
+        tunnel.flush().await.unwrap();
+        let mut reply = [0; 4];
+        accepted.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"ping");
     }
 }
