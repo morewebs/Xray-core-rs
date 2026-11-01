@@ -1071,3 +1071,116 @@ restricts ALPN — the transport owns the selection, matching
 
 **Not claimed:** inbound XHTTP/3, prompt h3 stream teardown, the DoQ Go-client
 leg, platform/release evidence, and any inventory row outside these matrices.
+
+## November 1, 2026 — inbound XHTTP/3, MASQUE teardown, gRPC keepalive
+
+The two follow-ups recorded last increment landed, plus one more class-A gap
+found by a fresh rejection inventory. The driver still exits 0.
+
+### 1. Inbound XHTTP over HTTP/3 (landed, Go-client evidence)
+
+`transport/xhttp/http3.rs` gained the inbound half: a quinn **server** endpoint
+built from the compiled `tlsSettings` (ALPN forced `["h3"]`) and `quicParams`,
+accepting h3 connections and bridging **each h3 request into the existing
+`xhttp::Server::accept`** over an in-memory HTTP/1.1 duplex (request head/body
+written as `Content-Length` or chunked, response head/body parsed back and
+re-emitted as h3 frames). There is no second request handler — packet-up,
+stream-up, stream-one, padding, CORS and session bookkeeping all run through the
+same code HTTP/1.1 uses. `transport.rs` gained `InboundTransport.tls_settings` /
+`quic`, an `InboundListener::H3` variant wired into `bind`/`accept`/`local_addr`/
+`close`, and selects h3 exactly when `tlsSettings.alpn == ["h3"]`; the old
+inbound rejection is gone. `config.rs` supplies the compiled settings and passes
+`tls: None` for the h3 inbound, because TLS already happened at the QUIC layer
+and the accept path must not run it twice.
+
+**Evidence — the Go client against the native server**, not a fallback:
+`tests/xhttp_h3_inbound_go.rs` drives the reference binary as an XHTTP/3 client
+(through its real SOCKS inbound) at the native h3 inbound, for packet-up and
+stream-one, with a 30,000-byte transformed payload end to end, the server log
+asserting `listening QUIC for XHTTP/3`, exactly **1** inbound QUIC connection per
+session and `alpn=h3` on every connection. Native client ↔ native server guards
+(`transport::h3_inbound_tests`) stay as the direct ALPN/counter check.
+
+**Honest boundary:** inbound h3 with `sockopt` and with `finalmask` UDP masks are
+named rejections (neither is applied to the QUIC socket yet); Go's `hub.go` uses
+`ListenEarly` (0-RTT) and this endpoint does not enable early data, so 0-RTT
+resumption is not served — a client retrying without it succeeds, so there is no
+silent fallback.
+
+### 2. MASQUE h3 prompt teardown (fixed) and a rejection audit
+
+The teardown stall was **self-inflicted, not an h3 limitation**: the bridge used
+`tokio::join!(to_peer, from_peer)`, and `join!` keeps a completed future — with
+everything it captured — alive until the other pump finishes, so when the peer's
+FIN ended `from_peer` its duplex writer stayed open and the caller never saw EOF
+until connection close or the 30 s idle timeout. Instrumentation showed the FIN
+itself arriving (`c to_peer ended`, `s from_peer ended`, then nothing). The pumps
+are now `async move` and drop their endpoint inside the future, so EOF reaches the
+caller immediately: the arm test went from a 5 s timeout to a clean close in
+0.02 s, and the loopback test asserts the hub-side bridge completes on the client
+FIN (2 passed).
+
+Go's contract, for the record: `connectip.Conn.Close` queues a stream **FIN**,
+waits for the write loop, then `CancelRead(NO_ERROR)`; the peer's read loop sees
+EOF and queues its own FIN. The h3 crate supplies the same primitives.
+
+**Rejection audit (every named refusal in `transport/masque.rs`):** one stale
+refusal fixed — the `HTTP/3-only keys` message; those knobs (`congestion`,
+`bbrProfile`, windows, keepalive, `maxIdleTimeout`, GSO/PMTU) are **not**
+`masqueSettings` fields in Go at all, they arrive via `streamSettings.quicParams`
+in `dialer.go`, so the message now names the real reason. The module header that
+claimed "HTTP/2 branch only" is fixed. Everything else is honest and kept with
+its Go citation (path/header/host validation, the URI-template and `connect-ip`
+flow refusals, h2 extended-CONNECT, status/oversize/capsule errors), and two
+deliberate deviations are now documented rather than hidden: this port's
+per-target CONNECT model requires the `*` placeholders Go sends verbatim, and it
+does not request `RequestAddresses`.
+
+### 3. gRPC HTTP/2 keepalive (implemented)
+
+The blanket refusal is gone; all three Go fields are implemented with their exact
+gates and clamps: spellings `idle_timeout`, `health_check_timeout`,
+`permit_without_stream` (`infra/conf/transport_method.go`, whose `Build` only
+normalises negatives and validates nothing); the client applies them iff
+`idle > 0 || health > 0 || permit_without_stream`, the server iff either timeout
+is set, `permit_without_stream` being client-only; and grpc-go's library
+semantics are reproduced — client `Time` minimum **10 s**, server `Time` minimum
+**1 s**, `Timeout` defaulting to **20 s**.
+
+**Observable evidence, not acceptance:** a PING-counting HTTP/2 peer proves the
+schedule — with `permit_without_stream=false`, zero pings while no RPC is open
+and ≥1 within ~1 s of opening one; with `true`, pings with no RPC at all. A 1.2 s
+idle period with both roles configured survives and a fresh stream still relays
+end to end. Writing those tests caught two real defects in the implementation
+(`idle_time()` returned the stored timestamp instead of time-since-activity, so a
+never-touched connection never pinged; and a sequential-handshake deadlock in the
+test).
+
+**One documented gap:** grpc-go's server-side `EnforcementPolicy` (default 5 min
+`MinTime`, GOAWAY for stream-less pings) is not expressible with `h2` 0.4.19,
+which auto-acks peer PINGs inside the connection task and never surfaces them.
+It is not Xray-configurable (`hub.go` passes only Time/Timeout), so no
+configurable behaviour is lost.
+
+### 4. Two stale tests repaired (Lead)
+
+The gRPC change invalidated two committed expectations, both repaired to pin the
+new contract: `protobuf_encode::rejects_outside_the_decoder_envelope` no longer
+lists gRPC keepalive as an encoder rejection, and `grpc_runtime`'s
+misplaced-settings test now asserts that the three Go keepalive fields **validate**
+while misplaced settings and non-h2 ALPN still fail.
+
+### Gates
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` clean.
+- `cargo test --workspace --locked` **49 target summaries, 1655 passed, 0 failed,
+  44 ignored** (+7 tests this increment).
+- `python -B rust/interop/run.py` **exit 0**: `interop` 93, `transport_interop` 6,
+  `xhttp_modes` 14, `protobuf_interop` 35, HandlerService 3, RoutingService 1,
+  pinned fixtures 5, plus the DNS and UDP parity records.
+
+**Not claimed:** MASQUE `quicParams` application (task-27 on the board), inbound
+h3 with sockopt/finalmask, h3 0-RTT, grpc-go's `EnforcementPolicy`, the DoQ
+Go-client leg, platform/release evidence, and any inventory row outside these
+matrices.
