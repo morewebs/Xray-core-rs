@@ -699,10 +699,19 @@ impl StreamSettings {
         }
         Ok(crate::transport::InboundTransport {
             sockopt,
-            tls: tls
-                .as_ref()
-                .map(crate::transport::tls::TlsServer::new)
-                .transpose()?,
+            // The inbound h3 listener builds its own QUIC endpoint from these.
+            tls_settings: tls.clone(),
+            quic: self.quic_params()?,
+            tls: if tls.as_ref().is_some_and(|settings| settings.alpn == ["h3"]) {
+                // TLS already completed at the QUIC layer; the h3 listener
+                // bridges plaintext per-request streams into the same handler,
+                // so the accept path must not run TLS a second time.
+                None
+            } else {
+                tls.as_ref()
+                    .map(crate::transport::tls::TlsServer::new)
+                    .transpose()?
+            },
             tcp_header: self.tcp_header()?,
             xdrive: self.xdrive_settings()?,
             reality,

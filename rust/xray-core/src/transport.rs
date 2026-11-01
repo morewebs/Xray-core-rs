@@ -52,6 +52,9 @@ pub(crate) enum InboundListener {
     Kcp(kcp::KcpListener),
     Unix(unix_listener::UnixListener),
     Xdrive(xdrive::stream::XdriveListener),
+    /// Inbound HTTP/3 (QUIC) listener; each accepted item is a bridged request
+    /// stream for the ordinary accept path.
+    H3(xhttp::http3::Inbound),
 }
 
 impl InboundListener {
@@ -59,6 +62,7 @@ impl InboundListener {
         match self {
             Self::Tcp(listener, _, _) => listener.local_addr(),
             Self::Kcp(listener) => Ok(listener.local_addr()),
+            Self::H3(listener) => Ok(listener.local_addr()),
             // Go's UnixConnWrapper masks both peers as 0.0.0.0 addresses;
             // the socket path itself is not a SocketAddr.
             Self::Unix(_) => Ok(std::net::SocketAddr::new(
@@ -110,6 +114,7 @@ impl InboundListener {
                 let (stream, source) = listener.accept().await?;
                 Ok((stream, source, xdrive::stream::PLACEHOLDER_ADDR))
             }
+            Self::H3(listener) => listener.accept().await,
         }
     }
 
@@ -119,6 +124,10 @@ impl InboundListener {
             Self::Kcp(listener) => listener.close().await,
             Self::Unix(listener) => listener.close(),
             Self::Xdrive(listener) => listener.close().await,
+            Self::H3(listener) => {
+                listener.close();
+                Ok(())
+            }
         }
     }
 }
@@ -127,6 +136,11 @@ impl InboundListener {
 pub(crate) struct InboundTransport {
     pub sockopt: Option<std::sync::Arc<sockopt::CompiledSockopt>>,
     pub tls: Option<tls::TlsServer>,
+    /// Compiled `tlsSettings`; the inbound HTTP/3 listener needs the ALPN list
+    /// and certificate material to build its QUIC endpoint.
+    pub tls_settings: Option<tls::TlsSettings>,
+    /// Compiled `quicParams` for the inbound HTTP/3 listener.
+    pub quic: finalmask::QuicParams,
     /// The `tcpSettings.header` obfuscation (Go's tcp.Config header
     /// authenticator): applied inside the accept, after TLS.
     pub tcp_header: Option<headers::HeaderCodec>,
@@ -149,6 +163,28 @@ pub(crate) struct InboundTransport {
 
 impl InboundTransport {
     pub async fn bind(&self, address: std::net::SocketAddr) -> io::Result<InboundListener> {
+        // Go's XHTTP hub derives `isH3` from `tlsSettings.alpn == ["h3"]` and
+        // serves QUIC instead of TCP; TLS already completed at the QUIC layer.
+        if let Some(settings) = &self.tls_settings
+            && settings.alpn == ["h3"]
+            && self.xhttp.is_some()
+        {
+            if self.sockopt.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "XHTTP HTTP/3 inbound with sockopt is not implemented; remove sockopt for this inbound",
+                ));
+            }
+            if self.finalmask.as_ref().is_some_and(|chain| chain.has_udp()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "XHTTP HTTP/3 inbound with finalmask UDP masks is not implemented; remove them for this inbound",
+                ));
+            }
+            return xhttp::http3::serve_inbound(address, settings, &self.quic)
+                .await
+                .map(InboundListener::H3);
+        }
         if let Some(settings) = &self.xdrive {
             // The object store is the channel; the address is advisory
             // (Go's Serve ignores it the same way).
@@ -470,7 +506,7 @@ impl OutboundTransport {
             // Go's websocket dialer routes through the browser dialer when
             // armed (XRAY_BROWSER_DIALER): the browser performs the TCP+WS
             // dial and relays the established data channel. Early data (the
-            // `ed` subprotocol) is not carried through the browser path —
+            // `ed` subprotocol) is not carried through the browser path Ã¢â‚¬â€
             // documented in PARITY_AUDIT.
             if crate::transport::browser_dialer::has_browser() {
                 let protocol = if self.tls.is_some() { "wss" } else { "ws" };
@@ -515,7 +551,7 @@ impl OutboundTransport {
     ///
     /// Go reference (transport/internet/masque/dialer.go): the masque dialer
     /// is registered via `internet.RegisterTransportDialer(protocolName,
-    /// Dial)` and receives the *outbound's* destination — the proxy-server
+    /// Dial)` and receives the *outbound's* destination Ã¢â‚¬â€ the proxy-server
     /// address the runtime is dialing, never the inner protocol's final
     /// target. `dialHTTP2` forces `dest.Network = TCP`, dials TCP+TLS+h2 to
     /// that destination, and establishes the CONNECT-IP tunnel with the
@@ -525,8 +561,8 @@ impl OutboundTransport {
     /// returned tunnel in a wireguard TUN netstack and dials the final target
     /// through it: `t.tnet.Dial("tcp", ob.Target.NetAddr())`). The
     /// composition for a generic proxy over the masque transport is therefore
-    /// that the tunneled target IS the destination — the proxy server itself
-    /// — and the masque server connects to exactly that address; the inner
+    /// that the tunneled target IS the destination Ã¢â‚¬â€ the proxy server itself
+    /// Ã¢â‚¬â€ and the masque server connects to exactly that address; the inner
     /// protocol carries its real destination inside. This port's per-target
     /// stream model (transport/masque.rs) encodes that destination in the
     /// extended-CONNECT path, so the runtime needs no TUN netstack here.
@@ -657,7 +693,7 @@ async fn open_tcp_tls(dial: TcpDial<'_>) -> anyhow::Result<(BoxStream, std::net:
 // Marks a task that is already resolving a `sockopt.domainStrategy` name. The
 // DNS app's own queries are dispatched through the outbound manager, so a
 // proxy outbound whose *server name* needs that same DNS app would resolve
-// itself forever — the native analog of Go's `SkipDNSResolve` cycle guard.
+// itself forever Ã¢â‚¬â€ the native analog of Go's `SkipDNSResolve` cycle guard.
 tokio::task_local! {
     static DOMAIN_STRATEGY_RESOLVING: ();
 }
@@ -910,7 +946,7 @@ async fn race_tcp_dial(
 
 /// The MASQUE dial candidates, mirroring how [open_tcp_tls] resolves the
 /// destination: the `resolved` override wins, an IP destination dials its
-/// literal, and a domain destination resolves through `lookup_host` — the
+/// literal, and a domain destination resolves through `lookup_host` Ã¢â‚¬â€ the
 /// same resolver `TcpStream::connect((host, port))` uses in the TCP arm.
 async fn masque_dial_addresses(
     destination: &crate::address::Destination,
@@ -957,9 +993,9 @@ async fn dial_masque_client(
 /// One MASQUE extended-CONNECT tunnel bound to the client that owns its
 /// HTTP/2 connection.
 ///
-/// Unlike the gRPC transport — where the `Tunnel` returned by
+/// Unlike the gRPC transport Ã¢â‚¬â€ where the `Tunnel` returned by
 /// `grpc::Client::open` retains the connection driver itself, letting the
-/// short-lived `Client` handle drop after `connect_resolved` —
+/// short-lived `Client` handle drop after `connect_resolved` Ã¢â‚¬â€
 /// `masque::H2Stream` does not hold the driver: only
 /// [masque::MasqueClient] keeps it, and its `Driver` aborts the h2
 /// connection task when the last client drops (the component's own tests
@@ -1202,5 +1238,126 @@ mod socket_runtime_tests {
         // without waiting the 1s try delay (Go's timer.Reset(0)).
         assert_eq!(attempts[0].1, attempts[1].1);
         assert_eq!(attempts[2].1.duration_since(attempts[0].1), Duration::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod h3_inbound_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn pem_lines(pem: &str) -> Vec<String> {
+        pem.lines().map(str::to_owned).collect()
+    }
+
+    async fn relay(mode: &str, size: usize) {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let certificate = cert.pem();
+        let key = signing_key.serialize_pem();
+        let server_tls: tls::TlsSettings = serde_json::from_value(serde_json::json!({
+            "alpn": ["h3"],
+            "certificates": [{"certificate": pem_lines(&certificate), "key": pem_lines(&key)}],
+        }))
+        .unwrap();
+        let client_tls: tls::TlsSettings = serde_json::from_value(serde_json::json!({
+            "serverName": "127.0.0.1",
+            "disableSystemRoot": true,
+            "alpn": ["h3"],
+            "certificates": [{"certificate": pem_lines(&certificate), "usage": "verify"}],
+        }))
+        .unwrap();
+        let settings = serde_json::json!({
+            "mode": mode,
+            "path": "/h3",
+            "scMaxEachPostBytes": 8192,
+            "scMinPostsIntervalMs": 1,
+        });
+        let transport = InboundTransport {
+            tls_settings: Some(server_tls),
+            xhttp: Some(xhttp::Server::new(
+                xhttp::Config::from_json(&settings).unwrap(),
+            )),
+            ..Default::default()
+        };
+        let mut listener = transport.bind(([127, 0, 0, 1], 0).into()).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (connections, alpn) = match &listener {
+            InboundListener::H3(listener) => listener.counters(),
+            _ => panic!("xhttp h3 inbound must bind a QUIC listener"),
+        };
+        let serving = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _, _)) = listener.accept().await else {
+                    break;
+                };
+                let transport = transport.clone();
+                tokio::spawn(async move {
+                    if let Ok(AcceptedTransport::Single(Some(mut tunnel), _)) =
+                        transport.accept(stream).await
+                    {
+                        let mut buffer = [0; 8192];
+                        loop {
+                            match tunnel.read(&mut buffer).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(count) => {
+                                    if tunnel.write_all(&buffer[..count]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let config = xhttp::Config::from_json(&settings)
+            .unwrap()
+            .with_authority(format!("127.0.0.1:{port}"), true)
+            .unwrap()
+            .with_transport_settings(Some(client_tls.clone()), finalmask::QuicParams::default());
+        let connector = xhttp::http3::connector(
+            format!("127.0.0.1:{port}"),
+            "127.0.0.1".into(),
+            &client_tls,
+            &finalmask::QuicParams::default(),
+        )
+        .unwrap();
+        let tunnel = xhttp::http3::connect(config, connector).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(tunnel);
+        let payload: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+        let expected = payload.clone();
+        let sending = tokio::spawn(async move {
+            writer.write_all(&payload).await.unwrap();
+        });
+        let mut output = vec![0; expected.len()];
+        reader.read_exact(&mut output).await.unwrap();
+        sending.await.unwrap();
+        assert_eq!(
+            output, expected,
+            "inbound {mode} h3 relay changed the payload"
+        );
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "one XHTTP session over one QUIC connection"
+        );
+        let negotiated = alpn.lock().unwrap().clone();
+        assert!(
+            negotiated.iter().all(|protocol| protocol == "h3"),
+            "inbound connection ALPN must be h3: {negotiated:?}"
+        );
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn inbound_h3_packet_up_feeds_existing_handler() {
+        relay("packet-up", 40_000).await;
+    }
+
+    #[tokio::test]
+    async fn inbound_h3_stream_one_feeds_existing_handler() {
+        relay("stream-one", 20_000).await;
     }
 }
