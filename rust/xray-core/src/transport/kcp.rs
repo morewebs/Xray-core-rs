@@ -62,8 +62,15 @@ impl StreamOptions {
             .is_some_and(|s| !s.is_empty() && s != "none")
             || self.legacy_seed.as_deref().is_some_and(|s| !s.is_empty())
         {
+            // Go's `xray.transport.internet.kcp.Config` has no `header` or
+            // `seed` field any more (they were removed), so the reference simply
+            // drops these JSON keys as unknown and applies no obfuscation. This
+            // decoder refuses them instead of silently accepting an inert knob,
+            // and says why so a config that "works" in Go is not left a mystery.
             return Err(unsupported(
-                "legacy KCP header/seed obfuscation is not implemented",
+                "KCP \"header\"/\"seed\" were removed from the source configuration: \
+                 Go ignores them as unknown keys and applies no obfuscation, so this \
+                 decoder refuses them rather than accepting an inert setting",
             ));
         }
         Ok(())
