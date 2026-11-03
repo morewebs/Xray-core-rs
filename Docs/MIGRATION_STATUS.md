@@ -1184,3 +1184,105 @@ while misplaced settings and non-h2 ALPN still fail.
 h3 with sockopt/finalmask, h3 0-RTT, grpc-go's `EnforcementPolicy`, the DoQ
 Go-client leg, platform/release evidence, and any inventory row outside these
 matrices.
+
+## November 3, 2026 — masquerade, MASQUE QUIC parameters, and 0-RTT plumbing
+
+The three items scoped after the last increment are landed and verified; the
+complete driver still exits 0. One of them exposed a dependency-level mapping
+defect worth recording.
+
+### 1. Hysteria masquerade `file` and `proxy` (landed, evidenced)
+
+Both Go masquerade types were named rejections; they now work on the existing
+masquerade plumbing (no second server stack), selected exactly as `hub.go` does.
+
+- **`file`** (`http.FileServer(http.Dir(dir))`): percent-decoded path, refuses the
+  platform separator and NUL like Go's `http.Dir` (a real Windows parity detail),
+  canonicalises and checks the root prefix so `..`, encoded traversal and symlink
+  escapes cannot leave the root, 301 for a directory without a trailing slash,
+  `index.html`, extension content types, `Content-Length`, RFC 1123
+  `Last-Modified`, HEAD without a body, 404/403.
+- **`proxy`** (`httputil.ReverseProxy`): hop-by-hop stripped, the client `Host`
+  kept unless `rewriteHost`, `X-Forwarded-For`/`-Host`/`-Proto` only when
+  `xForwarded` (XFF appended to an existing value), https upstreams over rustls
+  with `insecure` mapping to a no-verify verifier, upstream failure → Go's empty
+  **502**, responses bounded at 8 MiB (Go streams; recorded limit).
+
+**Evidence:** `--lib transport::hysteria` 13 passed — a temp-dir file test that
+serves index/nested/CSS content and refuses five traversal forms
+(`/../`, `/%2e%2e/`, `/nested/../../`, `/..\`, `/%5c..%5c`) with no bytes while a
+real file outside the root stays unread; a proxy test whose loopback upstream
+observes the rewritten `Host` and the three `X-Forwarded-*` headers, the
+no-flags case, and the dead-upstream 502. `--test hysteria_runtime` 15 passed.
+
+**Recorded gaps:** Go's automatic directory *listing* (when `index.html` is
+absent) answers 403 here; `url: unix://<path>` / a bare path (Go dials the URL
+path as a unix socket) stays a **named platform rejection** — no Windows
+equivalent.
+
+### 2. MASQUE now applies `streamSettings.quicParams` (task-27 closed)
+
+The parameters are compiled in `config.rs` onto the outbound transport, carried
+through `transport.rs` into `MasqueClient::dial` and `Hub::bind_h3`, and applied
+in `h3_impl::quic_transport`: the four receive windows, `MaxIdleTimeout` (30 s
+when 0), `KeepAlivePeriod` (Go's 10 s when 0), `InitialPacketSize 1350`, the
+stream limit, datagrams, the path-MTU switch, and the congestion mapping (Go's
+switch verbatim — `reno` default, `""|bbr|brutal` → BBR with profile,
+`force-brutal` → Brutal, unknown → named rejection) installed through the
+hysteria BBR/Brutal factories on the vendored quinn.
+
+**The investigation found a real dependency-level defect:** Go hardcodes
+`MaxIncomingStreams: -1` (unlimited); mapping that to a concrete value near
+`u32::MAX` **stalls the h3 handshake** in this quinn/h3 pair. The port therefore
+advertises 1,048,576 concurrent bidirectional streams (documented in
+`h3_impl.rs`), which is unlimited for any reachable use and keeps the handshake
+healthy.
+
+**Evidence:** `tests/masque_h3_transport.rs` gained
+`h3_quic_params_reach_the_connection` — a hub and client built with
+`force-brutal`, 4 MiB/12 MiB windows, a 4 s idle timeout and PMTU discovery
+disabled, asserting the applied values through `applied_quic()` on both sides and
+relaying payloads, plus the existing relay/datagram/ALPN tests (3 passed) and
+`masque_transport` 5 / `masque_congestion` 3.
+
+### 3. QUIC 0-RTT for XHTTP/3 (plumbing landed; accepted-early-data unproven)
+
+Go's `hub.go` uses `ListenEarly`, so the reference *serves* 0-RTT — but it never
+enables `tlsSettings.MaxEarlyData` and installs no client session cache, so in
+practice its own client does not attempt it. The native side now matches and goes
+slightly further: the inbound accepts early data, the client installs an
+in-memory session store and attempts `into_0rtt`, a bodyless downlink GET may be
+opened in the early epoch, and the refusal path is explicit — quinn resets every
+early stream, so the h3 client is rebuilt at 1-RTT and the idempotent GET is
+replayed; a stream-one request that carries the tunnel body is never written in
+the early epoch. `ZeroRtt::{NotAttempted, Accepted, Rejected}` is exposed through
+`connect_observed`.
+
+**Honest status:** the *accepted* branch is **not proven**. In this harness the
+quinn/rustls pair hands the client no resumable session ticket, so `into_0rtt()`
+returns `Err` on every attempt. Two guards pin that state rather than pretending:
+`zero_rtt_attempt_is_replay_safe_without_a_cached_ticket` (two consecutive
+sessions both report `NotAttempted`, both relay a 5 KB transformed payload, ALPN
+`h3`, exactly two QUIC connections) and
+`raw_quinn_resumption_is_unavailable_in_this_harness`, which fails the day a
+ticket becomes available and points at the code to extend. Closing it needs a
+client session store that actually absorbs `insert_tls13_ticket` for this
+quinn+rustls combination, after which the accepted and refused phases are already
+written.
+
+### Gates
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` clean.
+- `cargo test --workspace --locked` **49 target summaries, 1662 passed, 0 failed,
+  44 ignored** (+7 tests this increment).
+- `python -B rust/interop/run.py` **exit 0** after rebuilding the five reference
+  peers from `b032f4c6`: `interop` 93, `transport_interop` 6, `xhttp_modes` 14,
+  `protobuf_interop` 35, HandlerService 3, RoutingService 1, pinned fixtures 5,
+  plus the DNS and UDP parity records.
+
+**Not claimed:** accepted-early-data 0-RTT, Go's 0-RTT client behaviour (which
+the reference does not exercise either), masquerade directory listing and the
+unix-socket proxy scheme, inbound h3 with sockopt/finalmask, grpc-go's
+`EnforcementPolicy`, the DoQ Go-client leg, platform/release evidence, and any
+inventory row outside these matrices.
