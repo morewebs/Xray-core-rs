@@ -203,7 +203,7 @@ impl GoServer {
             let count = Arc::clone(&counted_count);
             let alpn = Arc::clone(&counted_alpn);
             Box::pin(async move {
-                let connection = inner().await?;
+                let (connection, accepted) = inner().await?;
                 let negotiated = connection
                     .handshake_data()
                     .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
@@ -212,7 +212,7 @@ impl GoServer {
                     .unwrap_or_default();
                 alpn.lock().unwrap().push(negotiated);
                 count.fetch_add(1, Ordering::SeqCst);
-                Ok(connection)
+                Ok((connection, accepted))
             })
         });
         let deadline = Instant::now() + Duration::from_secs(10);
