@@ -308,3 +308,81 @@ configuration today, or refusing is exactly what Go does:
   `transport/finalmask.rs:336` and `hysteria_endpoint.rs:100,103`.
 - `rust/notes/AGENT_WORK.md` is Go-tree history only; no current claim checked
   there conflicts with the native source.
+
+---
+
+## Status refresh — 2026-11-03 (commit `2ca80bbb`, clean tree)
+
+The inventory above was taken on 2026-10-31 at `4c6d7936`. Six increments have
+landed since, so this section re-measures the rejections against the current
+source and records what closed. The original rows are kept for their Go
+citations; where a row below says "closed", the feature is implemented and
+evidenced (see `Docs/MIGRATION_STATUS.md` for the dated entry).
+
+### Closed since the first register
+
+| Area | What closed | Evidence pointer |
+| --- | --- | --- |
+| TLS fingerprints | *not* closed — see the open table | — |
+| Hysteria congestion | BBR/Brutal/Reno implemented and wired; the default resolves to pinned `Bbr(Standard)` | `--test hysteria_runtime` (15), config contract test |
+| Hysteria masquerade | `file` and `proxy` handlers (traversal-safe file tree, rewriteHost / X-Forwarded-* / insecure proxy, empty 502) | `--lib transport::hysteria` (13), `--test hysteria_runtime` (15) |
+| finalmask chains | `fragment` (TCP), `noise` and `salamander` (UDP) parse, compile and install on both directions, including under Shadowsocks-2022 UDP; `header-custom` TCP and UDP-prefix installed with role-typed adapters | `--lib transport::finalmask` (33), `--test finalmask_custom` (3), `--test finalmask_runtime` (2) |
+| XHTTP | `xmux` policy, `downloadSettings`, custom `sessionIDTable`/`sessionIDLength`, HTTP/3 outbound **and** inbound (Go client ↔ native server), HTTP/2 keepalive plumbing via the loop's shared handler | `--lib transport::xhttp` (70), `xhttp_modes` (14), `xhttp_h3_go` (2), `xhttp_h3_inbound_go` (2) |
+| MASQUE | HTTP/3 branch (`, :protocol connect-ip`, RFC 9297 datagrams), prompt h3 teardown, and `streamSettings.quicParams` applied (windows, idle, keepalive, packet size, stream limit, PMTU, congestion mapping) | `--lib transport::masque` (26), `masque_h3_transport` (3), `masque_transport` (5), `masque_congestion` (3) |
+| DoQ | `quic+local://` nameserver implemented and evidenced against a pinned quic-go server fixture (the Go *client* leg stays blocked on a user-authorized trust anchor) | `dns_doq_parity.py`, `--lib transport::dns` |
+| gRPC | HTTP/2 keepalive (`idle_timeout`, `health_check_timeout`, `permit_without_stream`) with Go's gates, clamps and defaults | `--lib transport::grpc` (26), PING-counting tests |
+| HTTP proxy | per-request keepalive loop, response framing, `allowTransparent`, URL/Host precedence, hop-by-hop on the upstream write, exact 400/407 bytes, no X-Forwarded-For | `http_attrs::plain_http_keepalive_*`, `--lib protocol::http` (15) |
+| sockopt | `domainStrategy` (Go DialSystem order, resolver injected from the DNS app) and `happyEyeballs` (TcpRaceDial) implemented; circular-DNS configs fail closed instead of aborting | `--test sockopt_dial_runtime` (3), `--lib transport` (442) |
+| Config/protobuf | wire-origin FakeDNS fails closed; `convert pb` materialises Go's post-processed defaults; CLI surface matched against the reference (0 exit-code mismatches over a 72-case differential) | `protobuf_interop` (35), `--test protobuf_interop`, CLI differential |
+
+### Open rejections at `2ca80bbb`
+
+Class **a** = Go implements it and the native runtime lacks it; class **b** =
+deliberate platform/security refusal with the reason named.
+
+| # | Area | Trigger | Message / site | Class | Note |
+| --- | --- | --- | --- | --- | --- |
+| O1 | sockopt | `sockopt` on kcp/mkcp/hysteria/masque/xdrive | `config.rs:394` "that transport creates its own sockets…" | a | Go applies `SocketConfig` in every dialer/listener. |
+| O2 | sockopt | `domainStrategy`, `addressPortStrategy` non-None | `config.rs:401` needs SRV/TXT resolution | a | no SRV/TXT resolver in std/tokio; the DNS app is A/AAAA only. |
+| O3 | sockopt | `trustedXForwardedFor` | `config.rs:407` native HTTP adapters do not surface headers | a | XFF trust list only meaningful where Go applies it. |
+| O4 | sockopt | `penetrate` | `config.rs:413` only XHTTP downloadSettings/dialerProxy consume it | a | those two paths are not wired to inherit socket options. |
+| O5 | app | root `metrics` (pprof) | `config.rs:1631` | a | no profiler surface; the encoder also refuses it. |
+| O6 | API | an unregistered service tag | `config.rs:99` "API service {service:?} is not integrated yet" | a | per-service; the registered set is what the CLI/interop exercise. |
+| O7 | DNS | `queryStrategy: UseSystem` | `config/dns.rs:133` needs system-route discovery | a | |
+| O8 | DNS | some nameserver address kinds | `config/dns.rs:179`, `:236` classic-DNS hostname bootstrap | a | a hostname without explicit bootstrap is refused by design (no implicit system DNS). |
+| O9 | DNS | `enableParallelQuery`, `useSystemHosts`, empty `servers` | `config/dns.rs:381/385/389` | a | under active work this increment. |
+| O10 | protobuf | app / inbound / outbound / transport / security / API service / log destination / extensions / freedom address-only redirects / dokodemo `unix` / original-destination | `config/protobuf.rs:46,117,394,601,753,825,961,1023,1183,1438,1552`; `config/protobuf_encode.rs:40,45,433,532,1031` | a | projection breadth; each fails closed with the named type. |
+| O11 | TUN | `dns`, `autoSystemRoutingTable`, `autoOutboundsInterface`, `desc`, inherited descriptors | `protocol/tun.rs:97,102,116`; `protocol/tun/native.rs:342`; `runtime/tun_inbound.rs:134,153,157,164,289` | a/b | OS plumbing; the platform limits are named on this build. |
+| O12 | TUN packet | IPv4 fragment reassembly; IPv6 extension headers + reassembly | `protocol/tun/packet.rs:126,150` | a | needs a reassembly implementation before TUN carries fragmented traffic. |
+| O13 | fallback | a fallback entry with `network` | `runtime/fallback.rs:169` | a | |
+| O14 | XHTTP | inbound h3 with `sockopt` or `finalmask` UDP masks | `transport.rs:175,181` | a | neither is applied to the QUIC socket yet. |
+| O15 | XHTTP | packet-up / stream-up over HTTP/2 | `transport.rs:406` | a | under active work this increment. |
+| O16 | XHTTP | compressed response bodies | `transport/xhttp.rs:377`, `http2.rs:488` | a | gzip/deflate on the response path. |
+| O17 | finalmask | `header-custom` UDP `standalone` | `transport/finalmask.rs:900` | a | under active work this increment. |
+| O18 | finalmask | `sudoku`, `xmc`, `mkcp-legacy`, `xdns`, `xicmp`, `realm`, `udphop`, `salamander.packetSize` | `transport/finalmask.rs:950,981` | a | no native codec for these types. |
+| O19 | KCP | UDP masks, custom socket settings, legacy header/seed | `transport/kcp.rs:54,57,66` | a | |
+| O20 | TLS | `fingerprint` impersonation, ECH, `ocspStapling`, server-side `fromMitm` name/ALPN | `transport/tls.rs:121,129,133,144,615`; `config/protobuf_encode.rs:2558` | a | rustls has no uTLS/ECH/OCSP-stapling surface; this is the largest single class. |
+| O21 | REALITY | HelloRetryRequest | `transport/reality/handshake/server/hello.rs:174` | a | HRR/PSK resumption. |
+| O22 | sockopt | original-destination socket receive | `transport/sockopt.rs:214` | b | `SO_ORIGINAL_DST` is Linux-only and needs transparent-inbound wiring. |
+| O23 | unix | abstract unix sockets on Windows | `transport/unix_listener.rs:65` | b | Go's NUL-prefixed sockaddr has no Windows equivalent. |
+| O24 | XDRIVE | a storage backend | `transport/xdrive.rs:77` | a | requires the external storage service. |
+| O25 | hysteria | masquerade proxy over a unix socket | `transport/hysteria_endpoint.rs:1634` | b | Go dials the URL path as a unix socket; no Windows equivalent. |
+| O26 | geodata | HTTPS asset downloads | `geodata/update.rs:105` | a | blocked on the TLS fingerprint class (O20). |
+| O27 | users | VLESS encryption/reverse/test settings; VMess experiments | `runtime/user_management.rs:292,416` | a | user-management surface breadth. |
+| O28 | masque | address assignment / per-target CONNECT deviation | module docs in `transport/masque.rs` | b | documented deviation, not a rejection: this port encodes the target in the path and does not request `RequestAddresses`. |
+| O29 | xhttp h3 | 0-RTT accepted branch | `transport/xhttp/http3.rs` module docs | n/a | plumbing landed; unproven because this harness issues no resumable session ticket (two guard tests pin it). |
+
+### Stale diagnostics to fix (not gaps)
+
+- `transport.rs:296` still says "native XHTTP HTTP/3 inbound is not implemented"
+  in the **TCP** accept path. Inbound h3 *is* implemented (over QUIC, via the
+  `InboundListener::H3` variant); the branch only means an h3 ALPN cannot arrive
+  on a TCP socket. The message should say that instead — a wording fix, not a
+  feature.
+
+### Totals
+
+Open rejections: **29 rows** — 24 class **a**, 4 class **b**, 1 unproven-but-
+plumbed. The largest remaining classes are the TLS family (O20, which also
+blocks O26), the protobuf projection breadth (O10), TUN OS integration (O11/O12)
+and sockopt's remaining dial-path knobs (O1–O4).
