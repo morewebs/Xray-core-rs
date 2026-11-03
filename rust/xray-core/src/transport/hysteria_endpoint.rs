@@ -96,12 +96,23 @@ impl MasqueradeSettings {
                     )?
                 },
             }),
-            "file" => bail!(
-                "hysteria masquerade type \"file\" is not ported; serve static files with a real server"
-            ),
-            "proxy" => bail!(
-                "hysteria masquerade type \"proxy\" is not ported; terminate masqueraded virtual hosts with a real server"
-            ),
+            // Go `hub.go` L216-217: http.FileServer(http.Dir(config.MasqFile)).
+            "file" => {
+                ensure!(
+                    !self.dir.is_empty(),
+                    "hysteria masquerade type \"file\" requires \"dir\""
+                );
+                Ok(Masquerade::File {
+                    root: std::path::PathBuf::from(&self.dir),
+                })
+            }
+            // Go `hub.go` L218-263: httputil.ReverseProxy plus the three flags.
+            "proxy" => Ok(Masquerade::Proxy {
+                upstream: ProxyUpstream::parse(&self.url)?,
+                rewrite_host: self.rewrite_host,
+                x_forwarded: self.x_forwarded,
+                insecure: self.insecure,
+            }),
             other => bail!("unknown masquerade type {other:?}"),
         }
     }
@@ -118,9 +129,47 @@ pub enum Masquerade {
         headers: std::collections::BTreeMap<String, String>,
         status: StatusCode,
     },
+    /// Go's `masqType: "file"`: `http.FileServer(http.Dir(dir))`.
+    File { root: std::path::PathBuf },
+    /// Go's `masqType: "proxy"`: a reverse proxy to `url`.
+    Proxy {
+        upstream: ProxyUpstream,
+        rewrite_host: bool,
+        x_forwarded: bool,
+        insecure: bool,
+    },
 }
 
 impl Masquerade {
+    /// Go `hub.go` L212-278: `""`/`404` and `"string"` are fixed answers;
+    /// `"file"` and `"proxy"` resolve per request.
+    async fn respond(
+        &self,
+        request: &Request<()>,
+        client: std::net::SocketAddr,
+    ) -> Result<(Response<()>, Option<Bytes>)> {
+        match self {
+            Self::NotFound | Self::String { .. } => Ok(self.response()),
+            Self::File { root } => Ok(serve_file(root, request)),
+            Self::Proxy {
+                upstream,
+                rewrite_host,
+                x_forwarded,
+                insecure,
+            } => {
+                forward_proxy(
+                    upstream,
+                    *rewrite_host,
+                    *x_forwarded,
+                    *insecure,
+                    request,
+                    client,
+                )
+                .await
+            }
+        }
+    }
+
     /// The masquerade response: the status/headers and the optional body Go
     /// writes for unauthenticated or non-auth requests.
     fn response(&self) -> (Response<()>, Option<Bytes>) {
@@ -130,6 +179,14 @@ impl Masquerade {
                     .status(StatusCode::NOT_FOUND)
                     .body(())
                     .expect("fixed 404 response"),
+                None,
+            ),
+            // Handled by `respond`; a fixed answer here would hide the request.
+            Self::File { .. } | Self::Proxy { .. } => (
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(())
+                    .expect("fixed masquerade fallback"),
                 None,
             ),
             Self::String {
@@ -1210,7 +1267,13 @@ async fn serve_connection(
                                 }
                                 (response, None)
                             }
-                            None => auth.options.masquerade.response(),
+                            None => match auth.options.masquerade.respond(&request, source).await {
+                                Ok(response) => response,
+                                Err(error) => {
+                                    tracing::debug!(%source, %error, "hysteria masquerade failed");
+                                    return;
+                                }
+                            },
                         };
                         let result = async {
                             stream.send_response(response).await?;
@@ -1528,6 +1591,466 @@ impl AsyncWrite for QuicProxyStream {
     }
 }
 
+/// Go `hub.go` L218-246: the reverse-proxy target and its dialling rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyUpstream {
+    /// `https` targets are dialled over TLS with `insecure` controlling
+    /// certificate verification.
+    secure: bool,
+    /// Authority exactly as written in `masqUrl` (`host` or `host:port`).
+    authority: String,
+    /// Upstream path prefix, `/` when the URL carries none.
+    base_path: String,
+}
+
+impl ProxyUpstream {
+    fn parse(url: &str) -> Result<Self> {
+        ensure!(
+            !url.is_empty(),
+            "hysteria masquerade type \"proxy\" requires \"url\""
+        );
+        let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+        let (authority, base_path) = match rest.find(['/', '?', '#']) {
+            Some(index) => (&rest[..index], &rest[index..]),
+            None => (rest, "/"),
+        };
+        match scheme.to_ascii_lowercase().as_str() {
+            "http" | "https" => {
+                ensure!(
+                    !authority.is_empty(),
+                    "hysteria masquerade proxy URL has no host"
+                );
+                Ok(Self {
+                    secure: scheme.eq_ignore_ascii_case("https"),
+                    authority: authority.to_owned(),
+                    base_path: base_path.to_owned(),
+                })
+            }
+            // Go `hub.go` L233-243 inside this branch: it replaces the URL with
+            // `http://localhost` and dials `u.Path` as a unix domain socket.
+            // Windows has no such dial here, so the shape stays a named
+            // rejection instead of silently proxying to localhost over TCP.
+            "" | "unix" => bail!(
+                "hysteria masquerade proxy over a unix socket (scheme {scheme:?}) is not ported: Go dials the URL path as a unix domain socket, which has no Windows equivalent"
+            ),
+            other => bail!("hysteria masquerade proxy has an unknown scheme {other:?}"),
+        }
+    }
+
+    /// The upstream request target: the configured path prefix plus the
+    /// client's path and query (`httputil.ProxyRequest.SetURL`).
+    fn target(&self, request: &Request<()>) -> String {
+        let prefix = self.base_path.trim_end_matches('/');
+        let path = request.uri().path();
+        let query = request
+            .uri()
+            .query()
+            .map(|query| format!("?{query}"))
+            .unwrap_or_default();
+        let joined = format!("{prefix}{path}");
+        let joined = if joined.is_empty() {
+            "/".to_owned()
+        } else {
+            joined
+        };
+        format!("{joined}{query}")
+    }
+}
+
+/// Percent-decode a request path, as Go's `URL.Path` already is.
+fn decode_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Go's `mime.TypeByExtension` for the types a decoy site actually serves.
+fn content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("json") => "application/json",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("ico") => "image/x-icon",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn fixed(code: StatusCode) -> (Response<()>, Option<Bytes>) {
+    (
+        Response::builder()
+            .status(code)
+            .body(())
+            .expect("fixed masquerade response"),
+        None,
+    )
+}
+
+/// Go `http.FileServer(http.Dir(root))` for one request: directory-safe
+/// resolution, `index.html` for directories, extension content types, HEAD
+/// without a body.
+///
+/// NOT PORTED, named: Go renders a directory listing when a directory has no
+/// `index.html`; this answers 403 instead, which keeps the same fail-closed
+/// identity without inventing an HTML listing Go would word differently.
+fn serve_file(root: &std::path::Path, request: &Request<()>) -> (Response<()>, Option<Bytes>) {
+    let Some(decoded) = decode_path(request.uri().path()) else {
+        return fixed(StatusCode::BAD_REQUEST);
+    };
+    // Go's http.Dir refuses names carrying the platform separator, which is a
+    // traversal vector on Windows, and NUL can truncate a path.
+    if decoded.contains('\\') || decoded.contains('\0') {
+        return fixed(StatusCode::FORBIDDEN);
+    }
+    let Ok(root) = root.canonicalize() else {
+        return fixed(StatusCode::NOT_FOUND);
+    };
+    let mut candidate = root.join(decoded.trim_start_matches('/'));
+    if candidate.is_dir() {
+        // Go redirects a directory without a trailing slash, then serves
+        // index.html from it.
+        if !request.uri().path().ends_with('/') {
+            let mut builder = Response::builder().status(StatusCode::MOVED_PERMANENTLY);
+            if let Ok(value) = http::HeaderValue::from_str(&format!("{}/", request.uri().path())) {
+                builder = builder.header(http::header::LOCATION, value);
+            }
+            return (builder.body(()).expect("redirect response"), None);
+        }
+        candidate = candidate.join("index.html");
+    }
+    let Ok(canonical) = candidate.canonicalize() else {
+        return fixed(StatusCode::NOT_FOUND);
+    };
+    // The resolved path (after symlinks) must stay inside the served root; this
+    // is what refuses `..` and encoded traversal that survives path joining.
+    if !canonical.starts_with(&root) {
+        return fixed(StatusCode::FORBIDDEN);
+    }
+    let bytes = match std::fs::read(&canonical) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return fixed(StatusCode::FORBIDDEN);
+        }
+        Err(_) => return fixed(StatusCode::NOT_FOUND),
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, content_type(&canonical))
+        .header(http::header::CONTENT_LENGTH, bytes.len());
+    if let Ok(modified) = canonical
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        && let Ok(value) = http::HeaderValue::from_str(&httpdate(modified))
+    {
+        builder = builder.header(http::header::LAST_MODIFIED, value);
+    }
+    let body = if request.method() == http::Method::HEAD {
+        None
+    } else {
+        Some(Bytes::from(bytes))
+    };
+    (builder.body(()).expect("file response"), body)
+}
+
+/// RFC 1123 date for `Last-Modified` (Go's `http.TimeFormat`).
+fn httpdate(time: std::time::SystemTime) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let seconds = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds / 86_400;
+    let rem = seconds % 86_400;
+    let (mut year, mut day_of_year) = (1970_i64, days);
+    loop {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let length = if leap { 366 } else { 365 };
+        if day_of_year < length {
+            break;
+        }
+        day_of_year -= length;
+        year += 1;
+    }
+    let month_lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let mut month = 0;
+    let mut day = day_of_year + 1;
+    while month < 12 {
+        let length = month_lengths[month] + i64::from(month == 1 && leap);
+        if day <= length {
+            break;
+        }
+        day -= length;
+        month += 1;
+    }
+    format!(
+        "{}, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+        DAYS[(days + 4).rem_euclid(7) as usize],
+        MONTHS[month],
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Go's `httputil.ReverseProxy` request framing (`hub.go` L247-263): hop-by-hop
+/// headers dropped, `Host` either the client's or the upstream's, and the three
+/// `X-Forwarded-*` headers only when `xForwarded` is set.
+fn upstream_head(
+    upstream: &ProxyUpstream,
+    target: &str,
+    request: &Request<()>,
+    client: std::net::SocketAddr,
+    rewrite_host: bool,
+    x_forwarded: bool,
+) -> Vec<u8> {
+    let mut head = format!("{} {target} HTTP/1.1\r\n", request.method());
+    let host = if rewrite_host {
+        upstream.authority.as_str()
+    } else {
+        request
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or(&upstream.authority)
+    };
+    head.push_str(&format!("Host: {host}\r\n"));
+    for (name, value) in request.headers() {
+        if matches!(
+            name.as_str(),
+            "host"
+                | "connection"
+                | "proxy-connection"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+        ) {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            head.push_str(&format!("{}: {value}\r\n", name.as_str()));
+        }
+    }
+    if x_forwarded {
+        let forwarded = match request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+        {
+            Some(previous) => format!("{previous}, {}", client.ip()),
+            None => client.ip().to_string(),
+        };
+        head.push_str(&format!("X-Forwarded-For: {forwarded}\r\n"));
+        if let Some(host) = request
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+        {
+            head.push_str(&format!("X-Forwarded-Host: {host}\r\n"));
+        }
+        head.push_str("X-Forwarded-Proto: http\r\n");
+    }
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+/// Buffered reverse proxy bounded by [`PROXY_MAX_BODY`]; Go streams instead, and
+/// that is the recorded limit here.
+const PROXY_MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// Go `hub.go` L247-263 response side: the upstream status, headers and body are
+/// relayed; a dial or read failure becomes Go's `502` with an empty body.
+async fn forward_proxy(
+    upstream: &ProxyUpstream,
+    rewrite_host: bool,
+    x_forwarded: bool,
+    insecure: bool,
+    request: &Request<()>,
+    client: std::net::SocketAddr,
+) -> Result<(Response<()>, Option<Bytes>)> {
+    let target = upstream.target(request);
+    let head = upstream_head(
+        upstream,
+        &target,
+        request,
+        client,
+        rewrite_host,
+        x_forwarded,
+    );
+    let exchange = async {
+        let stream = tokio::net::TcpStream::connect(&upstream.authority).await?;
+        let mut stream: crate::transport::BoxStream = if upstream.secure {
+            let config = if insecure {
+                rustls::ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
+                    .with_no_client_auth()
+            } else {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth()
+            };
+            {
+                let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+                let host = upstream
+                    .authority
+                    .split(':')
+                    .next()
+                    .unwrap_or(&upstream.authority)
+                    .to_owned();
+                let name = rustls::pki_types::ServerName::try_from(host)?;
+                Box::new(connector.connect(name, stream).await?)
+            }
+        } else {
+            Box::new(stream)
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream.write_all(&head).await?;
+        stream.flush().await?;
+        let mut response = Vec::new();
+        let mut chunk = [0; 4096];
+        while !response.windows(4).any(|window| window == b"\r\n\r\n") {
+            let count = stream.read(&mut chunk).await?;
+            if count == 0 {
+                anyhow::bail!("masquerade proxy upstream closed before a response head");
+            }
+            response.extend_from_slice(&chunk[..count]);
+            if response.len() > 32 * 1024 {
+                anyhow::bail!("masquerade proxy upstream response head is too large");
+            }
+        }
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head terminator")
+            + 4;
+        let head_bytes = response[..split].to_vec();
+        let mut body = response[split..].to_vec();
+        while body.len() < PROXY_MAX_BODY {
+            let count = stream.read(&mut chunk).await?;
+            if count == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..count]);
+        }
+        body.truncate(PROXY_MAX_BODY);
+        Ok::<_, anyhow::Error>((head_bytes, body))
+    };
+    let Ok((head_bytes, body)) = exchange.await else {
+        // Go's ErrorHandler: logged and answered with an empty 502.
+        return Ok(fixed(StatusCode::BAD_GATEWAY));
+    };
+    let mut slots = [httparse::EMPTY_HEADER; 96];
+    let mut parsed = httparse::Response::new(&mut slots);
+    if parsed.parse(&head_bytes).is_err() {
+        return Ok(fixed(StatusCode::BAD_GATEWAY));
+    }
+    let Some(code) = parsed.code else {
+        return Ok(fixed(StatusCode::BAD_GATEWAY));
+    };
+    let Ok(status) = StatusCode::from_u16(code) else {
+        return Ok(fixed(StatusCode::BAD_GATEWAY));
+    };
+    let mut builder = Response::builder().status(status);
+    for header in parsed.headers.iter() {
+        if matches!(
+            header.name.to_ascii_lowercase().as_str(),
+            "connection"
+                | "proxy-connection"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+        ) {
+            continue;
+        }
+        if let Ok(value) = http::HeaderValue::from_bytes(header.value) {
+            builder = builder.header(header.name, value);
+        }
+    }
+    builder = builder.header(http::header::CONTENT_LENGTH, body.len());
+    let response = builder
+        .body(())
+        .context("masquerade proxy response headers")?;
+    let body = if request.method() == http::Method::HEAD {
+        None
+    } else {
+        Some(Bytes::from(body))
+    };
+    Ok((response, body))
+}
+
+/// `insecure: true` for an `https` upstream (Go sets
+/// `TLSClientConfig.InsecureSkipVerify`).
+#[derive(Debug)]
+struct NoVerify;
+
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        Vec::new()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,14 +2095,7 @@ mod tests {
             }
             other => panic!("wrong masquerade {other:?}"),
         }
-        for kind in ["file", "proxy"] {
-            let error = MasqueradeSettings::from_value(&json!({"type": kind, "dir": "."}))
-                .unwrap()
-                .compile()
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("not ported"), "{kind}: {error}");
-        }
+
         assert!(
             MasqueradeSettings::from_value(&json!({"type": "unknown"}))
                 .unwrap()
@@ -1610,7 +2126,7 @@ mod tests {
             json!({"version": 1}),
             json!({"version": 2, "udpIdleTimeout": 1}),
             json!({"version": 2, "udpIdleTimeout": 601}),
-            json!({"version": 2, "masquerade": {"type": "proxy", "url": "http://x"}}),
+            json!({"version": 2, "masquerade": {"type": "foo"}}),
         ] {
             let settings = HysteriaTransportSettings::from_value(&bad).unwrap();
             assert!(settings.validate().is_err(), "{bad}");
@@ -1787,5 +2303,211 @@ mod tests {
             .unwrap();
         let released = std::net::UdpSocket::bind(address).unwrap();
         drop(released);
+    }
+    fn file_request(method: &str, path: &str) -> Request<()> {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "decoy.example")
+            .body(())
+            .expect("test request")
+    }
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "hysteria-masq-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("site").join("nested")).unwrap();
+        std::fs::write(root.join("site/index.html"), b"decoy-home").unwrap();
+        std::fs::write(root.join("site/nested/page.txt"), b"nested-page").unwrap();
+        std::fs::write(root.join("site/plain.css"), b"body{}").unwrap();
+        // A real file directly outside the served directory: the traversal
+        // attempts below must never reach it.
+        std::fs::write(root.join("secret.txt"), b"outside-secret").unwrap();
+        root.join("site")
+    }
+
+    /// Go `http.FileServer(http.Dir(dir))`: index for a directory, content type by
+    /// extension, HEAD without a body, and traversal attempts that cannot escape.
+    #[tokio::test]
+    async fn masquerade_file_serves_a_directory_and_refuses_traversal() {
+        let root = temp_root("serve");
+        let (response, body) = serve_file(&root, &file_request("GET", "/"));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(body.as_deref(), Some(b"decoy-home".as_slice()));
+        let (response, body) = serve_file(&root, &file_request("GET", "/nested/page.txt"));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body.as_deref(), Some(b"nested-page".as_slice()));
+        let (response, _) = serve_file(&root, &file_request("GET", "/plain.css"));
+        assert_eq!(
+            response.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "text/css; charset=utf-8"
+        );
+        let (response, body) = serve_file(&root, &file_request("HEAD", "/nested/page.txt"));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body, None);
+        let (response, _) = serve_file(&root, &file_request("GET", "/nested"));
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        // Plain, percent-encoded, and the Windows separator Go's http.Dir refuses.
+        for path in [
+            "/../secret.txt",
+            "/%2e%2e/secret.txt",
+            "/nested/../../secret.txt",
+            "/..\\secret.txt",
+            "/%5c..%5csecret.txt",
+        ] {
+            let (response, body) = serve_file(&root, &file_request("GET", path));
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{path} must be refused, got {}",
+                response.status()
+            );
+            assert!(body.is_none(), "{path} must not return bytes");
+        }
+        let (response, _) = serve_file(&root, &file_request("GET", "/missing.txt"));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // The file outside the root is still there and was never served.
+        assert_eq!(
+            std::fs::read(root.parent().unwrap().join("secret.txt")).unwrap(),
+            b"outside-secret"
+        );
+        drop(std::fs::remove_dir_all(root.parent().unwrap()));
+    }
+
+    /// Go `httputil.ReverseProxy` with `rewriteHost`/`xForwarded`: the upstream
+    /// observes the rewritten Host and the forwarded client address.
+    #[tokio::test]
+    async fn masquerade_proxy_rewrites_host_and_forwards_the_client() {
+        async fn serve_once(headers: std::sync::Arc<StdMutex<String>>) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    if stream.read(&mut byte).await.unwrap() == 0 {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                *headers.lock().unwrap() = String::from_utf8_lossy(&head).into_owned();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                    .await
+                    .unwrap();
+            });
+            address
+        }
+        let seen = std::sync::Arc::new(StdMutex::new(String::new()));
+        let upstream = serve_once(seen.clone()).await;
+        let masquerade = Masquerade::Proxy {
+            upstream: ProxyUpstream::parse(&format!("http://{upstream}/masq")).unwrap(),
+            rewrite_host: true,
+            x_forwarded: true,
+            insecure: false,
+        };
+        let request = Request::builder()
+            .method("GET")
+            .uri("/page?q=1")
+            .header("host", "original.example")
+            .body(())
+            .unwrap();
+        let client: std::net::SocketAddr = "203.0.113.7:1234".parse().unwrap();
+        let (response, body) = masquerade.respond(&request, client).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body.as_deref(), Some(b"hello".as_slice()));
+        let head = seen.lock().unwrap().clone();
+        assert!(
+            head.starts_with("GET /masq/page?q=1 HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains(&format!("Host: {upstream}\r\n")), "{head}");
+        assert!(head.contains("X-Forwarded-For: 203.0.113.7\r\n"), "{head}");
+        assert!(
+            head.contains("X-Forwarded-Host: original.example\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("X-Forwarded-Proto: http\r\n"), "{head}");
+        let seen = std::sync::Arc::new(StdMutex::new(String::new()));
+        let upstream = serve_once(seen.clone()).await;
+        let masquerade = Masquerade::Proxy {
+            upstream: ProxyUpstream::parse(&format!("http://{upstream}")).unwrap(),
+            rewrite_host: false,
+            x_forwarded: false,
+            insecure: false,
+        };
+        let (response, _) = masquerade.respond(&request, client).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let head = seen.lock().unwrap().clone();
+        assert!(head.contains("Host: original.example\r\n"), "{head}");
+        assert!(!head.contains("X-Forwarded-For"), "{head}");
+        let dead = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let dead_address = dead.local_addr().unwrap();
+        drop(dead);
+        let masquerade = Masquerade::Proxy {
+            upstream: ProxyUpstream::parse(&format!("http://{dead_address}")).unwrap(),
+            rewrite_host: true,
+            x_forwarded: true,
+            insecure: false,
+        };
+        let (response, body) = masquerade.respond(&request, client).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(body, None);
+    }
+
+    /// Go `hub.go` L216-246: file needs a directory, the unix-socket proxy shape is
+    /// a named rejection, and an unknown scheme is refused.
+    #[test]
+    fn masquerade_file_and_proxy_settings_match_go() {
+        assert!(matches!(
+            MasqueradeSettings::from_value(&json!({"type": "file", "dir": "C:/decoy"}))
+                .unwrap()
+                .compile()
+                .unwrap(),
+            Masquerade::File { .. }
+        ));
+        assert!(matches!(
+            MasqueradeSettings::from_value(&json!({"type": "proxy", "url": "http://127.0.0.1:1"}))
+                .unwrap()
+                .compile()
+                .unwrap(),
+            Masquerade::Proxy { .. }
+        ));
+        let no_dir = MasqueradeSettings::from_value(&json!({"type": "file"}))
+            .unwrap()
+            .compile()
+            .unwrap_err()
+            .to_string();
+        assert!(no_dir.contains("requires \"dir\""), "{no_dir}");
+        for url in ["unix:///var/run/decoy.sock", "/var/run/decoy.sock"] {
+            let error = MasqueradeSettings::from_value(&json!({"type": "proxy", "url": url}))
+                .unwrap()
+                .compile()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("no Windows equivalent"), "{url}: {error}");
+        }
+        let bad = MasqueradeSettings::from_value(&json!({"type": "proxy", "url": "ftp://x"}))
+            .unwrap()
+            .compile()
+            .unwrap_err()
+            .to_string();
+        assert!(bad.contains("unknown scheme"), "{bad}");
     }
 }
