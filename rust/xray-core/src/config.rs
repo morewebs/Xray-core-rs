@@ -772,6 +772,11 @@ impl StreamSettings {
             } else {
                 None
             },
+            // Go's masque dialer reads every QUIC knob from
+            // `streamSettings.quicParams` (`dialer.go`'s `quicConfig`), so the
+            // h3 branch needs them compiled and attached; the HTTP/2 branch
+            // has no QUIC layer and ignores them exactly like Go.
+            masque_quic: self.quic_params()?,
             // XHTTP over HTTP/3 builds its own QUIC endpoint, so it needs the
             // compiled TLS settings and QUIC parameters. Attach them whenever
             // TLS is configured — the only way Go selects the h3 path is

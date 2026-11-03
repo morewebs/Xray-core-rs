@@ -41,15 +41,24 @@ use super::{
     invalid, unsupported,
 };
 use crate::transport::Joined;
+use crate::transport::finalmask::QuicParams;
 
 /// `quicConfig.EnableDatagrams` needs a nonzero QUIC DATAGRAM buffer on both
-/// sides; Go leaves sizing to quic-go, so a fixed megabyte bound is used here
-/// (larger than any MASQUE packet this transport accepts).
+/// sides; Go leaves sizing to quic-go (`quicParams` has no DATAGRAM knob), so
+/// a fixed megabyte bound is used here (larger than any MASQUE packet this
+/// transport accepts).
 const DATAGRAM_BUFFER: usize = 1 << 20;
-/// `MaxIdleTimeout: 30s` default from dialer.go.
-const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// `KeepAlivePeriod` default from dialer.go.
-const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// `quicConfig.InitialPacketSize` from dialer.go.
+const INITIAL_PACKET_SIZE: u16 = 1350;
+/// Go hardcodes `MaxIncomingStreams: -1` (unlimited) for MASQUE; quinn needs
+/// a concrete ceiling and a value near `u32::MAX` stalls the h3 handshake,
+/// so this port advertises a million concurrent bidirectional streams.
+const STREAM_LIMIT: u64 = 1_048_576;
+/// `quicConfig.MaxIdleTimeout` default from dialer.go when the parameter is 0.
+const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// `net.QuicgoH3KeepAlivePeriod` (common/net/net.go): the keepalive Go uses
+/// when `quicParams.keepAlivePeriod` is 0.
+const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// The ALPN value Go forces for the h3 branch (`http3.NextProtoH3`).
 pub(super) const H3_ALPN: &[u8] = b"h3";
 
@@ -91,22 +100,139 @@ pub(super) fn read_varint(input: &[u8]) -> Option<(u64, usize)> {
 }
 
 // ---------------------------------------------------------------------------
-// Shared QUIC configuration
+// Shared QUIC configuration (Go's `quicConfig` built from `quicParams`)
 // ---------------------------------------------------------------------------
 
-/// The transport tuning both sides need for HTTP/3 datagrams and Go's idle
-/// defaults (`quicConfig` in dialer.go / the server equivalent).
-fn quic_transport() -> io::Result<quinn::TransportConfig> {
+/// The congestion controller Go installs for a MASQUE connection: `dialer.go`'s
+/// `switch quicParams.Congestion` (after `tr.Dial`, before the h3 transport).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CongestionChoice {
+    /// `"reno"`: nothing installed; quinn's default controller is (new) Reno.
+    Reno,
+    /// `""`, `"bbr"` and Go's surprising `"brutal"` alias all install BBR.
+    Bbr { profile: String },
+    /// `"force-brutal"`: Brutal at the configured uplink rate.
+    Brutal {
+        up_bps: u64,
+        disable_loss_compensation: bool,
+    },
+}
+
+/// The resolved QUIC settings actually handed to quinn. Kept on the live
+/// client/listener so tests can prove the parameters reach the connection.
+#[derive(Clone, Debug)]
+pub struct AppliedQuic {
+    pub congestion: CongestionChoice,
+    pub stream_receive_window: u64,
+    pub connection_receive_window: u64,
+    pub idle_timeout: Duration,
+    pub keep_alive: Duration,
+    pub initial_packet_size: u16,
+    pub disable_path_mtu_discovery: bool,
+    pub datagram_buffer: usize,
+}
+
+/// Go's congestion switch, verbatim: `"reno"` keeps the default; `""`, `"bbr"`
+/// and `"brutal"` install BBR with `bbrProfile`; `"force-brutal"` installs
+/// Brutal; anything else is `unknown congestion control: <name>`.
+pub(super) fn resolve_congestion(quic: &QuicParams) -> io::Result<CongestionChoice> {
+    match quic.congestion.as_str() {
+        "" | "bbr" | "brutal" => Ok(CongestionChoice::Bbr {
+            profile: quic.bbr_profile.clone(),
+        }),
+        "reno" => Ok(CongestionChoice::Reno),
+        "force-brutal" => {
+            if quic.brutal_up_bps == 0 {
+                return Err(invalid("quicParams force-brutal requires up"));
+            }
+            Ok(CongestionChoice::Brutal {
+                up_bps: quic.brutal_up_bps,
+                disable_loss_compensation: quic.brutal_disable_loss_compensation,
+            })
+        }
+        other => Err(unsupported(format!("unknown congestion control: {other}"))),
+    }
+}
+
+/// Go `dialer.go`'s `quicConfig` built from one compiled `quicParams`: the two
+/// receive windows, idle timeout (30 s when 0), keepalive (10 s when 0),
+/// `InitialPacketSize 1350`, datagrams enabled, and `MaxIncomingStreams -1`
+/// (Go hardcodes -1 for this transport and never reads the parameter).
+pub(super) fn quic_transport(
+    quic: &QuicParams,
+) -> io::Result<(quinn::TransportConfig, AppliedQuic)> {
+    let congestion = resolve_congestion(quic)?;
+    let idle_timeout = if quic.max_idle_timeout.is_zero() {
+        DEFAULT_MAX_IDLE_TIMEOUT
+    } else {
+        quic.max_idle_timeout
+    };
+    let keep_alive = quic.keep_alive_period.unwrap_or(DEFAULT_KEEP_ALIVE);
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
     transport.datagram_send_buffer_size(DATAGRAM_BUFFER);
     transport.max_idle_timeout(Some(
-        MAX_IDLE_TIMEOUT
+        idle_timeout
             .try_into()
             .map_err(|error| invalid(format!("MASQUE QUIC idle timeout: {error}")))?,
     ));
-    transport.keep_alive_interval(Some(KEEP_ALIVE));
-    Ok(transport)
+    transport.keep_alive_interval(Some(keep_alive));
+    transport.stream_receive_window(
+        quinn::VarInt::from_u64(quic.stream_receive_window.min(u64::from(u32::MAX)))
+            .map_err(|error| invalid(format!("MASQUE stream receive window: {error}")))?,
+    );
+    transport.receive_window(
+        quinn::VarInt::from_u64(quic.connection_receive_window.min(u64::from(u32::MAX)))
+            .map_err(|error| invalid(format!("MASQUE connection receive window: {error}")))?,
+    );
+    transport.initial_mtu(INITIAL_PACKET_SIZE);
+    transport.max_concurrent_bidi_streams(
+        quinn::VarInt::from_u64(STREAM_LIMIT)
+            .map_err(|error| invalid(format!("MASQUE stream limit: {error}")))?,
+    );
+    if quic.disable_path_mtu_discovery {
+        transport.mtu_discovery_config(None);
+    }
+    Ok((
+        transport,
+        AppliedQuic {
+            congestion,
+            stream_receive_window: quic.stream_receive_window,
+            connection_receive_window: quic.connection_receive_window,
+            idle_timeout,
+            keep_alive,
+            initial_packet_size: INITIAL_PACKET_SIZE,
+            disable_path_mtu_discovery: quic.disable_path_mtu_discovery,
+            datagram_buffer: DATAGRAM_BUFFER,
+        },
+    ))
+}
+
+/// Install on an established connection the controller Go would install right
+/// after `tr.Dial` (`congestion.UseBBR` / `UseBrutal`). The controllers are the
+/// same hysteria BBR/Brutal factory types the hysteria transport installs.
+pub(super) fn install_congestion(
+    connection: &Connection,
+    choice: &CongestionChoice,
+) -> io::Result<()> {
+    use crate::transport::hysteria_congestion::quinn_bridge::{BbrFactory, BrutalFactory};
+    match choice {
+        CongestionChoice::Reno => Ok(()),
+        CongestionChoice::Bbr { profile } => {
+            connection
+                .set_congestion_controller_factory(BbrFactory::new(profile).map_err(invalid)?);
+            Ok(())
+        }
+        CongestionChoice::Brutal {
+            up_bps,
+            disable_loss_compensation,
+        } => {
+            connection.set_congestion_controller_factory(
+                BrutalFactory::new(*up_bps, *disable_loss_compensation).map_err(invalid)?,
+            );
+            Ok(())
+        }
+    }
 }
 
 fn bind_for(address: SocketAddr) -> SocketAddr {
@@ -308,10 +434,19 @@ pub(super) struct H3Client {
     connection: Connection,
     _endpoint: Endpoint,
     _driver: Arc<Driver>,
+    /// The resolved `quicParams` this connection was dialed with.
+    applied: AppliedQuic,
     /// Client-initiated bidirectional stream ids are allocated four apart and
     /// h3 opens only unidirectional control streams, so the n-th request's
     /// stream id is `4 * n` and its quarter-stream-id is the request ordinal.
     requests: AtomicU64,
+}
+
+impl H3Client {
+    /// The resolved QUIC settings this connection is running with.
+    pub fn applied_quic(&self) -> &AppliedQuic {
+        &self.applied
+    }
 }
 
 /// Dials the QUIC + HTTP/3 side of a MASQUE server. Returns the client and the
@@ -321,7 +456,9 @@ pub(super) async fn dial(
     host: &str,
     settings: &Settings,
     tls: &TlsSettings,
+    quic: &QuicParams,
 ) -> io::Result<(H3Client, String)> {
+    let (transport, applied) = quic_transport(quic)?;
     let mut client_tls = tls
         .build_client_config()
         .map_err(|error| unsupported(error.to_string()))?
@@ -333,7 +470,7 @@ pub(super) async fn dial(
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
         .map_err(|error| invalid(format!("MASQUE QUIC client config: {error}")))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    config.transport_config(Arc::new(quic_transport()?));
+    config.transport_config(Arc::new(transport));
     let mut endpoint = Endpoint::client(bind_for(address))?;
     endpoint.set_default_client_config(config);
     let server_name = if tls.server_name.is_empty() {
@@ -350,6 +487,8 @@ pub(super) async fn dial(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MASQUE QUIC handshake timed out"))?
     .map_err(|error| invalid(format!("MASQUE QUIC handshake failed: {error}")))?;
+    // Go installs the controller right after `tr.Dial`, before the h3 layer.
+    install_congestion(&connection, &applied.congestion)?;
     let mut builder = h3::client::builder();
     builder
         .max_field_section_size(32 * 1024)
@@ -372,6 +511,7 @@ pub(super) async fn dial(
             connection,
             _endpoint: endpoint,
             _driver: driver,
+            applied,
             requests: AtomicU64::new(0),
         },
         authority,
@@ -493,6 +633,8 @@ pub struct H3Hub {
     address: SocketAddr,
     incoming: mpsc::Receiver<io::Result<MasqueRequest>>,
     connections: Arc<AtomicU64>,
+    /// The resolved `quicParams` this listener was bound with.
+    applied: AppliedQuic,
     _driver: Arc<Driver>,
 }
 
@@ -501,7 +643,9 @@ impl H3Hub {
         address: SocketAddr,
         settings: &Settings,
         tls: &TlsSettings,
+        quic: &QuicParams,
     ) -> io::Result<Self> {
+        let (transport, applied) = quic_transport(quic)?;
         settings
             .validate()
             .map_err(|error| unsupported(error.to_string()))?;
@@ -515,23 +659,37 @@ impl H3Hub {
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
             .map_err(|error| invalid(format!("MASQUE QUIC server config: {error}")))?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        server.transport_config(Arc::new(quic_transport()?));
+        server.transport_config(Arc::new(transport));
         let endpoint = Endpoint::server(server, address)?;
         let bound = endpoint.local_addr()?;
         let (sender, incoming) = mpsc::channel(super::ACCEPT_QUEUE);
         let connections = Arc::new(AtomicU64::new(0));
+        let congestion = applied.congestion.clone();
         let driver = Arc::new(Driver(tokio::spawn(serve_h3(
             endpoint,
             settings.clone(),
             sender,
             connections.clone(),
+            congestion,
         ))));
         Ok(Self {
             address: bound,
             incoming,
             connections,
+            applied,
             _driver: driver,
         })
+    }
+
+    /// The resolved QUIC settings this listener is running with. There is no Go
+    /// oracle for a MASQUE server, so the listener applies the same transport
+    /// tuning the dialer would: the two receive windows, idle timeout, 10 s
+    /// keepalive, `InitialPacketSize 1350`, datagrams and the path-MTU option.
+    /// The congestion mapping is applied per accepted connection exactly like
+    /// the client side (Reno leaves quinn's default; `""|bbr|brutal` installs
+    /// BBR; `force-brutal` installs Brutal).
+    pub fn applied_quic(&self) -> &AppliedQuic {
+        &self.applied
     }
 
     /// The bound loopback address clients dial.
@@ -565,6 +723,7 @@ async fn serve_h3(
     settings: Settings,
     sender: mpsc::Sender<io::Result<MasqueRequest>>,
     connections: Arc<AtomicU64>,
+    congestion: CongestionChoice,
 ) {
     loop {
         let connecting = tokio::select! {
@@ -581,6 +740,9 @@ async fn serve_h3(
                 continue;
             }
         };
+        if let Err(error) = install_congestion(&quic_connection, &congestion) {
+            tracing::debug!(%error, "MASQUE QUIC congestion controller install failed");
+        }
         connections.fetch_add(1, Ordering::Relaxed);
         let settings = settings.clone();
         let sender = sender.clone();

@@ -279,9 +279,14 @@ async fn masque_transport_arm_dials_the_quic_branch_for_an_h3_alpn() {
     // side, so this is the arm's end-to-end h3 path (the old rejection is gone).
     client_tls.alpn = vec!["h3".into()];
     let echo = bounded(spawn_echo()).await;
-    let hub = masque::Hub::bind_h3("127.0.0.1:0", &masque::Settings::default(), &server_tls)
-        .await
-        .expect("bind the h3 hub");
+    let hub = masque::Hub::bind_h3(
+        "127.0.0.1:0",
+        &masque::Settings::default(),
+        &server_tls,
+        &masque::QuicParams::default(),
+    )
+    .await
+    .expect("bind the h3 hub");
     let hub_address = hub.local_addr();
     let destination = Destination::from(echo.address);
     let server = bridge_session_h3(

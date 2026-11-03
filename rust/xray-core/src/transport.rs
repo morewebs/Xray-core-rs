@@ -335,10 +335,14 @@ pub struct OutboundTransport {
     /// The `xdriveSettings` object: compiled and dialed per connect.
     pub xdrive: Option<xdrive::stream::XdriveSettings>,
     pub server_name: String,
-    /// MASQUE transport settings; the transport opens one HTTP/2
-    /// extended-CONNECT tunnel per dialed stream.
+    /// MASQUE transport settings; the transport opens one extended-CONNECT
+    /// tunnel per dialed stream (HTTP/2 or HTTP/3, chosen by `usesHTTP2`).
     pub masque: Option<masque::Settings>,
     pub masque_tls: Option<tls::TlsSettings>,
+    /// Compiled `streamSettings.quicParams` for the MASQUE h3 branch: Go's
+    /// `dialer.go` reads every QUIC knob from them; the HTTP/2 branch has no
+    /// QUIC layer and ignores them exactly like Go.
+    pub masque_quic: finalmask::QuicParams,
     pub xhttp: Option<xhttp::Config>,
     pub websocket: Option<websocket::Config>,
     pub httpupgrade: Option<httpupgrade::HttpUpgradeConfig>,
@@ -572,9 +576,9 @@ impl OutboundTransport {
         destination: &crate::address::Destination,
         resolved: Option<&[std::net::SocketAddr]>,
     ) -> anyhow::Result<(BoxStream, std::net::SocketAddr)> {
-        // config.rs pairs network "masque" with security "tls" (h2-only
-        // ALPN); a hand-built transport without the TLS settings fails here
-        // instead of dialing plaintext.
+        // `usesHTTP2` selects the branch from the ALPN list, so the transport
+        // may run over HTTP/2 or QUIC here; a hand-built transport without the
+        // TLS settings fails instead of dialing plaintext.
         let tls = self.masque_tls.as_ref().ok_or_else(|| {
             anyhow::anyhow!("the masque transport requires \"security\": \"tls\"")
         })?;
@@ -588,7 +592,8 @@ impl OutboundTransport {
             self.server_name.clone()
         };
         let addresses = masque_dial_addresses(destination, resolved).await?;
-        let client = dial_masque_client(&addresses, &host, settings, tls).await?;
+        let client =
+            dial_masque_client(&addresses, &host, settings, tls, &self.masque_quic).await?;
         // The tunnel target is the destination itself: the proxy server
         // being dialed through the tunnel (see the method doc above).
         let stream = client
@@ -971,17 +976,18 @@ async fn masque_dial_addresses(
 }
 
 /// Dials the MASQUE server across the candidates in order, like
-/// `TcpStream::connect(&addresses)` in the TCP arm: the first TLS+h2
-/// handshake that succeeds wins, and the last failure surfaces when none do.
+/// `TcpStream::connect(&addresses)` in the TCP arm: the first handshake that
+/// succeeds wins, and the last failure surfaces when none do.
 async fn dial_masque_client(
     addresses: &[std::net::SocketAddr],
     host: &str,
     settings: &masque::Settings,
     tls: &tls::TlsSettings,
+    quic: &masque::QuicParams,
 ) -> anyhow::Result<masque::MasqueClient> {
     let mut last = None;
     for address in addresses {
-        match masque::MasqueClient::dial(*address, host, settings, tls).await {
+        match masque::MasqueClient::dial(*address, host, settings, tls, quic).await {
             Ok(client) => return Ok(client),
             Err(error) => last = Some(error),
         }

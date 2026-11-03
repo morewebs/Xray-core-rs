@@ -2274,8 +2274,14 @@ impl Dispatcher {
         }
         let mut last = None;
         for address in addresses {
-            let client =
-                crate::transport::masque::MasqueClient::dial(address, &host, &settings, &tls).await;
+            let client = crate::transport::masque::MasqueClient::dial(
+                address,
+                &host,
+                &settings,
+                &tls,
+                &transport.masque_quic,
+            )
+            .await;
             match client {
                 Ok(client) => {
                     let client = std::sync::Arc::new(client);

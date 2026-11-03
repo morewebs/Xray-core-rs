@@ -36,7 +36,8 @@
 
 mod h3_impl;
 
-pub use h3_impl::H3Hub;
+pub use crate::transport::finalmask::QuicParams;
+pub use h3_impl::{AppliedQuic, CongestionChoice, H3Hub};
 
 use std::{
     collections::BTreeMap,
@@ -590,12 +591,15 @@ struct H2Client {
 
 impl MasqueClient {
     /// Establishes the transport Go's `Dial` selects: HTTP/2 when the ALPN list
-    /// is h2-only (`usesHTTP2`), otherwise the QUIC/HTTP/3 branch.
+    /// is h2-only (`usesHTTP2`), otherwise the QUIC/HTTP/3 branch. `quic`
+    /// carries the compiled `streamSettings.quicParams`, which only the h3
+    /// branch applies (Go's `dialer.go`); the HTTP/2 branch ignores them.
     pub async fn dial(
         address: SocketAddr,
         host: &str,
         settings: &Settings,
         tls: &TlsSettings,
+        quic: &QuicParams,
     ) -> io::Result<Self> {
         settings
             .validate()
@@ -609,13 +613,19 @@ impl MasqueClient {
                 authority,
             });
         }
-        let (h3, authority) = h3_impl::dial(address, host, settings, tls).await?;
+        let (h3, authority) = h3_impl::dial(address, host, settings, tls, quic).await?;
         Ok(Self {
             h2: None,
             h3: Some(h3),
             settings: Arc::new(settings.clone()),
             authority,
         })
+    }
+
+    /// The resolved QUIC settings this client runs with (`None` on HTTP/2,
+    /// which has no QUIC layer). Evidence seam for the h3 branch.
+    pub fn applied_quic(&self) -> Option<&h3_impl::AppliedQuic> {
+        self.h3.as_ref().map(h3_impl::H3Client::applied_quic)
     }
 
     /// Go's `dialHTTP2`: TCP connect, `h2` ALPN check (Go: "the server
@@ -1166,17 +1176,23 @@ impl Hub {
     /// Binds the HTTP/3 (QUIC) twin of this listener: the same compiled
     /// `Settings`/TLS pair behind a QUIC endpoint, where each accepted
     /// extended-CONNECT request becomes the same [MasqueRequest]. Go's server
-    /// side of `dialer.go`'s QUIC branch.
+    /// side of `dialer.go`'s QUIC branch. `quic` carries the compiled
+    /// `streamSettings.quicParams`; there is no Go oracle for a MASQUE
+    /// listener, so the hub applies the same transport tuning the dialer would
+    /// (windows, idle timeout, 10 s keepalive, `InitialPacketSize 1350`,
+    /// datagrams, path-MTU option) and the same congestion mapping per
+    /// accepted connection.
     pub async fn bind_h3(
         address: impl tokio::net::ToSocketAddrs,
         settings: &Settings,
         tls: &TlsSettings,
+        quic: &QuicParams,
     ) -> io::Result<H3Hub> {
         let address = tokio::net::lookup_host(address)
             .await?
             .next()
             .ok_or_else(|| invalid("MASQUE h3 bind address resolved to nothing"))?;
-        h3_impl::H3Hub::bind(address, settings, tls).await
+        h3_impl::H3Hub::bind(address, settings, tls, quic).await
     }
 
     /// The bound loopback address clients dial.
@@ -1717,6 +1733,7 @@ mod tests {
             &host,
             &Settings::default(),
             &client_tls,
+            &QuicParams::default(),
         ))
         .await
         .expect("dial");
@@ -1763,6 +1780,7 @@ mod tests {
             &host,
             &Settings::default(),
             &client_tls,
+            &QuicParams::default(),
         ))
         .await
         .expect("dial");
@@ -1799,9 +1817,15 @@ mod tests {
         // An h2-only ALPN list dials the HTTP/2 hub.
         let mut h2 = client_tls.clone();
         h2.alpn = vec!["h2".into()];
-        MasqueClient::dial(address, &host, &Settings::default(), &h2)
-            .await
-            .expect("an h2-only ALPN dials the HTTP/2 hub");
+        MasqueClient::dial(
+            address,
+            &host,
+            &Settings::default(),
+            &h2,
+            &QuicParams::default(),
+        )
+        .await
+        .expect("an h2-only ALPN dials the HTTP/2 hub");
         // Every other shape (h3 present, or no ALPN at all) selects the
         // QUIC/HTTP/3 branch, exactly like Go's `usesHTTP2`; the branch's dial
         // itself is proven end to end by `tests/masque_h3_transport.rs`.
@@ -1815,5 +1839,70 @@ mod tests {
                 "{alpn:?} must select the QUIC/HTTP/3 branch"
             );
         }
+    }
+
+    #[test]
+    fn quic_params_map_to_go_quic_config() {
+        // Go's congestion switch, including the `"brutal"` -> BBR alias and the
+        // named refusals (`dialer.go`'s `switch quicParams.Congestion`).
+        let mut quic = QuicParams {
+            congestion: "reno".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            h3_impl::resolve_congestion(&quic).unwrap(),
+            h3_impl::CongestionChoice::Reno
+        );
+        for name in ["", "bbr", "brutal"] {
+            quic.congestion = name.into();
+            assert_eq!(
+                h3_impl::resolve_congestion(&quic).unwrap(),
+                h3_impl::CongestionChoice::Bbr {
+                    profile: "standard".into()
+                },
+                "{name:?} installs BBR"
+            );
+        }
+        quic.congestion = "force-brutal".into();
+        quic.brutal_up_bps = 1_000_000;
+        assert_eq!(
+            h3_impl::resolve_congestion(&quic).unwrap(),
+            h3_impl::CongestionChoice::Brutal {
+                up_bps: 1_000_000,
+                disable_loss_compensation: false,
+            }
+        );
+        quic.brutal_up_bps = 0;
+        assert!(
+            h3_impl::resolve_congestion(&quic)
+                .unwrap_err()
+                .to_string()
+                .contains("force-brutal requires up")
+        );
+        quic.congestion = "cubic".into();
+        assert!(
+            h3_impl::resolve_congestion(&quic)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown congestion control: cubic")
+        );
+
+        // The resolved settings handed to quinn, with Go's 10 s keepalive
+        // default (`net.QuicgoH3KeepAlivePeriod`) and `InitialPacketSize 1350`.
+        let quic = QuicParams {
+            stream_receive_window: 4 << 20,
+            connection_receive_window: 12 << 20,
+            max_idle_timeout: Duration::from_secs(4),
+            keep_alive_period: None,
+            disable_path_mtu_discovery: true,
+            ..Default::default()
+        };
+        let (_, applied) = h3_impl::quic_transport(&quic).unwrap();
+        assert_eq!(applied.stream_receive_window, 4 << 20);
+        assert_eq!(applied.connection_receive_window, 12 << 20);
+        assert_eq!(applied.idle_timeout, Duration::from_secs(4));
+        assert_eq!(applied.keep_alive, Duration::from_secs(10));
+        assert_eq!(applied.initial_packet_size, 1350);
+        assert!(applied.disable_path_mtu_discovery);
     }
 }

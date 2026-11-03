@@ -233,9 +233,14 @@ async fn h3_carries_tcp_relay_and_udp_datagrams_on_one_connection() {
             "the dialer must take the QUIC/HTTP/3 branch"
         );
         let echo = spawn_echo().await;
-        let hub = masque::Hub::bind_h3("127.0.0.1:0", &masque::Settings::default(), &server_tls)
-            .await
-            .expect("bind the h3 hub");
+        let hub = masque::Hub::bind_h3(
+            "127.0.0.1:0",
+            &masque::Settings::default(),
+            &server_tls,
+            &masque::QuicParams::default(),
+        )
+        .await
+        .expect("bind the h3 hub");
         let hub_address = hub.local_addr();
         let connections = hub.connection_counter();
         let (_hub_task, requests, tcp_done) = serve_hub(hub, echo.address);
@@ -246,6 +251,7 @@ async fn h3_carries_tcp_relay_and_udp_datagrams_on_one_connection() {
             "masque.test",
             &masque::Settings::default(),
             &client_tls,
+            &masque::QuicParams::default(),
         )
         .await
         .expect("dial MASQUE over HTTP/3");
@@ -338,5 +344,90 @@ fn masque_alpn_shapes_select_the_go_branch() {
     assert!(
         !masque::uses_http2(&["h2".to_owned(), "h3".to_owned()]),
         "an h3 entry keeps Go on QUIC even with h2 present"
+    );
+}
+
+/// `streamSettings.quicParams` reach the live connection: the resolved values
+/// are visible on both ends, the Go congestion mapping is installed as Brutal
+/// for `force-brutal`, and a 4 s idle timeout closes the connection long before
+/// Go's 30 s default.
+#[tokio::test]
+async fn h3_quic_params_reach_the_connection() {
+    let quic = masque::QuicParams {
+        congestion: "force-brutal".into(),
+        brutal_up_bps: 6_000_000,
+        stream_receive_window: 4 << 20,
+        connection_receive_window: 12 << 20,
+        max_idle_timeout: Duration::from_secs(4),
+        keep_alive_period: None,
+        disable_path_mtu_discovery: true,
+        ..Default::default()
+    };
+    let (server_tls, client_tls) = tls_pair();
+    let echo = spawn_echo().await;
+    let hub = masque::Hub::bind_h3(
+        "127.0.0.1:0",
+        &masque::Settings::default(),
+        &server_tls,
+        &quic,
+    )
+    .await
+    .expect("bind the h3 hub with custom QUIC parameters");
+    let hub_applied = hub.applied_quic().clone();
+    let hub_address = hub.local_addr();
+    let (_hub_task, _requests, _tcp_done) = serve_hub(hub, echo.address);
+
+    let client = masque::MasqueClient::dial(
+        hub_address,
+        "masque.test",
+        &masque::Settings::default(),
+        &client_tls,
+        &quic,
+    )
+    .await
+    .expect("dial MASQUE over HTTP/3 with custom QUIC parameters");
+    let applied = client
+        .applied_quic()
+        .expect("the h3 branch reports its resolved QUIC settings");
+    let brutal = masque::CongestionChoice::Brutal {
+        up_bps: 6_000_000,
+        disable_loss_compensation: false,
+    };
+    assert_eq!(applied.congestion, brutal, "force-brutal installs Brutal");
+    assert_eq!(applied.stream_receive_window, 4 << 20);
+    assert_eq!(applied.connection_receive_window, 12 << 20);
+    assert_eq!(applied.idle_timeout, Duration::from_secs(4));
+    assert_eq!(
+        applied.keep_alive,
+        Duration::from_secs(10),
+        "Go's net.QuicgoH3KeepAlivePeriod when unset"
+    );
+    assert_eq!(applied.initial_packet_size, 1350);
+    assert!(applied.disable_path_mtu_discovery);
+    // The listener applies the same tuning (no Go oracle; documented choice).
+    assert_eq!(hub_applied.idle_timeout, Duration::from_secs(4));
+    assert_eq!(hub_applied.congestion, brutal);
+    assert_eq!(hub_applied.stream_receive_window, 4 << 20);
+
+    // The connection really works with these parameters.
+    let mut stream = bounded(client.connect_stream(&masque::Target::tcp("echo.example.test", 80)))
+        .await
+        .expect("open the TCP target under custom QUIC parameters");
+    stream.write_all(b"quic params").await.unwrap();
+    let mut echoed = [0_u8; 11];
+    bounded(stream.read_exact(&mut echoed))
+        .await
+        .expect("echo read");
+    assert_eq!(&echoed, b"quic params");
+    drop(stream);
+
+    // A 4 s idle timeout closes the connection well before the 30 s default:
+    // a fresh CONNECT must fail instead of hanging until the default expired.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        bounded(client.connect_stream(&masque::Target::tcp("echo.example.test", 80)))
+            .await
+            .is_err(),
+        "the configured 4 s idle timeout must have closed the connection"
     );
 }
