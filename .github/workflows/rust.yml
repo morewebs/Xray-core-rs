@@ -47,4 +47,12 @@ jobs:
       - name: Check interoperability evidence gates
         run: python -B -m unittest discover -s rust/interop -p 'test_*.py' -v
       - name: Build all five historical peers and execute every interoperability target
-        run: python -B rust/interop/run.py
+        run: |
+          # The service-name parity test binds the standard loopback HTTP port.
+          # Allow that port on this disposable runner without running tests as root.
+          start=$(sysctl -n net.ipv4.ip_unprivileged_port_start)
+          if [ "$start" -gt 80 ]; then
+            sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
+            trap 'sudo sysctl -w "net.ipv4.ip_unprivileged_port_start=$start"' EXIT
+          fi
+          python -B rust/interop/run.py
