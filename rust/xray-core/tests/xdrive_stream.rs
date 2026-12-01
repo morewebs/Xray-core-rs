@@ -27,9 +27,14 @@ use xray_core::{
     },
 };
 
-/// Every wait is bounded; nothing blocks longer than five seconds.
+/// Every wait is bounded, so a real hang still fails — but the bound is not a
+/// latency measurement: a local object-store round trip takes milliseconds, and
+/// under the full parallel workspace suite the scheduler can delay it past a
+/// tight five-second wall clock (observed as a one-off `Elapsed` here while the
+/// same test passes alone in under two seconds). Thirty seconds still catches a
+/// genuine deadlock without turning host load into a failure.
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(5), future)
+    tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .expect("xdrive stream test timed out")
 }

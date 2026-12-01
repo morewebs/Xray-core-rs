@@ -828,6 +828,7 @@ impl DnsApp {
             &SelectorBuilder::Snapshot(geodata),
             fake_dns,
             FakeDnsPostProcessing::Json,
+            None,
         )
     }
 
@@ -853,14 +854,19 @@ impl DnsApp {
             &SelectorBuilder::Live(&registry),
             fake_dns,
             post_processing,
+            None,
         )
     }
 
+    /// `system_hosts` overrides the OS hosts file for tests; `None` reads it
+    /// when `useSystemHosts` is set, matching `infra/conf/dns.go`
+    /// `readSystemHosts`.
     fn from_config_with_selectors(
         config: &DnsAppConfig,
         geodata: &SelectorBuilder<'_>,
         mut fake_dns: Option<std::sync::Arc<super::fakedns::FakeDnsEngine>>,
         post_processing: FakeDnsPostProcessing,
+        system_hosts: Option<&BTreeMap<String, HostValue>>,
     ) -> Result<Self> {
         let fakedns_nameserver = config.servers.iter().any(|server| match server {
             NameServerConfig::Address(address) => address.eq_ignore_ascii_case("fakedns"),
@@ -904,7 +910,17 @@ impl DnsApp {
             .collect::<Vec<_>>();
         host_entries.extend(config.host_entries.clone());
         if config.use_system_hosts {
-            host_entries.extend(super::system::read_hosts()?);
+            // Go's `Build` appends the OS hosts after the explicit mapping.
+            match system_hosts {
+                Some(hosts) => {
+                    host_entries.extend(
+                        hosts
+                            .iter()
+                            .map(|(rule, value)| (rule.clone(), value.clone())),
+                    );
+                }
+                None => host_entries.extend(super::system::read_hosts()?),
+            }
         }
         let hosts =
             StaticHosts::build_entries(geodata, &host_entries).context("failed to create hosts")?;
@@ -1223,7 +1239,12 @@ impl DnsApp {
             if client.fake && !fake {
                 continue;
             }
-            let answer = match client.query_ip(&name, options).await {
+            // Box this boundary: the per-client query composes the resolver,
+            // the DoH/DoT/DoQ exchange and the routed dial into one future, and
+            // inlining it into the serial loop's state machine made a single
+            // poll frame large enough to overflow a 2 MiB tokio worker stack on
+            // a routed DoH query. Boxing keeps that future on the heap.
+            let answer = match Box::pin(client.query_ip(&name, options)).await {
                 Ok(answer) => answer,
                 Err(error) => {
                     tracing::debug!(
@@ -1282,7 +1303,7 @@ impl DnsApp {
                     } else {
                         client.timeout
                     };
-                    tokio::time::timeout(budget, client.query_ip(&name, options))
+                    tokio::time::timeout(budget, Box::pin(client.query_ip(&name, options)))
                         .await
                         .unwrap_or(Err(DnsError::Timeout))
                 };
@@ -2177,6 +2198,131 @@ mod tests {
         let plan = app(serde_json::json!({"servers":["192.0.2.53","localhost"]}));
         assert_eq!(plan.sort_clients("intranet")[0], 1);
         assert_eq!(plan.sort_clients("service.home.arpa")[0], 1);
+    }
+
+    /// Build the app with an explicit system-hosts mapping: the OS file read is
+    /// I/O, the mapping behaviour is what `useSystemHosts` promises.
+    fn app_with_system_hosts(
+        value: serde_json::Value,
+        system_hosts: BTreeMap<String, HostValue>,
+    ) -> DnsApp {
+        let config: DnsAppConfig = serde_json::from_value(value).unwrap();
+        let geodata = GeoDataStore::from_env().unwrap();
+        DnsApp::from_config_with_selectors(
+            &config,
+            &SelectorBuilder::Snapshot(&geodata),
+            None,
+            FakeDnsPostProcessing::Json,
+            Some(&system_hosts),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn use_system_hosts_answers_from_the_os_hosts_before_any_nameserver() {
+        let fixture = UdpFixture::start(vec![ip("192.0.2.9")], 60, 0).await;
+        let mut system_hosts = BTreeMap::new();
+        system_hosts.insert(
+            "intranet.test".to_owned(),
+            HostValue::Address("192.0.2.77".to_owned()),
+        );
+        let plan = app_with_system_hosts(
+            serde_json::json!({"useSystemHosts":true,"servers":[
+                {"address":"127.0.0.1","port":fixture.address.port()}
+            ]}),
+            system_hosts,
+        );
+        let answer = plan
+            .lookup_ip("intranet.test", QueryOptions::IPV4)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, [ip("192.0.2.77")]);
+        assert_eq!(answer.ttl, HOSTS_TTL, "Go's hosts TTL is 10");
+        assert_eq!(
+            fixture.count(),
+            0,
+            "a hosts mapping must answer without contacting a nameserver"
+        );
+
+        // Without the flag the mapping is not consulted and the fixture answers.
+        let plan = app(serde_json::json!({"servers":[
+            {"address":"127.0.0.1","port":fixture.address.port()}
+        ]}));
+        assert_eq!(
+            plan.lookup_ip("intranet.test", QueryOptions::IPV4)
+                .await
+                .unwrap()
+                .ips,
+            [ip("192.0.2.9")]
+        );
+        assert_eq!(fixture.count(), 1);
+    }
+
+    /// The runtime path (`Config::compile` -> `ValidatedConfig.dns`) proves the
+    /// config gates are gone *and* the app receives the flags: with
+    /// `enableParallelQuery` later policy groups are queried concurrently while
+    /// the earlier group's answer is held back, and a config with no `servers`
+    /// resolves a localhost-style name through the implicit system client.
+    #[tokio::test]
+    async fn runtime_config_enables_parallel_groups_and_the_implicit_localhost_client() {
+        let slow =
+            UdpFixture::start_delayed(vec![ip("192.0.2.1")], 60, 0, Duration::from_millis(150))
+                .await;
+        let fast = UdpFixture::start(vec![ip("192.0.2.2")], 60, 0).await;
+        let text = serde_json::json!({
+            "dns": {"enableParallelQuery":true,"queryStrategy":"UseIPv4","servers":[
+                {"address":"127.0.0.1","port":slow.address.port(),"tag":"first"},
+                {"address":"127.0.0.1","port":fast.address.port(),"tag":"second"}
+            ]},
+            "outbounds":[{"protocol":"freedom"}]
+        })
+        .to_string();
+        let config = crate::config::Config::from_json(&text).unwrap();
+        let dns = config
+            .compile()
+            .expect("the runtime config compiles")
+            .dns
+            .expect("the runtime builds the DNS app");
+        let answer = dns
+            .lookup_ip("parallel.groups.test", QueryOptions::IPV4)
+            .await
+            .unwrap();
+        // Go's parallelQuery holds later groups back until the earlier policy
+        // has answered, so the earlier group's success decides the answer.
+        assert_eq!(answer.ips, [ip("192.0.2.1")]);
+        assert_eq!(slow.count(), 1);
+        assert_eq!(
+            fast.count(),
+            1,
+            "the later policy group must be launched concurrently, not after the answer"
+        );
+
+        // No `servers` at all: Go appends the implicit localhost client.
+        let text = serde_json::json!({
+            "dns": {},
+            "outbounds":[{"protocol":"freedom"}]
+        })
+        .to_string();
+        let config = crate::config::Config::from_json(&text).unwrap();
+        let dns = config
+            .compile()
+            .expect("an empty DNS object compiles")
+            .dns
+            .expect("the implicit localhost client builds a DNS app");
+        let answer = timeout(
+            Duration::from_secs(3),
+            dns.lookup_ip("localhost", QueryOptions::IPV4),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!answer.ips.is_empty());
+        assert!(
+            answer
+                .ips
+                .iter()
+                .all(|value| value.is_loopback() && value.is_ipv4())
+        );
     }
 
     #[tokio::test]

@@ -225,7 +225,12 @@ class Process:
         self.process = subprocess.Popen([str(binary), "run", "-c", str(path)], env=environment,
             stdout=self.logs, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        deadline = time.monotonic() + 5
+        # Startup wait: a correctness gate, not a latency measurement. Five
+        # seconds was enough on an idle host but not after the interop matrices
+        # have been hammering the machine (observed as a TimeoutError from the
+        # probe while the peer was still binding). Twenty seconds still fails a
+        # peer that never binds, with its own log in the message.
+        deadline = time.monotonic() + 20
         try:
             while True:
                 if self.process.poll() is not None:

@@ -368,6 +368,21 @@ pub enum HostLookup {
 pub struct CompiledDns {
     pub servers: Vec<CompiledServer>,
     pub query_options: QueryOptions,
+    /// Go's `enableParallelQuery`. The racing itself is the app's
+    /// `parallelQuery` (`dns/app.rs`, `app/dns/dns.go` `parallelQuery`); the
+    /// compiled policy carries the flag so an accepted configuration can never
+    /// be mistaken for a serial one.
+    pub enable_parallel_query: bool,
+    /// Go's `useSystemHosts`. `infra/conf/dns.go` `readSystemHosts` runs inside
+    /// `Build`, so the OS hosts file is merged into the static hosts at compile
+    /// time; `hosts`/`host_responses` already contain it.
+    pub use_system_hosts: bool,
+    /// Go's implicit `localhost` client: `app/dns/dns.go` appends
+    /// `NewLocalDNSClient` when no nameserver is configured. The system
+    /// resolver is supplied by the runtime app (`dns/app.rs`, which builds the
+    /// same implicit entry), so `servers` stays empty here and a consumer must
+    /// use the OS resolver instead of answering "no DNS configured".
+    pub implicit_local: bool,
     disable_fallback: bool,
     disable_fallback_if_match: bool,
     hosts: Option<DomainMatcher>,
@@ -376,18 +391,16 @@ pub struct CompiledDns {
 
 impl DnsConfig {
     pub fn compile(&self, geodata: &GeoDataStore) -> Result<CompiledDns> {
-        ensure!(
-            !self.enable_parallel_query,
-            "enableParallelQuery requires policy-group racing, which is not integrated"
-        );
-        ensure!(
-            !self.use_system_hosts,
-            "useSystemHosts is not integrated; provide explicit hosts mappings"
-        );
-        ensure!(
-            !self.servers.is_empty(),
-            "explicit DNS servers are required; the implicit localhost resolver is not integrated"
-        );
+        self.compile_with_system_hosts(geodata, None)
+    }
+
+    /// `system_hosts` overrides the OS hosts file for tests; `None` reads it
+    /// when `useSystemHosts` is set, exactly like Go's `readSystemHosts`.
+    pub(crate) fn compile_with_system_hosts(
+        &self,
+        geodata: &GeoDataStore,
+        system_hosts: Option<&BTreeMap<String, crate::dns::app::HostValue>>,
+    ) -> Result<CompiledDns> {
         let query_options = parse_query_strategy(&self.query_strategy)?;
         let tag = if self.tag.is_empty() {
             format!("xray.system.{}", uuid::Uuid::new_v4())
@@ -465,17 +478,25 @@ impl DnsConfig {
                 prefer_unexpected,
             });
         }
+        let mut host_entries: Vec<(String, HostValue)> = self
+            .hosts
+            .iter()
+            .flatten()
+            .map(|(rule, value)| (rule.clone(), value.clone()))
+            .collect();
+        if self.use_system_hosts {
+            // Go appends the OS hosts after the explicit mapping; overlapping
+            // rules union their addresses (`StaticHosts.lookup`).
+            host_entries.extend(system_host_entries(system_hosts)?);
+        }
         let mut host_rules = Vec::new();
         let mut host_responses = Vec::new();
-        if let Some(hosts) = &self.hosts {
+        for (rule, value) in &host_entries {
             // The Go input is a map with unspecified iteration order. Use lexical
             // order to make overlapping host mappings deterministic in Rust.
-            for (rule, value) in hosts {
-                host_rules.push(geodata.parse_domain_rule(rule, domain::Type::Full)?);
-                host_responses.push(
-                    compile_host(value).with_context(|| format!("DNS host mapping {rule:?}"))?,
-                );
-            }
+            host_rules.push(geodata.parse_domain_rule(rule, domain::Type::Full)?);
+            host_responses
+                .push(compile_host(value).with_context(|| format!("DNS host mapping {rule:?}"))?);
         }
         let hosts = if host_rules.is_empty() {
             None
@@ -485,12 +506,37 @@ impl DnsConfig {
         Ok(CompiledDns {
             servers,
             query_options,
+            enable_parallel_query: self.enable_parallel_query,
+            use_system_hosts: self.use_system_hosts,
+            implicit_local: self.servers.is_empty(),
             disable_fallback: self.disable_fallback,
             disable_fallback_if_match: self.disable_fallback_if_match,
             hosts,
             host_responses,
         })
     }
+}
+
+/// The OS hosts file in the shape the static-host compiler expects. Go reads it
+/// during `Build` (`infra/conf/dns.go` `readSystemHosts`), so a missing file is
+/// a configuration error rather than an empty mapping.
+fn system_host_entries(
+    override_hosts: Option<&BTreeMap<String, crate::dns::app::HostValue>>,
+) -> Result<Vec<(String, HostValue)>> {
+    let hosts = match override_hosts {
+        Some(hosts) => hosts.clone(),
+        None => crate::dns::system::read_hosts()?,
+    };
+    Ok(hosts
+        .into_iter()
+        .map(|(rule, value)| {
+            let value = match value {
+                crate::dns::app::HostValue::Address(value) => HostValue::Address(value),
+                crate::dns::app::HostValue::Addresses(values) => HostValue::Addresses(values),
+            };
+            (rule, value)
+        })
+        .collect())
 }
 
 fn compile_ip_filter(store: &GeoDataStore, values: &[String]) -> Result<(Option<IpMatcher>, bool)> {
@@ -985,14 +1031,14 @@ mod tests {
                 "{address}"
             );
         }
-        for value in [
-            serde_json::json!({"servers":[]}),
-            serde_json::json!({"servers":["192.0.2.1"],"enableParallelQuery":true}),
-            serde_json::json!({"servers":["192.0.2.1"],"useSystemHosts":true}),
-            serde_json::json!({"servers":[{"address":"https://192.0.2.1/dns-query","port":53}]}),
-        ] {
-            assert!(config(value).compile(&GeoDataStore::new(".")).is_err());
-        }
+        // A URL nameserver with a contradictory separate port stays rejected.
+        assert!(
+            config(
+                serde_json::json!({"servers":[{"address":"https://192.0.2.1/dns-query","port":53}]})
+            )
+            .compile(&GeoDataStore::new("."))
+            .is_err()
+        );
         assert!(serde_json::from_value::<DnsConfig>(serde_json::json!({"servres":[]})).is_err());
         assert!(
             serde_json::from_value::<DnsConfig>(
@@ -1000,6 +1046,98 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Go accepts `enableParallelQuery`, `useSystemHosts` and an empty `servers`
+    /// list (the implicit `localhost` client). The DNS app implements all
+    /// three (`dns/app.rs` `parallel_query`, `use_system_hosts`, the implicit
+    /// entry), so the config layer must accept them and carry the semantics
+    /// instead of refusing the configuration.
+    #[test]
+    fn go_parallel_query_system_hosts_and_implicit_localhost_compile() {
+        // `infra/conf/dns.go` has no validation for these: a bare `{}` compiles
+        // and Go appends `NewLocalDNSClient` only after building zero clients.
+        let plan = compile(serde_json::json!({}));
+        assert!(plan.servers.is_empty());
+        assert!(plan.implicit_local);
+        assert!(!plan.enable_parallel_query);
+        assert!(!plan.use_system_hosts);
+
+        let plan = compile(serde_json::json!({
+            "servers":["192.0.2.1"],
+            "enableParallelQuery":true
+        }));
+        assert!(plan.enable_parallel_query);
+        assert!(!plan.implicit_local);
+        // The flag travels with the policy; racing is the app's parallelQuery.
+        assert_eq!(plan.query_options, QueryOptions::BOTH);
+
+        let plan = compile(serde_json::json!({
+            "servers":["192.0.2.1"],
+            "useSystemHosts":true
+        }));
+        assert!(plan.use_system_hosts);
+        assert!(!plan.implicit_local);
+    }
+
+    /// `useSystemHosts` merges the OS hosts into the static mapping at compile
+    /// time, so a mapping from the file answers without any nameserver.
+    #[test]
+    fn use_system_hosts_merges_the_os_hosts_into_the_static_mapping() {
+        let mut system_hosts = BTreeMap::new();
+        system_hosts.insert(
+            "intranet.test".to_owned(),
+            crate::dns::app::HostValue::Address("192.0.2.77".to_owned()),
+        );
+        let plan = config(serde_json::json!({
+            "servers":["192.0.2.1"],
+            "useSystemHosts":true,
+            "hosts":{"explicit.test":"192.0.2.78"}
+        }))
+        .compile_with_system_hosts(&GeoDataStore::new("."), Some(&system_hosts))
+        .unwrap();
+        assert_eq!(
+            plan.lookup_hosts("intranet.test", QueryOptions::BOTH)
+                .unwrap(),
+            HostLookup::Addresses(vec![ip("192.0.2.77")])
+        );
+        assert_eq!(
+            plan.lookup_hosts("explicit.test", QueryOptions::BOTH)
+                .unwrap(),
+            HostLookup::Addresses(vec![ip("192.0.2.78")])
+        );
+        // Without the flag the OS mapping is not consulted.
+        let plan = compile(serde_json::json!({"servers":["192.0.2.1"]}));
+        assert_eq!(
+            plan.lookup_hosts("intranet.test", QueryOptions::BOTH)
+                .unwrap(),
+            HostLookup::NotFound
+        );
+    }
+
+    /// The runtime path (`Config::compile` -> `ValidatedConfig.dns`) must build
+    /// the DNS app for all three shapes; this is what `xray run -test` and the
+    /// server use, so a policy-only acceptance would not be enough.
+    #[test]
+    fn runtime_config_builds_the_dns_app_for_the_three_go_shapes() {
+        for dns in [
+            serde_json::json!({}),
+            serde_json::json!({"servers":[]}),
+            serde_json::json!({"servers":["192.0.2.1"],"enableParallelQuery":true}),
+            serde_json::json!({"servers":["192.0.2.1"],"useSystemHosts":true}),
+        ] {
+            let text = serde_json::json!({
+                "dns": dns,
+                "outbounds":[{"protocol":"freedom"}]
+            })
+            .to_string();
+            let config = crate::config::Config::from_json(&text)
+                .unwrap_or_else(|error| panic!("rejected {text}: {error}"));
+            let validated = config
+                .compile()
+                .unwrap_or_else(|error| panic!("failed to compile {text}: {error}"));
+            assert!(validated.dns.is_some(), "missing DNS app for {text}");
+        }
     }
 
     struct Scripted {

@@ -118,6 +118,12 @@ impl Fixture {
         }
         output
     }
+
+    /// Full log of one owned child, used to count the native side's HTTP/2
+    /// requests in the h2 matrix cases.
+    fn log(&self, label: &str) -> String {
+        fs::read_to_string(self.directory.join(format!("{label}.log"))).unwrap_or_default()
+    }
 }
 
 impl Drop for Fixture {
@@ -407,7 +413,7 @@ fn run_with_alpn(
             None
         };
         let mut server_config = json!({
-            "log": {"access":"none", "loglevel":"debug"},
+            "log": {"access":"none", "loglevel":"info"},
             "inbounds": [{"listen":"127.0.0.1", "port":server_address.port(), "protocol":"vless",
                 "settings":{"clients":[{"id":USER_ID}], "decryption":"none"},
                 "streamSettings":stream_settings(mode, true, certificates.as_ref())}],
@@ -418,7 +424,7 @@ fn run_with_alpn(
             }]}}]
         });
         let mut client_config = json!({
-            "log": {"access":"none", "loglevel":"debug"},
+            "log": {"access":"none", "loglevel":"info"},
             "inbounds": [{"listen":"127.0.0.1", "port":client_address.port(), "protocol":"socks", "settings":{"auth":"noauth", "udp":false}}],
             "outbounds": [{"protocol":"vless", "settings":{"vnext":[{"address":"127.0.0.1", "port":server_address.port(), "users":[{"id":USER_ID, "encryption":"none"}]}]},
                 "streamSettings":stream_settings(mode, false, certificates.as_ref())}]
@@ -443,7 +449,9 @@ fn run_with_alpn(
         let mut stream = socks_connect(client_address, echo.address, deadline)?;
         // Each response must arrive while the upload HTTP body remains open.
         // Two exchanges prove continuing duplex operation, not an EOF-only reply.
+        let mut total_bytes = 0usize;
         for (size, seed) in [(200_123usize, 17usize), (7_901, 203)] {
+            total_bytes += size;
             let payload: Vec<u8> = (0..size)
                 .map(|index| index.wrapping_mul(73).wrapping_add(seed) as u8)
                 .collect();
@@ -464,6 +472,17 @@ fn run_with_alpn(
             {
                 return Err(io::Error::other("cross-language XHTTP payload corruption"));
             }
+        }
+        if alpn.is_some_and(|alpn| alpn == ["h2"]) && matches!(mode, "packet-up" | "stream-up") {
+            assert_h2_request_counts(direction, mode, total_bytes, &fixture).map_err(|error| {
+                io::Error::other(format!(
+                    "{error}\n--- native log ---\n{}",
+                    fixture.log(match direction {
+                        Direction::RustToGo => "client",
+                        Direction::GoToRust => "server",
+                    })
+                ))
+            })?;
         }
         fixture.check_alive()?;
         drop(stream);
@@ -569,6 +588,112 @@ fn rust_to_go_stream_one_tls_h2_runtime() {
 #[test]
 fn go_to_rust_stream_one_tls_h2_runtime() {
     h2_stream_one(Direction::GoToRust);
+}
+
+/// Count native-side HTTP/2 XHTTP requests from the debug line the h2 client
+/// and server emit: `method=GET|POST bytes=N`.
+fn h2_request_counts(log: &str, tag: &str) -> (usize, usize, u64) {
+    let mut gets = 0usize;
+    let mut posts = 0usize;
+    let mut bytes = 0u64;
+    for line in log.lines().filter(|line| line.contains(tag)) {
+        let method = line
+            .split("method=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("");
+        let size = line
+            .split("bytes=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        match method {
+            "GET" => gets += 1,
+            "POST" => {
+                posts += 1;
+                bytes = bytes.saturating_add(size);
+            }
+            _ => {}
+        }
+    }
+    (gets, posts, bytes)
+}
+
+/// Multi-request modes must show exactly one downlink GET and the expected
+/// upload requests, with the native side accounting for every uploaded byte
+/// where the framing exposes a content length.
+fn assert_h2_request_counts(
+    direction: Direction,
+    mode: &str,
+    total: usize,
+    fixture: &Fixture,
+) -> io::Result<()> {
+    let label = match direction {
+        Direction::RustToGo => "client",
+        Direction::GoToRust => "server",
+    };
+    let tag = match direction {
+        Direction::RustToGo => "XHTTP HTTP/2 client request",
+        Direction::GoToRust => "XHTTP HTTP/2 server request",
+    };
+    let (gets, posts, bytes) = h2_request_counts(&fixture.log(label), tag);
+    if gets != 1 {
+        return Err(io::Error::other(format!(
+            "expected exactly one HTTP/2 downlink GET, saw {gets}"
+        )));
+    }
+    if mode == "packet-up" {
+        if posts < 2 {
+            return Err(io::Error::other(format!(
+                "packet-up must issue several HTTP/2 POSTs, saw {posts}"
+            )));
+        }
+        // The tunnel carries the 26-byte VLESS request header before the
+        // fixture payload; both framed sides must account for every uploaded
+        // byte where a content length is visible.
+        let expected = total as u64 + 26;
+        let exact = matches!(direction, Direction::RustToGo);
+        if (exact && bytes != expected) || (!exact && bytes != 0 && bytes != expected) {
+            return Err(io::Error::other(format!(
+                "packet-up POSTs accounted for {bytes} of {expected} uploaded bytes"
+            )));
+        }
+    } else if posts != 1 {
+        return Err(io::Error::other(format!(
+            "stream-up must issue exactly one upload POST, saw {posts}"
+        )));
+    }
+    Ok(())
+}
+
+/// Go reference client and native client each drive packet-up/stream-up over
+/// HTTP/2 against the matching server; the native side asserts request counts.
+fn h2_multi(direction: Direction, mode: &str) {
+    run_with_alpn(
+        direction,
+        mode,
+        true,
+        &json!({"scMaxEachPostBytes": 8192}),
+        Some(&["h2"]),
+    );
+}
+
+#[test]
+fn rust_to_go_packet_up_tls_h2_runtime() {
+    h2_multi(Direction::RustToGo, "packet-up");
+}
+#[test]
+fn go_to_rust_packet_up_tls_h2_runtime() {
+    h2_multi(Direction::GoToRust, "packet-up");
+}
+#[test]
+fn rust_to_go_stream_up_tls_h2_runtime() {
+    h2_multi(Direction::RustToGo, "stream-up");
+}
+#[test]
+fn go_to_rust_stream_up_tls_h2_runtime() {
+    h2_multi(Direction::GoToRust, "stream-up");
 }
 
 #[path = "xhttp_modes/h2c.rs"]

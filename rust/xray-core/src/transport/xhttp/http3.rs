@@ -32,8 +32,8 @@ use tokio_rustls::rustls;
 use crate::transport::{finalmask::QuicParams, tls::TlsSettings};
 
 use super::{
-    Body, BoxStream, Config, Failure, Mode, TaskStream, WriteDone, acquire_xmux_client, body_bytes,
-    invalid, read_head, relay, save_failure, unsupported, write_notified, xmux, xmux_manager,
+    Body, BoxStream, Config, Failure, Mode, TaskStream, WriteDone, acquire_xmux_client, invalid,
+    read_head, relay, save_failure, unsupported, write_notified, xmux, xmux_manager,
 };
 
 /// Opens (or returns an existing) QUIC connection that negotiated ALPN `h3`.
@@ -351,48 +351,6 @@ async fn open_initial_downlink(
     }
 }
 
-/// Rebuild one of the facade's HTTP/1.1 request messages as an HTTP/3 request.
-/// Connection-specific fields cannot appear on HTTP/3 and `:authority` comes
-/// from the URI, so `host`/`connection`/`transfer-encoding` are dropped;
-/// `content-length` is recomputed from the exact body we will send.
-async fn wire_request(
-    config: &Config,
-    session_id: &str,
-    sequence: Option<u64>,
-    payload: &[u8],
-    streaming: bool,
-) -> io::Result<(Request<()>, Bytes)> {
-    let wire = if streaming {
-        config.stream_request(session_id)?
-    } else {
-        config.request(session_id, sequence, payload)?
-    };
-    let mut reader = BufReader::new(wire.as_slice());
-    let head = read_head(&mut reader, true, config.max_header).await?;
-    let body = if streaming {
-        Vec::new()
-    } else {
-        let mut body = Body::from_head(&head, true)?;
-        body_bytes(&mut reader, &mut body, 64 * 1024 * 1024).await?
-    };
-    let uri = format!("https://{}{}", config.host, head.target);
-    let mut builder = Request::builder().method(head.method.as_str()).uri(uri);
-    for (key, value) in &head.headers {
-        if ["host", "connection", "transfer-encoding", "content-length"]
-            .iter()
-            .any(|skip| key.eq_ignore_ascii_case(skip))
-        {
-            continue;
-        }
-        builder = builder.header(key, value);
-    }
-    if !body.is_empty() {
-        builder = builder.header("content-length", body.len());
-    }
-    let request = builder.body(()).map_err(h3_error)?;
-    Ok((request, Bytes::from(body)))
-}
-
 /// Downlink response body as an [`AsyncRead`].
 struct H3Body {
     stream: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
@@ -436,7 +394,7 @@ impl AsyncRead for H3Body {
 
 /// Open the GET that carries server-to-client data.
 async fn open_downlink(session: &Session, config: &Config, session_id: &str) -> io::Result<H3Body> {
-    let (request, _) = wire_request(config, session_id, None, &[], false).await?;
+    let (request, _) = super::wire_http_request(config, session_id, None, &[], false).await?;
     let mut stream = session.request(request).await?;
     stream.finish().await.map_err(h3_error)?;
     let response = stream.recv_response().await.map_err(h3_error)?;
@@ -475,7 +433,8 @@ async fn upload_packet(
     sequence: u64,
     payload: &[u8],
 ) -> io::Result<()> {
-    let (request, body) = wire_request(config, session_id, Some(sequence), payload, false).await?;
+    let (request, body) =
+        super::wire_http_request(config, session_id, Some(sequence), payload, false).await?;
     let mut stream = session.request(request).await?;
     if !body.is_empty() {
         stream.send_data(body).await.map_err(h3_error)?;
@@ -539,7 +498,7 @@ async fn upload_stream<R: AsyncRead + Unpin>(
     session_id: &str,
     write_done: WriteDone,
 ) -> io::Result<()> {
-    let (request, _) = wire_request(config, session_id, None, &[], true).await?;
+    let (request, _) = super::wire_http_request(config, session_id, None, &[], true).await?;
     let stream = session.request(request).await?;
     let (mut send, mut recv) = stream.split();
     let upload = write_notified(
@@ -673,7 +632,7 @@ async fn connect_stream_one(
     let manager = xmux_manager("h3-stream-one", &config);
     let (client, guard) = acquire_xmux_client(&manager);
     client.consume_request();
-    let (request, _) = wire_request(&config, "", None, &[], true).await?;
+    let (request, _) = super::wire_http_request(&config, "", None, &[], true).await?;
     let stream = session.request(request).await?;
     let (mut send, mut recv) = stream.split();
     let (app, bridge) = tokio::io::duplex(65536);

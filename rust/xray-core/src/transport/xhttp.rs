@@ -19,6 +19,8 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
+use http::Request;
 use rand::Rng;
 use serde_json::Value;
 use tokio::{
@@ -512,6 +514,13 @@ impl Config {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// The resolved dialer mode (Go's `mode == "" || "auto"` rules are applied
+    /// by the transport layer, which knows whether REALITY is in play).
+    pub(crate) fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// The parsed `xmux` policy (Go `XmuxConfig`).
@@ -1196,6 +1205,51 @@ async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> io:
             return Ok(line);
         }
     }
+}
+
+/// Rebuild one of the facade's HTTP/1.1 request messages as an HTTP/2 or
+/// HTTP/3 request. Connection-specific fields cannot appear on either version
+/// and the authority comes from the URI, so `host`/`connection`/
+/// `transfer-encoding` are dropped; `content-length` is recomputed from the
+/// exact body we will send.
+pub(crate) async fn wire_http_request(
+    config: &Config,
+    session_id: &str,
+    sequence: Option<u64>,
+    payload: &[u8],
+    streaming: bool,
+) -> io::Result<(Request<()>, Bytes)> {
+    let wire = if streaming {
+        config.stream_request(session_id)?
+    } else {
+        config.request(session_id, sequence, payload)?
+    };
+    let mut reader = BufReader::new(wire.as_slice());
+    let head = read_head(&mut reader, true, config.max_header).await?;
+    let body = if streaming {
+        Vec::new()
+    } else {
+        let mut body = Body::from_head(&head, true)?;
+        body_bytes(&mut reader, &mut body, 64 * 1024 * 1024).await?
+    };
+    let uri = format!("https://{}{}", config.host, head.target);
+    let mut builder = Request::builder().method(head.method.as_str()).uri(uri);
+    for (key, value) in &head.headers {
+        if ["host", "connection", "transfer-encoding", "content-length"]
+            .iter()
+            .any(|skip| key.eq_ignore_ascii_case(skip))
+        {
+            continue;
+        }
+        builder = builder.header(key, value);
+    }
+    if !body.is_empty() {
+        builder = builder.header("content-length", body.len());
+    }
+    let request = builder
+        .body(())
+        .map_err(|error| invalid(format!("XHTTP request: {error}")))?;
+    Ok((request, Bytes::from(body)))
 }
 
 async fn read_head<R: AsyncBufRead + Unpin>(

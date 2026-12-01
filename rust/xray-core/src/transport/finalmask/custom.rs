@@ -728,6 +728,184 @@ impl UdpHeaders {
     }
 }
 
+/// Go's `UDPStandaloneConfig` runtime (header/custom/udp.go): one handshake per
+/// peer, then headerless payloads in both directions.
+///
+/// Client: the first send to a peer transmits the `client` sequence as a
+/// handshake request and waits for a datagram that is exactly the `server`
+/// sequence length and matches that sequence; afterwards payloads are raw.
+/// Server: a datagram whose length is exactly the `client` sequence length and
+/// which matches it is answered with the `server` sequence and never delivered
+/// to the application; everything else is a raw payload.
+///
+/// Go has no retry and no timeout for the handshake: `WriteTo` blocks on
+/// `<-waiter.done` until the response arrives or the socket fails, so a lost
+/// request/response stalls that peer's writer indefinitely. This port mirrors
+/// that contract rather than inventing a retry.
+pub struct UdpStandalone {
+    is_server: bool,
+    /// The handshake request sequence (client) or the expected one (server).
+    client: Vec<Item>,
+    /// The handshake response sequence (server) or the expected one (client).
+    server: Vec<Item>,
+    request_size: usize,
+    response_size: usize,
+    /// Established peers; Go's `newStateStore(5 * time.Second)`.
+    state: HashMap<SocketAddr, StateEntry>,
+    /// Client: variables captured while building a request, kept until the
+    /// matching response arrives (Go's `udpStandaloneWaiter.vars`).
+    pending: HashMap<SocketAddr, Context>,
+}
+
+impl UdpStandalone {
+    pub fn new(client: Vec<Item>, server: Vec<Item>, is_server: bool) -> io::Result<Self> {
+        // Go's `measureUDPItemsWithFallback`: the response sequence may reuse
+        // variables captured by the request, so the client sequence's saved
+        // sizes seed the measurement of the server sequence.
+        let mut sizes = HashMap::new();
+        let request_size = measure_items(&client, &mut sizes)?;
+        let response_size = measure_items(&server, &mut sizes)?;
+        if request_size > UDP_SIZE || response_size > UDP_SIZE {
+            return Err(invalid("custom standalone UDP header exceeds packet limit"));
+        }
+        Ok(Self {
+            is_server,
+            client,
+            server,
+            request_size,
+            response_size,
+            state: HashMap::new(),
+            pending: HashMap::new(),
+        })
+    }
+
+    pub fn request_size(&self) -> usize {
+        self.request_size
+    }
+    pub fn response_size(&self) -> usize {
+        self.response_size
+    }
+
+    /// True for the listening side: it answers handshakes instead of starting
+    /// them, and its writes are always headerless payloads.
+    pub fn is_server(&self) -> bool {
+        self.is_server
+    }
+
+    pub fn expire(&mut self, now: Instant) {
+        self.state.retain(|_, entry| now <= entry.expires);
+    }
+
+    pub fn forget_peer(&mut self, peer: SocketAddr) {
+        self.state.remove(&peer);
+        self.pending.remove(&peer);
+    }
+
+    /// Client: is this peer still inside its handshake state's five seconds?
+    pub fn established(&self, peer: SocketAddr, now: Instant) -> bool {
+        self.state
+            .get(&peer)
+            .is_some_and(|entry| now <= entry.expires)
+    }
+
+    /// Client: build the handshake request for `peer`, keeping the captured
+    /// variables so the response can be matched against them.
+    pub fn request<R: Rng + CryptoRng + ?Sized>(
+        &mut self,
+        local: SocketAddr,
+        peer: SocketAddr,
+        now: Instant,
+        rng: &mut R,
+    ) -> io::Result<Vec<u8>> {
+        let mut ctx = Context::with_addresses(local, peer);
+        let bytes = encode_items(&self.client, &mut ctx, rng)?;
+        if bytes.len() != self.request_size {
+            return Err(invalid("custom standalone request size changed"));
+        }
+        self.expire(now);
+        self.pending.insert(peer, ctx);
+        Ok(bytes)
+    }
+
+    /// Client: treat `packet` as the server's handshake response when it is
+    /// exactly the response length and matches the server sequence.
+    pub fn accept_response(&mut self, peer: SocketAddr, packet: &[u8], now: Instant) -> bool {
+        if packet.len() != self.response_size {
+            return false;
+        }
+        let Some(pending) = self.pending.get(&peer).cloned() else {
+            return false;
+        };
+        let mut ctx = pending;
+        match match_items(&self.server, packet, &mut ctx) {
+            Ok(read) if read == self.response_size => {
+                self.expire(now);
+                self.save(peer, ctx, now);
+                self.pending.remove(&peer);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Server: answer a client handshake request, if `packet` is one. Returns
+    /// the response datagram to write back to `peer`.
+    pub fn accept_request<R: Rng + CryptoRng + ?Sized>(
+        &mut self,
+        peer: SocketAddr,
+        packet: &[u8],
+        local: SocketAddr,
+        now: Instant,
+        rng: &mut R,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if packet.len() != self.request_size {
+            return Ok(None);
+        }
+        let mut ctx = Context::default();
+        let Ok(read) = match_items(&self.client, packet, &mut ctx) else {
+            return Ok(None);
+        };
+        if read != self.request_size {
+            return Ok(None);
+        }
+        let mut response_ctx = Context::with_addresses(local, peer);
+        response_ctx.variables = ctx.variables.clone();
+        let response = encode_items(&self.server, &mut response_ctx, rng)?;
+        if response.len() != self.response_size {
+            return Err(invalid("custom standalone response size changed"));
+        }
+        self.expire(now);
+        self.save(peer, ctx, now);
+        Ok(Some(response))
+    }
+
+    /// The payload on the wire: standalone mode adds no header after the
+    /// handshake, so this is a plain passthrough.
+    pub fn payload(payload: &[u8]) -> Vec<u8> {
+        payload.to_vec()
+    }
+
+    fn save(&mut self, peer: SocketAddr, ctx: Context, now: Instant) {
+        if !self.state.contains_key(&peer)
+            && self.state.len() >= MAX_STATE_PEERS
+            && let Some(oldest) = self
+                .state
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
+                .map(|(key, _)| *key)
+        {
+            self.state.remove(&oldest);
+        }
+        self.state.insert(
+            peer,
+            StateEntry {
+                variables: ctx.variables,
+                expires: now + STATE_TTL,
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

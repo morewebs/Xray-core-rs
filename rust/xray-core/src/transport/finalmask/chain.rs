@@ -69,6 +69,15 @@ pub enum UdpMask {
         client: Vec<custom::Item>,
         server: Vec<custom::Item>,
     },
+    /// Go's `header/custom` UDP `standalone` mode: one handshake per peer
+    /// (request = the `client` sequence, response = the `server` sequence),
+    /// then headerless payloads. Like `HeaderCustom` it is direction-typed and
+    /// needs the socket to answer the handshake, so it is installed only
+    /// through [`MaskedUdpSocket::wrap_client`] / [`MaskedUdpSocket::wrap_server`].
+    HeaderCustomStandalone {
+        client: Vec<custom::Item>,
+        server: Vec<custom::Item>,
+    },
 }
 
 /// The compiled `finalmask.tcp`/`finalmask.udp` chains.
@@ -371,6 +380,16 @@ enum UdpMaskStateItem {
     Salamander(Salamander),
     Noise(Noise),
     HeaderCustom(custom::UdpHeaders),
+    HeaderCustomStandalone(custom::UdpStandalone),
+}
+
+/// One received datagram's fate in the mask chain: the application payload, or
+/// handshake bytes the receiver must write back (the server side of a
+/// `standalone` header-custom mask), already passed through the masks that
+/// follow the one that produced them.
+pub enum Decoded {
+    Payload(Vec<u8>),
+    Handshake(Vec<(Vec<u8>, Duration)>),
 }
 
 impl UdpMaskState {
@@ -414,6 +433,19 @@ impl UdpMaskState {
                         role == MaskRole::Server,
                     )?)
                 }
+                UdpMask::HeaderCustomStandalone { client, server } => {
+                    let Some(role) = role else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "finalmask header-custom standalone is direction-typed and needs the socket to answer its handshake: install it through MaskedUdpSocket::wrap_client or wrap_server",
+                        ));
+                    };
+                    UdpMaskStateItem::HeaderCustomStandalone(custom::UdpStandalone::new(
+                        client.clone(),
+                        server.clone(),
+                        role == MaskRole::Server,
+                    )?)
+                }
             });
         }
         Ok(Self { masks: state })
@@ -424,17 +456,32 @@ impl UdpMaskState {
     }
 
     /// Encode one caller datagram into the datagrams actually sent, in order,
-    /// with the delays each mask planned between them.
+    /// with the delays each mask planned between them. `handshake` is true when
+    /// a `standalone` header-custom mask emitted its handshake request instead
+    /// of the payload: the caller must wait for the response and then encode
+    /// the same payload again (now established) before writing it.
     fn encode(
         &mut self,
         payload: &[u8],
         local: SocketAddr,
         peer: SocketAddr,
         rng: &mut OsRng,
-    ) -> io::Result<Vec<(Vec<u8>, Duration)>> {
+    ) -> io::Result<EncodedDatagrams> {
         let mut out = Vec::new();
+        let mut handshake = false;
         let mut masks = std::mem::take(&mut self.masks);
-        apply_masks(&mut masks, 0, payload.to_vec(), local, peer, rng, &mut out);
+        apply_masks(
+            &mut masks,
+            0,
+            payload.to_vec(),
+            &mut MaskPass {
+                local,
+                peer,
+                rng,
+                out: &mut out,
+                handshake: &mut handshake,
+            },
+        );
         self.masks = masks;
         if out.is_empty() {
             return Err(io::Error::new(
@@ -442,28 +489,96 @@ impl UdpMaskState {
                 "finalmask chain dropped the datagram",
             ));
         }
-        Ok(out)
+        Ok((out, handshake))
+    }
+
+    /// Is this peer's `standalone` handshake still pending (or expired)?
+    fn handshake_pending(&self, peer: SocketAddr) -> bool {
+        self.masks.iter().any(|mask| match mask {
+            UdpMaskStateItem::HeaderCustomStandalone(codec) => {
+                !codec.established(peer, Instant::now())
+            }
+            _ => false,
+        })
     }
 
     /// Decode one received datagram through the chain, innermost mask first.
-    /// `peer` is the source address; the per-peer custom header needs it.
-    fn decode(&mut self, packet: &[u8], peer: SocketAddr) -> Option<Vec<u8>> {
+    /// `peer` is the source address; the per-peer custom header needs it, and
+    /// the `standalone` server needs `local` to build its handshake response.
+    fn decode(&mut self, packet: &[u8], peer: SocketAddr, local: SocketAddr) -> Option<Decoded> {
         let mut current = packet.to_vec();
-        for index in (0..self.masks.len()).rev() {
-            match &mut self.masks[index] {
-                UdpMaskStateItem::Salamander(codec) => {
-                    current = codec.decode(&current).ok()?;
-                }
+        let mut masks = std::mem::take(&mut self.masks);
+        let mut failed = false;
+        let mut result = None;
+        for index in (0..masks.len()).rev() {
+            match &mut masks[index] {
+                UdpMaskStateItem::Salamander(codec) => match codec.decode(&current) {
+                    Ok(decoded) => current = decoded,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                },
                 UdpMaskStateItem::Noise(_) => {}
                 UdpMaskStateItem::HeaderCustom(codec) => {
-                    current = codec
-                        .decode_from(&current, peer, Instant::now())
-                        .ok()?
-                        .to_vec();
+                    match codec.decode_from(&current, peer, Instant::now()) {
+                        Ok(rest) => current = rest.to_vec(),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                UdpMaskStateItem::HeaderCustomStandalone(codec) => {
+                    if codec.established(peer, Instant::now()) {
+                        // Established peers send headerless payloads.
+                        continue;
+                    }
+                    if codec.is_server() {
+                        match codec.accept_request(
+                            peer,
+                            &current,
+                            local,
+                            Instant::now(),
+                            &mut OsRng,
+                        ) {
+                            Ok(Some(response)) => {
+                                let mut datagrams = Vec::new();
+                                let mut handshake = false;
+                                apply_masks(
+                                    &mut masks[index + 1..],
+                                    0,
+                                    response,
+                                    &mut MaskPass {
+                                        local,
+                                        peer,
+                                        rng: &mut OsRng,
+                                        out: &mut datagrams,
+                                        handshake: &mut handshake,
+                                    },
+                                );
+                                result = Some(Decoded::Handshake(datagrams));
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    } else if codec.accept_response(peer, &current, Instant::now()) {
+                        // The response was consumed; nothing is delivered.
+                        result = Some(Decoded::Handshake(Vec::new()));
+                        break;
+                    }
                 }
             }
         }
-        Some(current)
+        self.masks = masks;
+        if failed {
+            return None;
+        }
+        Some(result.unwrap_or(Decoded::Payload(current)))
     }
 
     /// Forget per-peer noise and header state (socket teardown or peer expiry).
@@ -472,29 +587,43 @@ impl UdpMaskState {
             match mask {
                 UdpMaskStateItem::Noise(noise) => noise.forget_peer(peer),
                 UdpMaskStateItem::HeaderCustom(codec) => codec.forget_peer(peer),
+                UdpMaskStateItem::HeaderCustomStandalone(codec) => codec.forget_peer(peer),
                 UdpMaskStateItem::Salamander(_) => {}
             }
         }
     }
 }
 
+/// One encoded payload: the datagrams to write in order (with the delays each
+/// mask planned between them) and whether they are a `standalone` handshake
+/// request that must be acknowledged before the payload itself is written.
+pub type EncodedDatagrams = (Vec<(Vec<u8>, Duration)>, bool);
+
+/// The per-datagram state one `apply_masks` pass threads through the chain.
+struct MaskPass<'a> {
+    local: SocketAddr,
+    peer: SocketAddr,
+    rng: &'a mut OsRng,
+    out: &'a mut Vec<(Vec<u8>, Duration)>,
+    handshake: &'a mut bool,
+}
+
 fn apply_masks(
     masks: &mut [UdpMaskStateItem],
     index: usize,
     datagram: Vec<u8>,
-    local: SocketAddr,
-    peer: SocketAddr,
-    rng: &mut OsRng,
-    out: &mut Vec<(Vec<u8>, Duration)>,
+    pass: &mut MaskPass<'_>,
 ) {
     if index == masks.len() {
-        out.push((datagram, Duration::ZERO));
+        pass.out.push((datagram, Duration::ZERO));
         return;
     }
+    let local = pass.local;
+    let peer = pass.peer;
     let mut produced: Vec<(Vec<u8>, Duration)> = Vec::new();
     match &mut masks[index] {
         UdpMaskStateItem::Salamander(codec) => {
-            match codec.encode(&datagram, rng) {
+            match codec.encode(&datagram, pass.rng) {
                 Ok(bytes) => produced.push((bytes, Duration::ZERO)),
                 // Go's packet manager logs and drops an oversized datagram.
                 Err(_) => return,
@@ -502,28 +631,46 @@ fn apply_masks(
         }
         UdpMaskStateItem::Noise(noise) => {
             let now = Instant::now();
-            for emission in noise.before_payload(peer, now, rng) {
+            for emission in noise.before_payload(peer, now, pass.rng) {
                 produced.push((emission.packet, emission.delay_after));
             }
-            if noise.record_payload(peer, now, rng).is_err() {
+            if noise.record_payload(peer, now, pass.rng).is_err() {
                 return;
             }
             produced.push((datagram, Duration::ZERO));
         }
         UdpMaskStateItem::HeaderCustom(codec) => {
-            match codec.encode_to(&datagram, local, peer, Instant::now(), rng) {
+            match codec.encode_to(&datagram, local, peer, Instant::now(), pass.rng) {
                 Ok(bytes) => produced.push((bytes, Duration::ZERO)),
                 // Go logs and drops a datagram the header cannot fit.
                 Err(_) => return,
             }
         }
+        UdpMaskStateItem::HeaderCustomStandalone(codec) => {
+            let now = Instant::now();
+            if codec.established(peer, now) || codec.is_server() {
+                // After the handshake - and always on the server side, whose
+                // `WriteTo` is a plain passthrough - payloads carry no header.
+                produced.push((custom::UdpStandalone::payload(&datagram), Duration::ZERO));
+            } else {
+                match codec.request(local, peer, now, pass.rng) {
+                    Ok(bytes) => {
+                        produced.push((bytes, Duration::ZERO));
+                        // The payload itself is written by the caller after the
+                        // response arrives (Go's blocking `WriteTo`).
+                        *pass.handshake = true;
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
     }
     for (bytes, delay) in produced {
-        let before = out.len();
-        apply_masks(masks, index + 1, bytes, local, peer, rng, out);
-        if out.len() > before
+        let before = pass.out.len();
+        apply_masks(masks, index + 1, bytes, pass);
+        if pass.out.len() > before
             && !delay.is_zero()
-            && let Some(last) = out.last_mut()
+            && let Some(last) = pass.out.last_mut()
         {
             last.1 += delay;
         }
@@ -536,6 +683,10 @@ pub struct MaskedUdpSocket {
     socket: UdpSocket,
     state: UdpMaskState,
     connected_peer: Option<SocketAddr>,
+    /// Payloads that arrived while a `standalone` handshake was in flight; the
+    /// application receives them from `recv`/`recv_from` before new datagrams
+    /// (Go's `udpCustomStandaloneClientConn.queue`).
+    pending: std::collections::VecDeque<(SocketAddr, Vec<u8>)>,
 }
 
 impl MaskedUdpSocket {
@@ -572,6 +723,7 @@ impl MaskedUdpSocket {
             socket,
             state: UdpMaskState::with_role(masks, role)?,
             connected_peer,
+            pending: std::collections::VecDeque::new(),
         })
     }
 
@@ -595,7 +747,22 @@ impl MaskedUdpSocket {
 
     pub async fn send_to(&mut self, payload: &[u8], peer: SocketAddr) -> io::Result<usize> {
         let local = self.socket.local_addr()?;
-        let datagrams = self.state.encode(payload, local, peer, &mut OsRng)?;
+        let (datagrams, handshake) = self.state.encode(payload, local, peer, &mut OsRng)?;
+        self.write(datagrams, peer).await?;
+        if handshake {
+            // Go's `WriteTo` blocks on the response before writing the payload.
+            self.await_handshake(peer).await?;
+            let (datagrams, _) = self.state.encode(payload, local, peer, &mut OsRng)?;
+            self.write(datagrams, peer).await?;
+        }
+        Ok(payload.len())
+    }
+
+    async fn write(
+        &mut self,
+        datagrams: Vec<(Vec<u8>, Duration)>,
+        peer: SocketAddr,
+    ) -> io::Result<()> {
         for (bytes, delay) in datagrams {
             if self.connected_peer.is_some() {
                 self.socket.send(&bytes).await?;
@@ -606,7 +773,29 @@ impl MaskedUdpSocket {
                 sleep(delay).await;
             }
         }
-        Ok(payload.len())
+        Ok(())
+    }
+
+    /// Wait for this peer's `standalone` handshake response, exactly like Go's
+    /// blocking `WriteTo`: payloads that arrive meanwhile are queued for the
+    /// application, and there is no timeout or retry - a lost handshake stalls
+    /// this peer's writer until the socket fails, as in the reference.
+    async fn await_handshake(&mut self, peer: SocketAddr) -> io::Result<()> {
+        let local = self.socket.local_addr()?;
+        let mut buffer = vec![0u8; crate::transport::finalmask::UDP_SIZE];
+        loop {
+            let (count, from) = self.socket.recv_from(&mut buffer).await?;
+            match self.state.decode(&buffer[..count], from, local) {
+                None => {}
+                Some(Decoded::Payload(payload)) => self.pending.push_back((from, payload)),
+                Some(Decoded::Handshake(datagrams)) => {
+                    self.write(datagrams, from).await?;
+                }
+            }
+            if !self.state.handshake_pending(peer) {
+                return Ok(());
+            }
+        }
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -616,29 +805,59 @@ impl MaskedUdpSocket {
                 "masked socket is not connected",
             )
         })?;
+        if let Some((_, payload)) = self.take_pending(peer) {
+            let size = payload.len().min(buffer.len());
+            buffer[..size].copy_from_slice(&payload[..size]);
+            return Ok(size);
+        }
+        let local = self.socket.local_addr()?;
         loop {
             let count = self.socket.recv(buffer).await?;
-            if let Some(payload) = self.state.decode(&buffer[..count], peer) {
-                let size = payload.len().min(buffer.len());
-                buffer[..size].copy_from_slice(&payload[..size]);
-                return Ok(size);
+            match self.state.decode(&buffer[..count], peer, local) {
+                Some(Decoded::Payload(payload)) => {
+                    let size = payload.len().min(buffer.len());
+                    buffer[..size].copy_from_slice(&payload[..size]);
+                    return Ok(size);
+                }
+                Some(Decoded::Handshake(datagrams)) => self.write(datagrams, peer).await?,
+                None => {}
             }
         }
     }
 
     pub async fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        if let Some((peer, _)) = self.pending.front().map(|(peer, payload)| (*peer, payload)) {
+            let (_, payload) = self.take_pending(peer).expect("front entry is pending");
+            let size = payload.len().min(buffer.len());
+            buffer[..size].copy_from_slice(&payload[..size]);
+            return Ok((size, peer));
+        }
+        let local = self.socket.local_addr()?;
         loop {
             let (count, peer) = self.socket.recv_from(buffer).await?;
-            if let Some(payload) = self.state.decode(&buffer[..count], peer) {
-                let size = payload.len().min(buffer.len());
-                buffer[..size].copy_from_slice(&payload[..size]);
-                return Ok((size, peer));
+            match self.state.decode(&buffer[..count], peer, local) {
+                Some(Decoded::Payload(payload)) => {
+                    let size = payload.len().min(buffer.len());
+                    buffer[..size].copy_from_slice(&payload[..size]);
+                    return Ok((size, peer));
+                }
+                Some(Decoded::Handshake(datagrams)) => self.write(datagrams, peer).await?,
+                None => {}
             }
         }
     }
 
+    fn take_pending(&mut self, peer: SocketAddr) -> Option<(SocketAddr, Vec<u8>)> {
+        let index = self
+            .pending
+            .iter()
+            .position(|(queued, _)| *queued == peer)?;
+        self.pending.remove(index)
+    }
+
     pub fn forget_peer(&mut self, peer: SocketAddr) {
         self.state.forget_peer(peer);
+        self.pending.retain(|(queued, _)| *queued != peer);
     }
 }
 
@@ -653,6 +872,7 @@ impl SharedUdpMasks {
     /// Role-less state for mask kinds that do not depend on direction.
     /// `header-custom` fails closed here; use [`Self::new_server`].
     pub fn new(masks: &[UdpMask]) -> io::Result<Self> {
+        reject_standalone(masks)?;
         Ok(Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(UdpMaskState::new(masks)?)),
         })
@@ -662,6 +882,7 @@ impl SharedUdpMasks {
     /// installs the server side of a direction-typed mask
     /// (`NewConnServerUDP` reads the `client` header and writes `server`).
     pub fn new_server(masks: &[UdpMask]) -> io::Result<Self> {
+        reject_standalone(masks)?;
         Ok(Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(UdpMaskState::new_server(masks)?)),
         })
@@ -675,10 +896,18 @@ impl SharedUdpMasks {
     }
 
     pub fn decode(&self, packet: &[u8], peer: SocketAddr) -> Option<Vec<u8>> {
-        self.state
+        let local = SocketAddr::from(([0, 0, 0, 0], 0));
+        match self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .decode(packet, peer)
+            .decode(packet, peer, local)
+        {
+            Some(Decoded::Payload(payload)) => Some(payload),
+            // A shared listener state cannot answer a handshake; standalone
+            // masks are refused in `new`/`new_server`.
+            Some(Decoded::Handshake(_)) | None => None,
+        }
     }
 
     /// The datagrams one payload turns into, in order, with the delays each
@@ -696,6 +925,7 @@ impl SharedUdpMasks {
                 peer,
                 &mut OsRng,
             )
+            .map(|(datagrams, _)| datagrams)
     }
 
     pub fn forget_peer(&self, peer: SocketAddr) {
@@ -704,6 +934,23 @@ impl SharedUdpMasks {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .forget_peer(peer);
     }
+}
+
+/// `header-custom` `standalone` needs to write its handshake response from the
+/// socket's receive loop, which a shareable listener state cannot do (it has no
+/// socket and no local address). Refuse it by name instead of installing a
+/// mask that would never complete its handshake.
+fn reject_standalone(masks: &[UdpMask]) -> io::Result<()> {
+    if masks
+        .iter()
+        .any(|mask| matches!(mask, UdpMask::HeaderCustomStandalone { .. }))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "finalmask header-custom UDP \"standalone\" cannot be installed on a shared listener state: its handshake response must be written from the socket's receive loop (install it through MaskedUdpSocket::wrap_client or wrap_server)",
+        ));
+    }
+    Ok(())
 }
 
 /// Send one payload through a shared mask chain on an unconnected socket.
@@ -778,6 +1025,13 @@ mod tests {
         }
     }
 
+    /// The payload of a decoded datagram (test helper: masks never handshake here).
+    fn payload_of(decoded: Decoded) -> Vec<u8> {
+        match decoded {
+            Decoded::Payload(payload) => payload,
+            Decoded::Handshake(datagrams) => panic!("unexpected handshake bytes: {datagrams:?}"),
+        }
+    }
     fn salamander() -> Salamander {
         Salamander::new(b"password").unwrap()
     }
@@ -839,18 +1093,29 @@ mod tests {
         // [salamander, noise]: the burst is written by the inner mask and
         // bypasses salamander, exactly like Go's noiseConn inner PacketConn.
         let mut state = UdpMaskState::new(&[UdpMask::Salamander(salamander()), noise()]).unwrap();
-        let datagrams = state.encode(b"payload", local, peer, &mut OsRng).unwrap();
+        let (datagrams, handshake) = state.encode(b"payload", local, peer, &mut OsRng).unwrap();
+        assert!(!handshake, "no standalone mask is installed");
         assert_eq!(datagrams.len(), 2);
         assert_eq!(datagrams[0].0, burst);
         assert_ne!(datagrams[1].0.as_slice(), b"payload".as_slice());
-        assert_eq!(state.decode(&datagrams[1].0, peer).unwrap(), b"payload");
+        assert_eq!(
+            payload_of(state.decode(&datagrams[1].0, peer, local).unwrap()),
+            b"payload"
+        );
         // [noise, salamander]: the burst travels through salamander too.
         let mut state = UdpMaskState::new(&[noise(), UdpMask::Salamander(salamander())]).unwrap();
-        let datagrams = state.encode(b"payload", local, peer, &mut OsRng).unwrap();
+        let (datagrams, handshake) = state.encode(b"payload", local, peer, &mut OsRng).unwrap();
+        assert!(!handshake, "no standalone mask is installed");
         assert_eq!(datagrams.len(), 2);
         assert_ne!(datagrams[0].0, burst);
-        assert_eq!(state.decode(&datagrams[0].0, peer).unwrap(), burst);
-        assert_eq!(state.decode(&datagrams[1].0, peer).unwrap(), b"payload");
+        assert_eq!(
+            payload_of(state.decode(&datagrams[0].0, peer, local).unwrap()),
+            burst
+        );
+        assert_eq!(
+            payload_of(state.decode(&datagrams[1].0, peer, local).unwrap()),
+            b"payload"
+        );
     }
 
     #[tokio::test]

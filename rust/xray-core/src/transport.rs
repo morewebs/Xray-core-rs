@@ -401,10 +401,6 @@ impl OutboundTransport {
                     .as_ref()
                     .map_or("1.1", tls::TlsClient::xhttp_version)
             };
-            anyhow::ensure!(
-                version != "2" || config.mode() == xhttp::Mode::StreamOne,
-                "native XHTTP HTTP/2 packet-up/stream-up is not implemented"
-            );
             if version == "3" {
                 // Go decides HTTP/3 from `tlsSettings.alpn == ["h3"]` and never
                 // refuses a mode for it: the same handler serves packet-up,
@@ -435,6 +431,19 @@ impl OutboundTransport {
             let config = config
                 .clone()
                 .with_authority(authority, self.tls.is_some() || self.reality.is_some())?;
+            // Go's dialer resolves an empty/"auto" mode before dispatching:
+            // REALITY implies stream-one (stream-up with downloadSettings),
+            // otherwise packet-up.
+            let config = if self.reality.is_some() && config.mode() == xhttp::Mode::Auto {
+                let stream_up = config.download().is_some();
+                config.with_mode(if stream_up {
+                    xhttp::Mode::StreamUp
+                } else {
+                    xhttp::Mode::StreamOne
+                })
+            } else {
+                config
+            };
             let remote = destination.clone();
             let tls = self.tls.clone();
             let reality = self.reality.clone();

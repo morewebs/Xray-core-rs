@@ -891,16 +891,15 @@ impl HeaderCustomTcp {
 }
 
 impl HeaderCustomUdp {
-    fn compile(&self) -> Result<(Vec<custom::Item>, Vec<custom::Item>)> {
-        // Go's `HeaderCustomUDP.Build`: "", "prefix" and "standalone"; the
-        // standalone handshake/queue protocol is not ported.
-        match self.mode.as_str() {
-            "" | "prefix" => {}
-            "standalone" => bail!(
-                "header-custom UDP mode \"standalone\" is not implemented natively; only the prefix header mode exists"
-            ),
+    fn compile(&self) -> Result<(Vec<custom::Item>, Vec<custom::Item>, bool)> {
+        // Go's `HeaderCustomUDP.Build`: "", "prefix" and "standalone". The
+        // standalone handshake/queue protocol is implemented by
+        // `custom::UdpStandalone`; `true` selects it.
+        let standalone = match self.mode.as_str() {
+            "" | "prefix" => false,
+            "standalone" => true,
             other => bail!("unknown udp mode {other:?}"),
-        }
+        };
         let compile = |sequence: &[HeaderCustomUdpItem]| -> Result<Vec<custom::Item>> {
             sequence
                 .iter()
@@ -918,7 +917,7 @@ impl HeaderCustomUdp {
                 })
                 .collect()
         };
-        Ok((compile(&self.client)?, compile(&self.server)?))
+        Ok((compile(&self.client)?, compile(&self.server)?, standalone))
     }
 }
 
@@ -973,10 +972,14 @@ impl FinalMaskSettings {
                 "header-custom" => {
                     let raw: HeaderCustomUdp = serde_json::from_value(entry.settings)
                         .context("header-custom mask settings")?;
-                    let (client, server) = raw.compile()?;
+                    let (client, server, standalone) = raw.compile()?;
                     // Installed through MaskedUdpSocket::wrap_client /
                     // wrap_server, which the UDP dial and listener paths use.
-                    masks.push(chain::UdpMask::HeaderCustom { client, server });
+                    masks.push(if standalone {
+                        chain::UdpMask::HeaderCustomStandalone { client, server }
+                    } else {
+                        chain::UdpMask::HeaderCustom { client, server }
+                    });
                 }
                 other => bail!("finalmask udp mask type {other:?} is not implemented natively"),
             }
@@ -1363,18 +1366,24 @@ mod tests {
                 "server": [{"reuse": "saved"}]
             }))
             .unwrap();
-            let (client, server) = raw.compile().unwrap();
+            let (client, server, standalone) = raw.compile().unwrap();
             assert_eq!(client.len(), 1);
             assert_eq!(server.len(), 1);
+            assert!(!standalone, "{mode:?} is the prefix mode");
         }
-        let standalone: HeaderCustomUdp =
-            serde_json::from_value(serde_json::json!({"mode": "standalone"})).unwrap();
+        // Go's `UDPStandaloneConfig`: the same two sequences, selected by mode.
+        let standalone: HeaderCustomUdp = serde_json::from_value(serde_json::json!({
+            "mode": "standalone",
+            "client": [{"packet": [81]}],
+            "server": [{"reuse": "saved"}]
+        }))
+        .unwrap();
+        let (client, server, is_standalone) = standalone.compile().unwrap();
+        assert_eq!(client.len(), 1);
+        assert_eq!(server.len(), 1);
         assert!(
-            standalone
-                .compile()
-                .unwrap_err()
-                .to_string()
-                .contains("standalone")
+            is_standalone,
+            "mode \"standalone\" selects the handshake protocol"
         );
         let unknown: HeaderCustomUdp =
             serde_json::from_value(serde_json::json!({"mode": "nope"})).unwrap();

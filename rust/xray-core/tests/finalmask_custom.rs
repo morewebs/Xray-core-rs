@@ -262,3 +262,148 @@ async fn header_custom_without_a_role_fails_closed() {
     .await
     .expect("the role rejection test timed out");
 }
+
+/// Go's `UDPStandaloneConfig` client: the first send is the handshake request,
+/// the payload waits for the response (no ack means no payload), and every
+/// later datagram is headerless in both directions.
+#[tokio::test]
+async fn udp_header_custom_standalone_handshakes_once_then_sends_raw_payloads() {
+    timeout(ENVELOPE, async {
+        let masks = vec![UdpMask::HeaderCustomStandalone {
+            client: vec![packet(b"REQ?", Some("probe"))],
+            server: vec![reuse("probe")],
+        }];
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_address = peer.local_addr().unwrap();
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_address = client_socket.local_addr().unwrap();
+        client_socket.connect(peer_address).await.unwrap();
+        let mut client =
+            MaskedUdpSocket::wrap_client(client_socket, &masks, true).expect("client state");
+
+        let (sent, ()) = tokio::join!(client.send(b"payload"), async {
+            let mut wire = [0u8; 4096];
+            let (count, from) = peer.recv_from(&mut wire).await.unwrap();
+            assert_eq!(
+                &wire[..count],
+                b"REQ?",
+                "the client's first datagram is the handshake request"
+            );
+            // Go's WriteTo blocks on the response: no payload may be sent
+            // before the ack arrives.
+            assert!(
+                timeout(Duration::from_millis(150), peer.recv_from(&mut wire))
+                    .await
+                    .is_err(),
+                "the payload must wait for the handshake response"
+            );
+            peer.send_to(b"REQ?", from).await.unwrap();
+            let (count, _) = peer.recv_from(&mut wire).await.unwrap();
+            assert_eq!(
+                &wire[..count],
+                b"payload",
+                "after the handshake the payload carries no header"
+            );
+        });
+        sent.expect("the masked send");
+
+        // One handshake per peer: the next send is already headerless.
+        let (sent, ()) = tokio::join!(client.send(b"again"), async {
+            let mut wire = [0u8; 64];
+            let (count, _) = peer.recv_from(&mut wire).await.unwrap();
+            assert_eq!(&wire[..count], b"again", "no second handshake");
+        });
+        sent.expect("the second send");
+
+        // Server -> client payloads are raw as well.
+        peer.send_to(b"reply", client_address).await.unwrap();
+        let mut buffer = [0u8; 64];
+        let received = client.recv(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..received], b"reply");
+    })
+    .await
+    .expect("the standalone UDP client test timed out");
+}
+
+/// Go has no retry and no timeout for the standalone handshake: a lost ack
+/// leaves the writer blocked and the payload unsent (no silent fallback).
+#[tokio::test]
+async fn udp_header_custom_standalone_without_the_ack_never_sends_the_payload() {
+    timeout(ENVELOPE, async {
+        let masks = vec![UdpMask::HeaderCustomStandalone {
+            client: vec![packet(b"REQ?", None)],
+            server: vec![packet(b"ACK!", None)],
+        }];
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_address = peer.local_addr().unwrap();
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_socket.connect(peer_address).await.unwrap();
+        let mut client =
+            MaskedUdpSocket::wrap_client(client_socket, &masks, true).expect("client state");
+
+        let blocked = timeout(Duration::from_millis(300), client.send(b"payload")).await;
+        assert!(
+            blocked.is_err(),
+            "Go's standalone client blocks until the handshake response arrives"
+        );
+        let mut wire = [0u8; 64];
+        let (count, _) = peer.recv_from(&mut wire).await.unwrap();
+        assert_eq!(
+            &wire[..count],
+            b"REQ?",
+            "only the handshake request reached the peer"
+        );
+    })
+    .await
+    .expect("the lost-handshake test timed out");
+}
+
+/// Go's `UDPStandaloneConfig` server: a datagram that is exactly the client
+/// sequence is a handshake - it is answered with the server sequence on the
+/// wire and never delivered to the application; payloads are raw both ways.
+#[tokio::test]
+async fn udp_header_custom_standalone_server_answers_the_handshake_on_the_wire() {
+    timeout(ENVELOPE, async {
+        let masks = vec![UdpMask::HeaderCustomStandalone {
+            client: vec![packet(b"REQ?", None)],
+            server: vec![packet(b"ACK!", None)],
+        }];
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_address = server_socket.local_addr().unwrap();
+        let mut server =
+            MaskedUdpSocket::wrap_server(server_socket, &masks, false).expect("server state");
+        let raw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let mut buffer = [0u8; 64];
+        let (received, ()) = tokio::join!(server.recv_from(&mut buffer), async {
+            raw.send_to(b"REQ?", server_address).await.unwrap();
+            let mut wire = [0u8; 64];
+            let (count, _) = raw.recv_from(&mut wire).await.unwrap();
+            assert_eq!(
+                &wire[..count],
+                b"ACK!",
+                "the server answers the handshake with the server sequence"
+            );
+            raw.send_to(b"data", server_address).await.unwrap();
+        });
+        let (count, from) = received.expect("the server read");
+        assert_eq!(
+            &buffer[..count],
+            b"data",
+            "the handshake datagram is never delivered as a payload"
+        );
+
+        let (sent, ()) = tokio::join!(server.send_to(b"world", from), async {
+            let mut wire = [0u8; 64];
+            let (count, _) = raw.recv_from(&mut wire).await.unwrap();
+            assert_eq!(
+                &wire[..count],
+                b"world",
+                "server payloads carry no header in standalone mode"
+            );
+        });
+        sent.expect("the server write");
+    })
+    .await
+    .expect("the standalone UDP server test timed out");
+}

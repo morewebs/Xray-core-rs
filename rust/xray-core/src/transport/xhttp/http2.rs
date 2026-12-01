@@ -1,4 +1,4 @@
-//! XHTTP stream-one over HTTP/2, isolated from the HTTP/1 transport owner.
+//! XHTTP packet-up, stream-up and stream-one over HTTP/2.
 //!
 //! Source: transport/internet/splithttp/{client,config,hub,dialer}.go. A single
 //! request body is the uplink and its response body is the downlink. Despite
@@ -28,7 +28,7 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     sync::mpsc,
     task::JoinHandle,
 };
@@ -59,12 +59,6 @@ fn h2_error(error: h2::Error) -> io::Error {
 }
 
 fn validate_client(config: &Config) -> io::Result<()> {
-    if config.mode() != Mode::StreamOne {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "HTTP/2 XHTTP client implements explicit stream-one only",
-        ));
-    }
     let authority: http::uri::Authority = config.host.parse().map_err(invalid)?;
     if authority.host().is_empty() || config.host.contains('@') {
         return Err(invalid("HTTP/2 XHTTP client requires a valid authority"));
@@ -185,7 +179,7 @@ fn response(
     Ok(response)
 }
 
-fn request_head(request: &Request<RecvStream>, maximum: usize) -> io::Result<Head> {
+fn request_head(request: &Request<RecvStream>, maximum: usize) -> io::Result<super::Head> {
     let target = request
         .uri()
         .path_and_query()
@@ -256,7 +250,7 @@ impl Client {
             .map_err(h2_error)?;
         let driver = Arc::new(Driver(tokio::spawn(async move {
             if let Err(error) = connection.await {
-                tracing::debug!(%error, "XHTTP HTTP/2 client connection ended");
+                tracing::info!(%error, "XHTTP HTTP/2 client connection ended");
             }
         })));
         Ok(Self {
@@ -274,7 +268,6 @@ impl Client {
             .send_request(request(&self.config)?, false)
             .map_err(h2_error)?;
         Ok(Tunnel::new(
-            Role::Client,
             send,
             None,
             Some(response),
@@ -287,25 +280,218 @@ impl Client {
 /// shape. The returned Tunnel owns the driver's lifetime after Client is dropped.
 pub async fn connect(config: Config, connector: Connector) -> io::Result<BoxStream> {
     validate_client(&config)?;
+    if config.mode != Mode::StreamOne {
+        return connect_modes(config, connector).await;
+    }
     let client = Client::handshake(connector().await?, config).await?;
     Ok(client.open().await?.boxed())
 }
 
+impl Client {
+    /// Queue one request without closing its body; the caller writes or shuts
+    /// the tunnel down.
+    async fn start(&self, request: Request<()>) -> io::Result<Tunnel> {
+        let mut sender = self.sender.clone().ready().await.map_err(h2_error)?;
+        let (response, send) = sender.send_request(request, false).map_err(h2_error)?;
+        Ok(Tunnel::new(
+            send,
+            None,
+            Some(response),
+            Some(self.driver.clone()),
+        ))
+    }
+
+    /// One complete POST with an exact body. Returns after the peer's 200 and
+    /// the response stream ends, matching Go's `PostPacket`/`PostPayload`.
+    async fn post(&self, request: Request<()>, body: Bytes) -> io::Result<()> {
+        tracing::info!(
+            method = %request.method(),
+            bytes = body.len(),
+            "XHTTP HTTP/2 client request"
+        );
+        let mut tunnel = self.start(request).await?;
+        if !body.is_empty() {
+            tunnel.write_all(&body).await?;
+        }
+        tunnel.shutdown().await?;
+        let mut response = Vec::new();
+        tunnel.read_to_end(&mut response).await?;
+        Ok(())
+    }
+
+    /// Open the long-lived downlink GET; its response body is the downlink.
+    async fn open_downlink(&self, config: &Config, session_id: &str) -> io::Result<Tunnel> {
+        let (request, _) = super::wire_http_request(config, session_id, None, &[], false).await?;
+        tracing::info!(
+            method = "GET",
+            bytes = 0usize,
+            "XHTTP HTTP/2 client request"
+        );
+        let mut tunnel = self.start(request).await?;
+        tunnel.shutdown().await?;
+        Ok(tunnel)
+    }
+}
+
+/// Drive packet-up/stream-up over one shared HTTP/2 connection.
+async fn connect_modes(config: Config, connector: Connector) -> io::Result<BoxStream> {
+    let client = Client::handshake(connector().await?, config.clone()).await?;
+    let session_id = config.generate_session_id();
+    // Go keeps one XmuxClient for the download side and, with
+    // downloadSettings, a second for the upload side; multi-request modes keep
+    // decrementing that budget per POST exactly as the h1 and h3 paths do.
+    let down_config = config.download.as_deref().unwrap_or(&config);
+    let down_manager = super::xmux_manager("h2-down", down_config);
+    let (down_client, down_guard) = super::acquire_xmux_client(&down_manager);
+    down_client.consume_request();
+    let mut guards = vec![down_guard];
+    let (upload_manager, upload_client) = if config.download.is_some() {
+        let manager = super::xmux_manager("h2-up", &config);
+        let (client, guard) = super::acquire_xmux_client(&manager);
+        guards.push(guard);
+        (manager, client)
+    } else {
+        (Arc::clone(&down_manager), Arc::clone(&down_client))
+    };
+    let mut downlink = client.open_downlink(down_config, &session_id).await?;
+    let stream_up = config.mode == Mode::StreamUp;
+    if stream_up {
+        upload_client.consume_request();
+    }
+    let (app, bridge) = tokio::io::duplex(65536);
+    let (mut upstream, mut downstream) = tokio::io::split(bridge);
+    let failure: super::Failure = Arc::new(super::StdMutex::new(None));
+    let task_failure = Arc::clone(&failure);
+    let (write_done, write_completed) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _client = client;
+        let down = async {
+            tokio::io::copy(&mut downlink, &mut downstream).await?;
+            downstream.shutdown().await
+        };
+        let up = async {
+            if stream_up {
+                upload_stream(&mut upstream, &_client, &config, &session_id, write_done).await
+            } else {
+                super::write_notified(
+                    upload_packets(
+                        &mut upstream,
+                        &_client,
+                        &config,
+                        &session_id,
+                        upload_manager,
+                        upload_client,
+                    ),
+                    write_done,
+                )
+                .await
+            }
+        };
+        super::save_failure(&task_failure, super::relay(up, down).await);
+    });
+    Ok(Box::new(super::TaskStream {
+        inner: app,
+        task,
+        failure,
+        write_done: Some(write_completed),
+        write_result: None,
+        _xmux: guards,
+    }))
+}
+
+async fn upload_packets<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    client: &Client,
+    config: &Config,
+    session_id: &str,
+    manager: Arc<super::StdMutex<super::xmux::Manager>>,
+    mut xmux_client: Arc<super::xmux::Client>,
+) -> io::Result<()> {
+    let mut sequence = 0u64;
+    let mut buffer = vec![0; config.max_post.choose().min(65536)];
+    let mut previous = None;
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        if let Some(previous) = previous {
+            tokio::time::sleep_until(
+                previous + Duration::from_millis(config.interval_ms.choose() as u64),
+            )
+            .await;
+        }
+        previous = Some(tokio::time::Instant::now());
+        // Same budget/expiry rotation as the h1 and h3 dialers.
+        if xmux_client.consume_request() <= 0 || xmux_client.expired(std::time::Instant::now()) {
+            xmux_client = manager
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get();
+        }
+        let (request, body) =
+            super::wire_http_request(config, session_id, Some(sequence), &buffer[..count], false)
+                .await?;
+        client.post(request, body).await?;
+        sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("XHTTP HTTP/2 upload sequence exhausted"))?;
+    }
+}
+
+async fn upload_stream<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    client: &Client,
+    config: &Config,
+    session_id: &str,
+    write_done: super::WriteDone,
+) -> io::Result<()> {
+    let (request, _) = super::wire_http_request(config, session_id, None, &[], true).await?;
+    tracing::info!(
+        method = "POST",
+        bytes = 0usize,
+        "XHTTP HTTP/2 client request"
+    );
+    let tunnel = client.start(request).await?;
+    let (mut recv, mut send) = tokio::io::split(tunnel);
+    let upload = super::write_notified(
+        async {
+            let mut buffer = [0; 16384];
+            loop {
+                let count = reader.read(&mut buffer).await?;
+                if count == 0 {
+                    break;
+                }
+                send.write_all(&buffer[..count]).await?;
+            }
+            send.shutdown().await
+        },
+        write_done,
+    );
+    let response = async {
+        let mut sink = Vec::new();
+        recv.read_to_end(&mut sink).await?;
+        Ok(())
+    };
+    tokio::pin!(upload, response);
+    tokio::select! {
+        result = &mut upload => { result?; response.await },
+        result = &mut response => result,
+    }
+}
+
 /// Drives one physical HTTP/2 connection and yields every accepted logical
-/// stream-one tunnel. A bounded queue never stalls the underlying H2 driver.
+/// tunnel. Each HTTP/2 request is bridged into the shared [`Server`] handler
+/// (`super::Server::accept`) over an in-memory HTTP/1.1 duplex, so packet-up,
+/// stream-up and stream-one share one session implementation with HTTP/1.1.
 pub struct Server {
-    incoming: mpsc::Receiver<io::Result<Tunnel>>,
+    incoming: mpsc::Receiver<io::Result<AppTunnel>>,
     driver: Arc<Driver>,
 }
 
 impl Server {
     pub async fn handshake(io: BoxStream, config: Config) -> io::Result<Self> {
-        if !config.mode.allows_stream_one() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "XHTTP HTTP/2 server implements stream-one only",
-            ));
-        }
+        let handler = Arc::new(super::Server::new(config.clone()));
         let mut builder = h2::server::Builder::new();
         builder
             .max_header_list_size(config.max_header as u32)
@@ -322,6 +508,7 @@ impl Server {
                     )
                 })?
                 .map_err(h2_error)?;
+        let direct_config = config;
         let (sender, incoming) = mpsc::channel(ACCEPT_QUEUE);
         let driver = Arc::new(Driver(tokio::spawn(async move {
             let mut closing = false;
@@ -337,31 +524,46 @@ impl Server {
                 let Some(next) = next else {
                     break;
                 };
-                let (request, response) = match next {
+                let (request, responder) = match next {
                     Ok(next) => next,
                     Err(error) => {
                         let _ = sender.try_send(Err(h2_error(error)));
                         break;
                     }
                 };
-                match accept_request(request, response, &config) {
-                    Ok(Some(tunnel)) => {
-                        // A failed try_send drops and cancels only the excess
-                        // stream; it cannot suspend other streams' I/O.
-                        let _ = sender.try_send(Ok(tunnel));
+                if stream_one_request(&request, &direct_config) {
+                    match accept_request_direct(request, responder, &direct_config) {
+                        Ok(Some(tunnel)) => {
+                            let _ = sender.try_send(Ok(AppTunnel {
+                                inner: tunnel.boxed(),
+                                driver: None,
+                            }));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::info!(%error, "XHTTP HTTP/2 request rejected");
+                        }
                     }
-                    Ok(None) => {}
-                    Err(error) => tracing::debug!(%error, "XHTTP HTTP/2 request rejected"),
+                } else {
+                    let handler = Arc::clone(&handler);
+                    let sender = sender.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) =
+                            bridge_request(handler, request, responder, sender).await
+                        {
+                            tracing::info!(%error, "XHTTP HTTP/2 request rejected");
+                        }
+                    });
                 }
             }
         })));
         Ok(Self { incoming, driver })
     }
 
-    pub async fn accept(&mut self) -> io::Result<Option<Tunnel>> {
+    pub async fn accept(&mut self) -> io::Result<Option<AppTunnel>> {
         match self.incoming.recv().await {
             Some(Ok(mut tunnel)) => {
-                tunnel.driver = Some(self.driver.clone());
+                tunnel.attach(Arc::clone(&self.driver));
                 Ok(Some(tunnel))
             }
             Some(Err(error)) => Err(error),
@@ -370,57 +572,270 @@ impl Server {
     }
 }
 
-fn accept_request(
+/// One accepted logical XHTTP connection: the shared handler already produced
+/// the application stream; the runtime proxies it as plain bytes.
+pub struct AppTunnel {
+    inner: BoxStream,
+    driver: Option<Arc<Driver>>,
+}
+
+impl AppTunnel {
+    fn attach(&mut self, driver: Arc<Driver>) {
+        self.driver = Some(driver);
+    }
+
+    pub fn boxed(self) -> BoxStream {
+        Box::new(AppStream {
+            inner: self.inner,
+            _driver: self.driver,
+        })
+    }
+}
+
+struct AppStream {
+    inner: BoxStream,
+    _driver: Option<Arc<Driver>>,
+}
+
+impl AsyncRead for AppStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for AppStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl AsyncRead for AppTunnel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for AppTunnel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Translate one HTTP/2 request into the shared HTTP/1.1 handler and its
+/// response back, mirroring the HTTP/3 inbound adapter.
+async fn bridge_request(
+    handler: Arc<super::Server>,
     request: Request<RecvStream>,
     mut responder: h2::server::SendResponse<Bytes>,
-    config: &Config,
-) -> io::Result<Option<Tunnel>> {
-    let head = request_head(&request, config.max_header)?;
-    let metadata = config.metadata(&head);
-    let status = if (!config.host.is_empty() && !super::valid_host(head.get("Host"), &config.host))
-        || metadata.is_err()
-    {
-        404
-    } else if head.method == "OPTIONS" {
-        200
-    } else if !config.valid_padding(&head)
-        || metadata
-            .as_ref()
-            .is_ok_and(|(session, _)| !session.is_empty())
-    {
-        400
-    } else {
-        200
-    };
-    if status != 200 || head.method == "OPTIONS" {
-        responder
-            .send_response(response(config, &head, status, false)?, true)
-            .map_err(h2_error)?;
-        return Ok(None);
+    sender: mpsc::Sender<io::Result<AppTunnel>>,
+) -> io::Result<()> {
+    let (ours, theirs) = tokio::io::duplex(65536);
+    let (bridge_read, mut bridge_write) = tokio::io::split(ours);
+    let method = request.method().as_str().to_owned();
+    let target = request
+        .uri()
+        .path_and_query()
+        .map(|path| path.as_str())
+        .unwrap_or("/")
+        .to_owned();
+    let host = request
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str().to_owned())
+        .unwrap_or_default();
+    let content_length = request
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let mut head = format!("{method} {target} HTTP/1.1\r\n");
+    if !host.is_empty() {
+        head.push_str(&format!("Host: {host}\r\n"));
     }
-    let send = responder
-        .send_response(response(config, &head, 200, true)?, false)
+    for (name, value) in request.headers() {
+        let name = name.as_str();
+        if [
+            "host",
+            "connection",
+            "transfer-encoding",
+            "content-length",
+            "keep-alive",
+            "upgrade",
+        ]
+        .iter()
+        .any(|skip| name.eq_ignore_ascii_case(skip))
+        {
+            continue;
+        }
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        if value.contains(['\r', '\n']) {
+            continue;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let streaming_body = content_length.is_none() && !matches!(method.as_str(), "GET" | "OPTIONS");
+    match content_length {
+        Some(length) => head.push_str(&format!("Content-Length: {length}\r\n")),
+        None if streaming_body => head.push_str("Transfer-Encoding: chunked\r\n"),
+        None => {}
+    }
+    head.push_str("\r\n");
+    bridge_write.write_all(head.as_bytes()).await?;
+    let mut recv = request.into_body();
+    let body_writer = tokio::spawn(async move {
+        match content_length {
+            Some(mut remaining) => {
+                while remaining > 0 {
+                    let Some(data) = next_h2_data(&mut recv).await? else {
+                        break;
+                    };
+                    let count = data.len().min(remaining as usize);
+                    bridge_write.write_all(&data[..count]).await?;
+                    remaining -= count as u64;
+                }
+            }
+            None if streaming_body => {
+                while let Some(data) = next_h2_data(&mut recv).await? {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    bridge_write
+                        .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+                        .await?;
+                    bridge_write.write_all(&data).await?;
+                    bridge_write.write_all(b"\r\n").await?;
+                }
+                bridge_write.write_all(b"0\r\n\r\n").await?;
+            }
+            None => {}
+        }
+        Ok::<_, io::Error>(())
+    });
+    tracing::info!(
+        method = %method,
+        bytes = content_length.unwrap_or(0),
+        "XHTTP HTTP/2 server request"
+    );
+    let app = handler.accept(Box::new(theirs)).await?;
+    let mut reader = BufReader::new(bridge_read);
+    let response_head = super::read_head(&mut reader, false, 32 * 1024).await?;
+    let status = StatusCode::from_u16(response_head.status)
+        .map_err(|error| invalid(format!("XHTTP HTTP/2 response status: {error}")))?;
+    let mut builder = Response::builder().status(status).version(Version::HTTP_2);
+    for (name, value) in &response_head.headers {
+        if ["connection", "transfer-encoding", "keep-alive"]
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip))
+        {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    let mut send = responder
+        .send_response(builder.body(()).map_err(invalid)?, false)
         .map_err(h2_error)?;
-    Ok(Some(Tunnel::new(
-        Role::Server,
-        send,
-        Some(request.into_body()),
-        None,
-        None,
-    )))
+    if let Some(app) = app
+        && sender
+            .send(Ok(AppTunnel {
+                inner: app,
+                driver: None,
+            }))
+            .await
+            .is_err()
+    {
+        return Ok(());
+    }
+    let mut body = super::Body::from_head(&response_head, false)?;
+    let mut buffer = [0; 16384];
+    loop {
+        let count = body.read(&mut reader, &mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        send_h2_data(&mut send, &buffer[..count]).await?;
+    }
+    send.send_data(Bytes::new(), true).map_err(h2_error)?;
+    let _ = body_writer.await;
+    Ok(())
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Role {
-    Client,
-    Server,
+/// Next DATA frame of an HTTP/2 request body, releasing flow-control credit
+/// immediately because the bytes are copied into an owned buffer.
+async fn next_h2_data(recv: &mut RecvStream) -> io::Result<Option<Bytes>> {
+    match std::future::poll_fn(|cx| recv.poll_data(cx)).await {
+        Some(Ok(bytes)) => {
+            recv.flow_control()
+                .release_capacity(bytes.len())
+                .map_err(h2_error)?;
+            Ok(Some(bytes))
+        }
+        Some(Err(error)) => Err(h2_error(error)),
+        None => Ok(None),
+    }
 }
 
+async fn send_h2_data(send: &mut SendStream<Bytes>, data: &[u8]) -> io::Result<()> {
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        send.reserve_capacity(remaining.len().min(WRITE_CHUNK));
+        let capacity = match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+            Some(Ok(capacity)) => capacity,
+            Some(Err(error)) => return Err(h2_error(error)),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "XHTTP HTTP/2 stream closed",
+                ));
+            }
+        };
+        let take = capacity.min(remaining.len()).min(WRITE_CHUNK);
+        if take == 0 {
+            continue;
+        }
+        send.send_data(Bytes::copy_from_slice(&remaining[..take]), false)
+            .map_err(h2_error)?;
+        remaining = &remaining[take..];
+    }
+    Ok(())
+}
 /// Direct raw HTTP/2 body adapter. At most one received DATA frame is retained;
 /// receive capacity is released only as bytes are copied to the application.
 /// Writes reserve capacity before copying at most 16 KiB into the H2 sender.
 pub struct Tunnel {
-    role: Role,
     send: SendStream<Bytes>,
     recv: Option<RecvStream>,
     response: Option<ResponseFuture>,
@@ -429,19 +844,17 @@ pub struct Tunnel {
     write_closed: bool,
     data_ended: bool,
     terminal_error: Option<(io::ErrorKind, String)>,
-    driver: Option<Arc<Driver>>,
+    _driver: Option<Arc<Driver>>,
 }
 
 impl Tunnel {
     fn new(
-        role: Role,
         send: SendStream<Bytes>,
         recv: Option<RecvStream>,
         response: Option<ResponseFuture>,
         driver: Option<Arc<Driver>>,
     ) -> Self {
         Self {
-            role,
             send,
             recv,
             response,
@@ -450,7 +863,7 @@ impl Tunnel {
             write_closed: false,
             data_ended: false,
             terminal_error: None,
-            driver,
+            _driver: driver,
         }
     }
 
@@ -637,15 +1050,72 @@ impl AsyncWrite for Tunnel {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        if !self.write_closed || (self.role == Role::Client && !self.read_closed) {
+        if !self.write_closed || !self.read_closed {
             self.send.send_reset(h2::Reason::CANCEL);
         }
     }
 }
 
+/// Only an explicit stream-one request keeps the direct single-stream path;
+/// every multi-request mode (GET downlink, numbered POST, stream-up upload,
+/// preflight) is bridged through the shared HTTP/1.1 handler.
+fn stream_one_request(request: &Request<RecvStream>, config: &Config) -> bool {
+    if matches!(*request.method(), Method::GET | Method::OPTIONS) {
+        return false;
+    }
+    let Ok(head) = request_head(request, config.max_header) else {
+        return false;
+    };
+    config
+        .metadata(&head)
+        .is_ok_and(|(session, _)| session.is_empty())
+}
+
+/// The direct HTTP/2 stream-one path: one request body is the uplink and its
+/// response body is the downlink, with no third-party framing.
+fn accept_request_direct(
+    request: Request<RecvStream>,
+    mut responder: h2::server::SendResponse<Bytes>,
+    config: &Config,
+) -> io::Result<Option<Tunnel>> {
+    let head = request_head(&request, config.max_header)?;
+    let metadata = config.metadata(&head);
+    let status = if (!config.host.is_empty() && !super::valid_host(head.get("Host"), &config.host))
+        || metadata.is_err()
+    {
+        404
+    } else if head.method == "OPTIONS" {
+        200
+    } else if !config.valid_padding(&head)
+        || metadata
+            .as_ref()
+            .is_ok_and(|(session, _)| !session.is_empty())
+    {
+        400
+    } else {
+        200
+    };
+    if status != 200 || head.method == "OPTIONS" {
+        responder
+            .send_response(response(config, &head, status, false)?, true)
+            .map_err(h2_error)?;
+        return Ok(None);
+    }
+    let send = responder
+        .send_response(response(config, &head, 200, true)?, false)
+        .map_err(h2_error)?;
+    Ok(Some(Tunnel::new(
+        send,
+        Some(request.into_body()),
+        None,
+        None,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::xhttp::Head;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -827,19 +1297,24 @@ mod tests {
     }
 
     #[test]
-    fn client_rejects_auto_split_modes_and_missing_authority() {
-        for mode in ["auto", "packet-up", "stream-up"] {
+    fn client_accepts_split_modes_and_rejects_missing_authority() {
+        // Go's HTTP/2 dialer serves packet-up and stream-up through the same
+        // request handler; the native client must accept all three modes.
+        for mode in ["auto", "packet-up", "stream-up", "stream-one"] {
             let c = Config::from_json(&json!({"mode":mode}))
                 .unwrap()
                 .with_authority("example.test", false)
                 .unwrap();
-            assert_eq!(
-                validate_client(&c).unwrap_err().kind(),
-                io::ErrorKind::Unsupported
+            assert!(
+                validate_client(&c).is_ok(),
+                "HTTP/2 client must accept mode {mode}"
             );
         }
         let c = Config::from_json(&json!({"mode":"stream-one"})).unwrap();
-        assert!(validate_client(&c).is_err());
+        assert_eq!(
+            validate_client(&c).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[tokio::test]
