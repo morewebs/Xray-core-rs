@@ -435,10 +435,10 @@ impl Drop for UnixListener {
         // (Go's order) lets a rebinding instance hit a still-present socket
         // file. The bound socket itself closes with the `listener` field,
         // after this method returns.
-        if let Some(path) = self.unlink.take() {
-            if let Err(error) = std::fs::remove_file(&path) {
-                tracing::debug!(path = %path.display(), %error, "failed to remove unix socket on close");
-            }
+        if let Some(path) = self.unlink.take()
+            && let Err(error) = std::fs::remove_file(&path)
+        {
+            tracing::debug!(path = %path.display(), %error, "failed to remove unix socket on close");
         }
         if let Some(locker) = self.locker.take() {
             locker.release();
@@ -464,10 +464,7 @@ fn peer_string(address: &tokio::net::unix::SocketAddr) -> String {
     if let Some(path) = address.as_pathname() {
         return path.to_string_lossy().into_owned();
     }
-    match abstract_peer_string(address) {
-        Some(name) => name,
-        None => String::new(),
-    }
+    abstract_peer_string(address).unwrap_or_default()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
